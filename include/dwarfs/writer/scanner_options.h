@@ -52,6 +52,7 @@ struct checkpoint_options {
   bool keep{false};
   uint64_t inputs_hash{0};
   uint64_t config_hash{0};
+  uint64_t legacy_config_hash{0}; // includes argv[0], for older journals
   // Enable periodic Phase 2 (block building) checkpoints. Requires global
   // de-duplication so that category streams are processed sequentially.
   bool phase2{false};

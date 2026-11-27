@@ -1368,30 +1368,33 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
     constexpr uint64_t kFnvOffset{UINT64_C(1469598103934665603)};
 
-    // The signature deliberately ignores the output path and all
-    // checkpoint-* options so that a resume invocation (which necessarily
-    // differs from the original command line) is recognised as the same job.
-    uint64_t config_hash = kFnvOffset;
-    for (size_t i = 0; i < command_line.size(); ++i) {
-      auto const& tok = command_line[i];
-      if (tok == "-o" || tok == "--output") {
-        ++i; // skip the output path value
-        continue;
-      }
-      if (tok.rfind("--output=", 0) == 0) {
-        continue;
-      }
-      if (tok.rfind("--checkpoint", 0) == 0) {
-        // These take a value that must not influence the job signature.
-        if ((tok == "--checkpoint-dir" || tok == "--checkpoint-interval") &&
-            i + 1 < command_line.size()) {
-          ++i; // skip the value
+    auto compute_config_hash = [&](size_t start_index) {
+      uint64_t h = kFnvOffset;
+      for (size_t i = start_index; i < command_line.size(); ++i) {
+        auto const& tok = command_line[i];
+        if (tok == "-o" || tok == "--output") {
+          ++i; // skip the output path value
+          continue;
         }
-        continue;
+        if (tok.rfind("--output=", 0) == 0) {
+          continue;
+        }
+        if (tok.rfind("--checkpoint", 0) == 0) {
+          // These take a value that must not influence the job signature.
+          if ((tok == "--checkpoint-dir" || tok == "--checkpoint-interval") &&
+              i + 1 < command_line.size()) {
+            ++i; // skip the value
+          }
+          continue;
+        }
+        h = fnv1a(tok, h);
+        h = fnv1a("\n", h);
       }
-      config_hash = fnv1a(tok, config_hash);
-      config_hash = fnv1a("\n", config_hash);
-    }
+      return h;
+    };
+
+    uint64_t config_hash = compute_config_hash(1);
+    uint64_t legacy_config_hash = compute_config_hash(0);
 
     uint64_t inputs_hash = kFnvOffset;
     inputs_hash = fnv1a(sys_string_to_string(path_str), inputs_hash);
@@ -1415,6 +1418,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     options.checkpoint.keep = checkpoint_keep;
     options.checkpoint.inputs_hash = inputs_hash;
     options.checkpoint.config_hash = config_hash;
+    options.checkpoint.legacy_config_hash = legacy_config_hash;
 
     checkpoint_inputs_hash = inputs_hash;
     checkpoint_config_hash = config_hash;
@@ -1487,7 +1491,11 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         auto st = writer::internal::read_phase2_state(p2_path);
         writer::internal::checkpoint_job_signature const expected{
             checkpoint_inputs_hash, checkpoint_config_hash};
-        if (st.signature == expected && st.image_size > 0) {
+        if ((st.signature == expected ||
+             (st.signature.inputs_hash == expected.inputs_hash &&
+              st.signature.config_hash ==
+                  options.checkpoint.legacy_config_hash)) &&
+            st.image_size > 0) {
           resuming_output = true;
           resume_image_size = st.image_size;
         } else {

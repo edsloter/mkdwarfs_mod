@@ -844,7 +844,11 @@ void scanner_<LoggerPolicy>::scan(
     if (std::filesystem::exists(journal_path)) {
       try {
         auto jd = read_phase1_journal(journal_path);
-        if (jd.signature == expected) {
+        bool const ok = (jd.signature == expected) ||
+                        (jd.signature.inputs_hash == expected.inputs_hash &&
+                         jd.signature.config_hash ==
+                             options_.checkpoint.legacy_config_hash);
+        if (ok) {
           resume_ = true;
           journal_ = std::move(jd);
           LOG_INFO << "resuming from phase 1 checkpoint journal: "
@@ -870,7 +874,11 @@ void scanner_<LoggerPolicy>::scan(
     if (std::filesystem::exists(p2_path)) {
       try {
         auto st = read_phase2_state(p2_path);
-        if (st.signature == expected) {
+        bool const ok = (st.signature == expected) ||
+                        (st.signature.inputs_hash == expected.inputs_hash &&
+                         st.signature.config_hash ==
+                             options_.checkpoint.legacy_config_hash);
+        if (ok) {
           phase2_ = std::move(st);
           LOG_INFO << "resuming from phase 2 checkpoint state: " << p2_path
                    << " (image size "
