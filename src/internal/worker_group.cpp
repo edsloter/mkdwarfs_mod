@@ -123,7 +123,12 @@ class worker_group_impl_ final : public worker_group_impl {
 
   void wait() override {
     std::unique_lock lock(mx_);
-    all_done_.wait(lock, [this] { return pending_ == 0; });
+    all_done_.wait(lock, [this] { return pending_ == 0 || exception_; });
+    if (exception_) {
+      auto e = exception_;
+      lock.unlock();
+      std::rethrow_exception(e);
+    }
   }
 
   bool running() const override {
@@ -236,8 +241,19 @@ class worker_group_impl_ final : public worker_group_impl {
         auto bg = th.background_scope(is_background);
         (*job)(state);
       } catch (...) {
+        auto eptr = std::current_exception();
         LOG_FATAL << "exception thrown in worker thread: "
-                  << exception_str(std::current_exception());
+                  << exception_str(eptr);
+
+        std::lock_guard lock(mx_);
+        if (!exception_) {
+          exception_ = eptr;
+        }
+        running_ = false;
+        jobs_ = {};
+        jobs_available_.notify_all();
+        queue_space_available_.notify_all();
+        all_done_.notify_all();
       }
 
       job.reset();
@@ -263,6 +279,7 @@ class worker_group_impl_ final : public worker_group_impl {
   std::condition_variable jobs_available_;
   std::condition_variable queue_space_available_;
   std::condition_variable all_done_;
+  std::exception_ptr exception_;
   bool running_{true};
   size_t pending_{0};
   size_t const max_queue_len_;

@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,7 @@
 #include <dwarfs/writer/internal/block_manager.h>
 #include <dwarfs/writer/internal/cdc_chunker.h>
 #include <dwarfs/writer/internal/chunkable.h>
+#include <dwarfs/writer/internal/checkpoint_journal.h>
 #include <dwarfs/writer/internal/global_dedup_index.h>
 #include <dwarfs/writer/internal/global_dedup_segmenter.h>
 #include <dwarfs/writer/internal/progress.h>
@@ -683,6 +685,9 @@ class global_dedup_segmenter_ final : public segmenter::impl {
         cfg_.hash_batch_bytes > 0 ? cfg_.hash_batch_bytes : (size_t{1} << 30);
 
     while (pos < size) {
+      if (dwarfs::writer::internal::checkpoint_interrupt_requested.load()) {
+        throw std::runtime_error("interrupted by user");
+      }
       std::vector<std::pair<size_t, size_t>> refs;
       size_t batch_bytes = 0;
       size_t i = pos;
@@ -848,6 +853,20 @@ class global_dedup_segmenter_ final : public segmenter::impl {
   // replays Phase 2 from the start; everything up to the durable offset is a
   // dedup hit and is therefore neither recompressed nor rewritten.
   void maybe_checkpoint() {
+    if (dwarfs::writer::internal::checkpoint_interrupt_requested.load()) {
+      if (cfg_.checkpoint.enabled()) {
+        flush_block();
+        if (cfg_.checkpoint.drain_cb) {
+          cfg_.checkpoint.drain_cb();
+        }
+        auto const off = index_->capture_log_offset();
+        index_->set_durable_offset(off);
+        cfg_.checkpoint.commit_cb(off);
+        bytes_since_checkpoint_ = 0;
+      }
+      throw std::runtime_error("interrupted by user");
+    }
+
     if (!cfg_.checkpoint.enabled() ||
         bytes_since_checkpoint_ < cfg_.checkpoint.interval_bytes) {
       return;

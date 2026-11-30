@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +60,9 @@ struct checkpoint_job_signature {
     return a.inputs_hash == b.inputs_hash && a.config_hash == b.config_hash;
   }
 };
+
+// Set by the SIGINT/CTRL_C handler to request a checkpoint and abort.
+inline std::atomic<bool> checkpoint_interrupt_requested{false};
 
 /**
  * Snapshot of the progress counters that are *not* recomputed when a build

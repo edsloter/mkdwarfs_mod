@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -1342,6 +1343,47 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   uint64_t checkpoint_inputs_hash{0};
   uint64_t checkpoint_config_hash{0};
 
+  if (checkpoint_dir_str.empty()) {
+    std::vector<std::string> candidates;
+    if (sys_string_to_string(output_str) != "-") {
+      auto const out_path = std::filesystem::path(sys_string_to_string(output_str));
+      if (out_path.has_parent_path()) {
+        candidates.push_back(out_path.parent_path().string());
+      }
+      candidates.push_back(out_path.string() + ".checkpoint");
+    }
+
+    auto const in_path = std::filesystem::path(sys_string_to_string(path_str));
+    candidates.push_back(in_path.string());
+    if (in_path.has_parent_path()) {
+      candidates.push_back(in_path.parent_path().string());
+    }
+
+    std::error_code cwd_ec;
+    auto const cwd = std::filesystem::current_path(cwd_ec);
+    if (!cwd_ec) {
+      candidates.push_back(cwd.string());
+    }
+
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                    candidates.end());
+
+    for (auto const& cand : candidates) {
+      if (cand.empty()) {
+        continue;
+      }
+      std::error_code exists_ec;
+      auto const dir = std::filesystem::path(cand);
+      if (std::filesystem::exists(dir / "phase1.journal", exists_ec) ||
+          std::filesystem::exists(dir / "phase2.state", exists_ec)) {
+        checkpoint_dir_str = cand;
+        LOG_INFO << "found existing checkpoint in '" << cand << "'";
+        break;
+      }
+    }
+  }
+
   if (checkpoint_dir_str.empty() && !dedup_global.empty() &&
       dedup_global != "off" && !options.debug_filter_function &&
       sys_string_to_string(output_str) != "-") {
@@ -1974,6 +2016,13 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                                    sf_config);
 
       thread_pool scanner_pool(lgr, *iol.os, "scanner", num_scanner_workers);
+
+      std::signal(SIGINT, [](int) {
+        dwarfs::writer::internal::checkpoint_interrupt_requested.store(true);
+      });
+      std::signal(SIGTERM, [](int) {
+        dwarfs::writer::internal::checkpoint_interrupt_requested.store(true);
+      });
 
       writer::scanner s(lgr, scanner_pool, sf, *iol.os, options);
 
