@@ -41,6 +41,7 @@
 #include <variant>
 #include <vector>
 
+#include <dwarfs/device_number.h>
 #include <dwarfs/file_access.h>
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_view.h>
@@ -65,6 +66,8 @@ namespace dwarfs::test {
 
 extern std::error_code const kMlockQuotaError;
 
+static constexpr device_number kNoRdev{0, 0};
+
 struct simplestat {
   struct timespec_wrapper {
     constexpr timespec_wrapper() = default;
@@ -82,7 +85,7 @@ struct simplestat {
   file_stat::uid_type uid{0};
   file_stat::gid_type gid{0};
   file_stat::off_type size{0};
-  file_stat::dev_type rdev{0};
+  device_number rdev{0, 0};
   timespec_wrapper atim{};
   timespec_wrapper mtim{};
   timespec_wrapper ctim{};
@@ -141,6 +144,9 @@ class os_access_mock : public os_access {
 
   void
   add_dir(std::filesystem::path const& path, add_file_options const& opts = {});
+  void add_symlink(std::filesystem::path const& path,
+                   std::filesystem::path const& target,
+                   add_file_options const& opts = {});
   simplestat add_file(std::filesystem::path const& path, file_size_t size,
                       bool random = false, add_file_options const& opts = {});
   simplestat
@@ -149,12 +155,22 @@ class os_access_mock : public os_access {
   simplestat
   add_file(std::filesystem::path const& path, test_file_data const& data,
            add_file_options const& opts = {});
+  void
+  add_file_sync(std::filesystem::path const& path, std::string const& contents);
 
   void add_local_files(std::filesystem::path const& path);
 
   void set_access_fail(std::filesystem::path const& path);
-  void set_map_file_error(std::filesystem::path const& path,
+  void set_open_fail(std::filesystem::path const& path);
+  bool is_open_fail(std::filesystem::path const& path) const;
+
+  void set_map_file_error(std::span<std::filesystem::path const> paths,
                           std::exception_ptr ep, int after_n_attempts = 0);
+  void set_map_file_error(std::filesystem::path const& path,
+                          std::exception_ptr ep, int after_n_attempts = 0) {
+    set_map_file_error(std::span<std::filesystem::path const>{&path, 1}, ep,
+                       after_n_attempts);
+  }
   void set_map_file_delay(std::filesystem::path const& path,
                           std::chrono::nanoseconds delay);
 
@@ -176,7 +192,8 @@ class os_access_mock : public os_access {
   std::filesystem::path
   read_symlink(std::filesystem::path const& path) const override;
 
-  file_view open_file(std::filesystem::path const& path) const override;
+  file_view open_file_opts(std::filesystem::path const& path,
+                           open_file_options const& options) const override;
   readonly_memory_mapping map_empty_readonly(size_t size) const override;
   memory_mapping map_empty(size_t size) const override;
 
@@ -184,6 +201,8 @@ class os_access_mock : public os_access {
 
   std::filesystem::path
   canonical(std::filesystem::path const& path) const override;
+  std::filesystem::path strict_canonical(std::filesystem::path const& path,
+                                         std::error_code& ec) const override;
 
   std::filesystem::path current_path() const override;
 
@@ -229,13 +248,16 @@ class os_access_mock : public os_access {
   struct mock_dirent* find(std::filesystem::path const& path) const;
   struct mock_dirent* find(std::vector<std::string> parts) const;
   void add_internal(std::filesystem::path const& path, simplestat const& st,
-                    value_variant_type var);
+                    value_variant_type var, bool sync = false);
+
+  using file_id_type = std::pair<file_stat::dev_type, file_stat::ino_type>;
 
   std::mutex mutable mx_;
   std::unique_ptr<mock_dirent> root_;
+  std::map<file_id_type, value_variant_type> file_contents_;
   size_t ino_{1000000};
   std::set<std::filesystem::path> access_fail_set_;
-  std::map<std::filesystem::path, error_info> map_file_errors_;
+  std::map<std::filesystem::path, std::shared_ptr<error_info>> map_file_errors_;
   std::map<std::string, std::string> env_;
   std::shared_ptr<os_access> real_os_;
   executable_resolver_type executable_resolver_;
@@ -278,9 +300,10 @@ class test_terminal : public terminal {
 
   void set_fancy(bool fancy) { fancy_ = fancy; }
   void set_is_tty(bool is_tty) { is_tty_ = is_tty; }
-  void set_width(size_t width) { width_ = width; }
+  void set_width(size_t width) { dimensions_.columns = width; }
+  void set_height(size_t height) { dimensions_.rows = height; }
 
-  size_t width() const override;
+  terminal_dimensions dimensions() const override;
   bool is_tty(std::ostream& os) const override;
   bool is_fancy() const override;
   std::string_view bgcolor(termcolor color) const override;
@@ -294,12 +317,15 @@ class test_terminal : public terminal {
  private:
   bool fancy_{false};
   bool is_tty_{false};
-  size_t width_{80};
+  terminal_dimensions dimensions_{80, 24};
 };
 
 class test_file_access : public file_access {
  public:
   bool exists(std::filesystem::path const& path) const override;
+  bool
+  equivalent(std::filesystem::path const& p1, std::filesystem::path const& p2,
+             std::error_code& ec) const override;
 
   std::unique_ptr<input_stream> open_input(std::filesystem::path const& path,
                                            std::error_code& ec) const override;
@@ -324,8 +350,17 @@ class test_file_access : public file_access {
   std::unique_ptr<output_stream>
   open_output_binary(std::filesystem::path const& path) const override;
 
+  std::unique_ptr<input_output_stream>
+  open(std::filesystem::path const& path,
+       std::ios_base::openmode mode) const override;
+  std::unique_ptr<input_output_stream>
+  open(std::filesystem::path const& path, std::ios_base::openmode mode,
+       std::error_code& ec) const override;
+
   void set_file(std::filesystem::path const& path, std::string contents) const;
   std::optional<std::string> get_file(std::filesystem::path const& path) const;
+
+  size_t output_binary_open_count() const { return output_binary_open_count_; }
 
   void
   set_open_error(std::filesystem::path const& path, std::error_code ec) const;
@@ -337,10 +372,16 @@ class test_file_access : public file_access {
   std::optional<std::error_code>
   get_close_error(std::filesystem::path const& path) const;
 
+  // TODO: this is a hack; os_access_mock and test_file_access should ideally
+  //       be merged into a single class
+  void sync_files_to(os_access_mock& os);
+
  private:
   std::map<std::filesystem::path, std::string> mutable files_;
   std::map<std::filesystem::path, std::error_code> mutable open_errors_;
   std::map<std::filesystem::path, std::error_code> mutable close_errors_;
+  mutable size_t output_binary_open_count_{0};
+  os_access_mock* sync_os_{nullptr};
 };
 
 class test_iolayer {
@@ -361,6 +402,7 @@ class test_iolayer {
   void set_terminal_is_tty(bool is_tty);
   void set_terminal_fancy(bool fancy);
   void set_terminal_width(size_t width);
+  void set_terminal_height(size_t height);
 
   std::istream& in_stream() { return in_; }
   std::ostream& out_stream() { return out_; }

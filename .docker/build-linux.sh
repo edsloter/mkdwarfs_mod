@@ -8,10 +8,6 @@ set -ex
 export CCACHE_CONFIGPATH=/workspace/.docker/ccache.conf
 
 if [[ -n "$GITHUB_RUN_ID" ]]; then
-    LOCAL_REPO_PATH=/local/repos
-    mkdir -p "$LOCAL_REPO_PATH"
-    LAST_UPDATE_FILE="$LOCAL_REPO_PATH/last-update"
-
     WORKFLOW_LOG_DIR="/artifacts/workflow-logs/${GITHUB_RUN_ID}"
     NINJA_LOG_FILE="${WORKFLOW_LOG_DIR}/ninja-${BUILD_ARCH},${CROSS_ARCH},${BUILD_DIST},${BUILD_TYPE}.log"
     BUILD_LOG_FILE="${WORKFLOW_LOG_DIR}/build-${BUILD_ARCH},${CROSS_ARCH},${BUILD_DIST},${BUILD_TYPE}.log"
@@ -23,35 +19,80 @@ if [[ -n "$GITHUB_RUN_ID" ]]; then
         echo "$(python3 - <<<'from datetime import datetime; print(datetime.now().isoformat())')	$event" >> "$BUILD_LOG_FILE"
     }
 
-    if [ -f "$LAST_UPDATE_FILE" ] && [ $(find "$LAST_UPDATE_FILE" -mmin -180) ]; then
-        echo "Skipping git repo update because it already ran in the last three hours."
-    else
-        echo "Running git repo update."
+    retry() {
+      local attempt=1 max=5 delay=15
+      while true; do
+        if "$@"; then return 0; fi
+        if [ "$attempt" -ge "$max" ]; then
+          echo "'$*' still failing after $attempt attempts, giving up." >&2
+          return 1
+        fi
+        echo "'$*' failed (attempt $attempt/$max), retrying in ${delay}s..." >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+        delay=$((delay * 2))
+      done
+    }
 
-        log "begin:repo-update"
+    REPO_LIST=(
+      google/googletest
+      greg7mdp/parallel-hashmap
+      fmtlib/fmt
+      # ericniebler/range-v3
+    )
 
-        for repo in "fmtlib/fmt" \
-                    "google/googletest" \
-                    "ericniebler/range-v3" \
-                    "greg7mdp/parallel-hashmap"; do
-          reponame=$(basename "$repo")
-          cd "$LOCAL_REPO_PATH"
-          if [ -d "$reponame" ]; then
-            cd "$reponame"
-            time git fetch
-          else
-            time git clone "https://github.com/$repo.git"
-          fi
-        done
+    LOCAL_REPO_PATH=/local/repos
+    UPDATE_LOCK_FILE="$LOCAL_REPO_PATH/.update.lock"
+    REPO_STAMP_DIR="$LOCAL_REPO_PATH/.last-update"
 
-        log "end:repo-update"
+    mkdir -p "$LOCAL_REPO_PATH" "$REPO_STAMP_DIR"
 
-        touch "$LAST_UPDATE_FILE"
-    fi
+    (
+      flock -w 900 9 || { echo "Timed out waiting for repo lock." >&2; exit 1; }
 
-    if [[ "$BUILD_TYPE" != "clang-release-ninja-static" ]]; then
-      export DWARFS_LOCAL_REPO_PATH="$LOCAL_REPO_PATH"
-    fi
+      log "begin:repo-update"
+
+      declare -A WANTED=()
+      for repo in "${REPO_LIST[@]}"; do
+        reponame=$(basename "$repo")
+        [ -n "$reponame" ] || { echo "Empty repo name in REPO_LIST." >&2; exit 1; }
+        WANTED[$reponame]=$repo
+      done
+
+      # drop clones that are no longer in the list
+      for dir in "$LOCAL_REPO_PATH"/*/; do
+        [ -d "$dir/.git" ] || continue  # don't touch what we didn't clone
+        reponame=$(basename "$dir")
+        if [ -z "${WANTED[$reponame]+set}" ]; then
+          echo "Removing $reponame: no longer in REPO_LIST."
+          rm -rf "$dir" "$REPO_STAMP_DIR/$reponame"
+        fi
+      done
+
+      for repo in "${REPO_LIST[@]}"; do
+        reponame=$(basename "$repo")
+        repodir="$LOCAL_REPO_PATH/$reponame"
+        stamp="$REPO_STAMP_DIR/$reponame"
+
+        if [ ! -d "$repodir/.git" ]; then
+          echo "Cloning $repo."
+          rm -rf "$repodir.tmp" "$repodir"
+          time retry git clone "https://github.com/$repo.git" "$repodir.tmp"
+          mv "$repodir.tmp" "$repodir"
+          touch "$stamp"
+        elif [ -f "$stamp" ] && [ -n "$(find "$stamp" -mmin -180)" ]; then
+          echo "Skipping $reponame: updated in the last three hours."
+        else
+          echo "Fetching $reponame."
+          time retry git -C "$repodir" fetch --prune
+          touch "$stamp"
+        fi
+      done
+
+      log "end:repo-update"
+    ) 9>"$UPDATE_LOCK_FILE"
+
+    export DWARFS_LOCAL_REPO_PATH="$LOCAL_REPO_PATH"
 
     if [[ "-$BUILD_TYPE-" == *-debug-* ]] && [[ "-$BUILD_TYPE-" != *-coverage-* ]] &&
        [[ "-$BUILD_TYPE-" != *-[at]san-* ]] && [[ "-$BUILD_TYPE-" != *-ubsan-* ]]; then
@@ -98,7 +139,7 @@ ARCH="$(uname -m)"
 
 if [[ "$BUILD_DIST" == "alpine" ]]; then
   GCC_VERSION=
-  CLANG_VERSION=-22
+  CLANG_VERSION=-23
 elif [[ "$BUILD_DIST" == "ubuntu-2204" ]]; then
   GCC_VERSION=-12
   CLANG_VERSION=-15
@@ -177,6 +218,10 @@ case "-$BUILD_TYPE-" in
     exit 1
 esac
 
+unset CFLAGS
+unset CXXFLAGS
+unset LDFLAGS
+
 case "-$BUILD_TYPE-" in
   *-debug-*)
     CMAKE_ARGS="${CMAKE_ARGS} -DCMAKE_BUILD_TYPE=Debug"
@@ -199,7 +244,7 @@ case "-$BUILD_TYPE-" in
     CMAKE_ARGS="${CMAKE_ARGS} -DCMAKE_BUILD_TYPE=MinSizeRel"
     if [[ "-$BUILD_TYPE-" != *-minimal-* ]]; then
       # CMAKE_ARGS="${CMAKE_ARGS} -DWITH_BENCHMARKS=1"
-      if [[ "-$BUILD_TYPE-" != *-lto-* ]]; then
+      if [[ "-$BUILD_TYPE-" != *-small-* ]] && [[ "-$BUILD_TYPE-" != *-noub-* ]]; then
         CMAKE_ARGS="${CMAKE_ARGS} -DWITH_ALL_BENCHMARKS=1"
       fi
     fi
@@ -223,6 +268,7 @@ case "-$BUILD_TYPE-" in
     case "$CROSS_ARCH" in
       ppc64)
          # https://github.com/rui314/mold/issues/1498
+         # https://github.com/rui314/mold/issues/1699
          CMAKE_ARGS="${CMAKE_ARGS} -DDISABLE_MOLD=1"
          export LDFLAGS="${LDFLAGS} -fuse-ld=lld"
          ;;
@@ -240,13 +286,12 @@ fi
 
 case "-$BUILD_TYPE-" in
   *-lto-*)
-    export CFLAGS="${CFLAGS} -flto=auto"
-    export CXXFLAGS="${CXXFLAGS} -flto=auto"
+    # -DFMT_HEADER_ONLY=1 increases uncompressed binary size, but reduces
+    # compressed binary size, albeit by a tiny amount.
+    export CFLAGS="${CFLAGS} -flto=auto -DFMT_HEADER_ONLY=1"
+    export CXXFLAGS="${CXXFLAGS} -flto=auto -DFMT_HEADER_ONLY=1"
     export LDFLAGS="${LDFLAGS} -flto=auto"
-    # On loongarch64, ICF currently causes SIGTRAPs, at least under qemu.
-    if [[ "$_MARCH" != "loongarch64" ]]; then
-      export LDFLAGS="${LDFLAGS} -Wl,--icf=all"
-    fi
+    export LDFLAGS="${LDFLAGS} -Wl,--icf=all"
     # GCC uses fat LTO objects
     if [[ "-$BUILD_TYPE-" != *-gcc-* ]]; then
       export COMPILER="${COMPILER}-lto"
@@ -264,12 +309,14 @@ esac
 
 case "-$BUILD_TYPE-" in
   *-small-*)
-    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_PERFMON=0 -DTRY_ENABLE_BROTLI=0"
+    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_PERFMON=0 -DENABLE_DEBUG_LOGGING=0 -DTRY_ENABLE_BROTLI=0"
+    CMAKE_ARGS="${CMAKE_ARGS} -DDISABLE_CXA_DEMANGLE=1 -DTRY_ENABLE_LIBMAGIC=0"
     ;;
   *-minimal-*)
-    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_PERFMON=0 -DWITH_MAN_OPTION=0 -DENABLE_RICEPP=0"
+    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_PERFMON=0 -DENABLE_DEBUG_LOGGING=0 -DWITH_MAN_OPTION=0"
     CMAKE_ARGS="${CMAKE_ARGS} -DTRY_ENABLE_BROTLI=0 -DTRY_ENABLE_LZ4=0 -DTRY_ENABLE_FLAC=0"
-    CMAKE_ARGS="${CMAKE_ARGS} -DDISABLE_FILESYSTEM_EXTRACTOR_FORMAT=1"
+    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_RICEPP=0 -DDISABLE_FILESYSTEM_EXTRACTOR_FORMAT=1"
+    CMAKE_ARGS="${CMAKE_ARGS} -DDISABLE_CXA_DEMANGLE=1 TRY_ENABLE_LIBMAGIC=0"
     ;;
   *-dev-*)
     CMAKE_ARGS="${CMAKE_ARGS} -DWITH_DEV_TOOLS=1"
@@ -326,7 +373,7 @@ if [[ "-$BUILD_TYPE-" == *-source-* ]]; then
 fi
 
 if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
-  CMAKE_ARGS="${CMAKE_ARGS} -DWITH_LEGACY_FUSE=1"
+  CMAKE_ARGS="${CMAKE_ARGS} -DWITH_LEGACY_FUSE=1 -DFORCE_BUNDLED_BLAKE3=1"
 fi
 
 if [[ "-$BUILD_TYPE-" == *-notest-* ]]; then
@@ -408,6 +455,11 @@ if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
 
   if [[ "$COMPILER" == clang* ]]; then
     export LDFLAGS="${LDFLAGS} -unwindlib=libgcc -rtlib=libgcc"
+
+    if [[ "$_MARCH" != "arm" ]]; then
+      export CXXFLAGS="${CXXFLAGS} -nostdinc++ -isystem $_staticprefix/include/c++/v1"
+      export LDFLAGS="${LDFLAGS} -stdlib=libc++"
+    fi
   fi
 
   export LDFLAGS="${LDFLAGS} -L$_staticprefix/lib -L$_sslprefix/lib -static -static-libgcc"

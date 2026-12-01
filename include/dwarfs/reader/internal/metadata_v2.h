@@ -41,6 +41,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <dwarfs/device_number.h>
+#include <dwarfs/reader/duplication_info.h>
 #include <dwarfs/reader/metadata_types.h>
 
 #include <dwarfs/reader/internal/metadata_types.h>
@@ -78,10 +80,15 @@ class metadata_v2 {
   metadata_v2(
       logger& lgr, std::span<uint8_t const> schema,
       std::span<uint8_t const> data, metadata_options const& options,
+      std::optional<std::span<std::optional<std::size_t> const>>
+          uncompressed_block_size = std::nullopt,
       int inode_offset = 0, bool force_consistency_check = false,
       std::shared_ptr<performance_monitor const> const& perfmon = nullptr);
 
-  void check_consistency() const { impl_->check_consistency(); }
+  void check_consistency(std::span<std::optional<std::size_t> const>
+                             uncompressed_block_size) const {
+    impl_->check_consistency(uncompressed_block_size);
+  }
 
   size_t size() const { return impl_->size(); }
 
@@ -116,6 +123,15 @@ class metadata_v2 {
   file_stat getattr(inode_view iv, getattr_options const& opts,
                     std::error_code& ec) const {
     return impl_->getattr(std::move(iv), opts, ec);
+  }
+
+  duplication_info
+  get_duplication_info(inode_view iv, std::error_code& ec) const {
+    return impl_->get_duplication_info(std::move(iv), ec);
+  }
+
+  device_number get_device(inode_view iv, std::error_code& ec) const {
+    return impl_->get_device(std::move(iv), ec);
   }
 
   std::optional<directory_view> opendir(inode_view iv) const {
@@ -198,7 +214,8 @@ class metadata_v2 {
    public:
     virtual ~impl() = default;
 
-    virtual void check_consistency() const = 0;
+    virtual void check_consistency(std::span<std::optional<std::size_t> const>
+                                       uncompressed_block_size) const = 0;
 
     virtual size_t size() const = 0;
 
@@ -218,6 +235,12 @@ class metadata_v2 {
     virtual file_stat getattr(inode_view iv, std::error_code& ec) const = 0;
     virtual file_stat getattr(inode_view iv, getattr_options const& opts,
                               std::error_code& ec) const = 0;
+
+    virtual duplication_info
+    get_duplication_info(inode_view iv, std::error_code& ec) const = 0;
+
+    virtual device_number
+    get_device(inode_view iv, std::error_code& ec) const = 0;
 
     virtual std::optional<directory_view> opendir(inode_view iv) const = 0;
 
@@ -274,7 +297,7 @@ class metadata_v2 {
 
 class metadata_v2_utils {
  public:
-  metadata_v2_utils(metadata_v2 const& meta);
+  explicit metadata_v2_utils(metadata_v2 const& meta);
 
   void dump(std::ostream& os, fsinfo_options const& opts,
             filesystem_info const* fsinfo,

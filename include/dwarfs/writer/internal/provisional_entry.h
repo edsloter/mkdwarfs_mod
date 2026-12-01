@@ -23,13 +23,16 @@
 
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <variant>
 
 #include <dwarfs/file_stat.h>
 #include <dwarfs/writer/entry_interface.h>
 
 #include <dwarfs/writer/internal/entry_handle.h>
+#include <dwarfs/writer/internal/physical_mapping.h>
 
 namespace dwarfs {
 
@@ -41,7 +44,13 @@ class provisional_entry : public entry_interface {
  public:
   // TODO: no need to use optional here...
   provisional_entry(os_access const& os, std::filesystem::path const& path,
-                    std::optional<dir_handle> parent = std::nullopt);
+                    std::optional<dir_handle> parent = std::nullopt,
+                    physical_mapping_type mapping = std::size_t{0});
+  provisional_entry(std::filesystem::path const& path, file_stat stat,
+                    std::optional<dir_handle> parent = std::nullopt,
+                    physical_mapping_type mapping = std::size_t{0});
+  provisional_entry(std::filesystem::path const& path, dir_handle parent,
+                    file_handle source);
 
   provisional_entry(provisional_entry const&) = delete;
   provisional_entry& operator=(provisional_entry const&) = delete;
@@ -50,17 +59,18 @@ class provisional_entry : public entry_interface {
 
   entry_type type() const;
   std::string name() const;
-  file_size_t size() const;
 
   bool is_directory() const override;
   std::string unix_dpath() const override;
+  std::string logical_path() const override;
 
   entry_handle commit(entry_storage& tree);
 
  private:
   std::filesystem::path const& path_;
-  file_stat stat_;
+  std::variant<file_stat, file_handle> content_;
   std::optional<dir_handle> parent_;
+  physical_mapping_type mapping_;
 };
 
 } // namespace writer::internal

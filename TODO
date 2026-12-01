@@ -1,4 +1,32 @@
+- optimize fuse-extract size?
+
+- scanner cleanup?
+
+- RAW image format compression
+
+- refactor mkdwarfs_main :)
+
+- refactor entry_storage / entry handles?
+
+- test image size aligment > 1 produces backwards-compatible
+  image
+
+- add an OS flag to the metadata for future use?
+- add a flag for hollow file systems?
+
+- `dwarfsck --compare`?
+
+
 ==================
+
+- implement section headers using BLAKE3 for FS version v2.7
+  => no, we're not going to do that; document somewhere why
+  => it's just not really worth it unless we plan to fully
+     abandon SHA2-512/256
+
+- CHECKSUMS section? -> BLAKE3-256, but not for v0.16.0
+
+- refactor code that uses `checksum` to make use of `.reset()`?
 
 - test `file_stat` and its various methods
 
@@ -26,8 +54,6 @@
 ==================
 
 - More "real" benchmarks
-
-- Entry v2 - more memory efficient implementation
 
 - Support xattrs
 

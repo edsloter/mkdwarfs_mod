@@ -1,34 +1,37 @@
 # SPDX-FileCopyrightText: Copyright (c) Marcus Holland-Moritz
 # SPDX-License-Identifier: MIT
 
-FILE_VERSION=5.46
-FILE_SHA512=a6cb7325c49fd4af159b7555bdd38149e48a5097207acbe5e36deb5b7493ad6ea94d703da6e0edece5bb32959581741f4213707e5cb0528cd46d75a97a5242dc
+FILE_VERSION=5.48
+FILE_SHA512=9672504f9473e41ed047bb019f1a003965b3f12e16b77d090e819e094805e42d66d07582402eb9df6be98932161ee6a014a549dbcca9cef10c236b0a3a71a642
 
-LIBARCHIVE_VERSION=3.8.8                 # 2026-06-23
+LLVM_VERSION=23.1.6                      # 2026-11-17
+LIBARCHIVE_VERSION=3.8.11                # 2026-10-30
 FLAC_VERSION=1.5.0                       # 2025-02-11
 LIBUCONTEXT_VERSION=1.5                  # 2025-12-12
 LIBUNWIND_VERSION=1.8.3                  # 2026-01-21
-BENCHMARK_VERSION=1.9.5                  # 2025-05-19
-BOOST_VERSION=1.91.0-1                   # 2026-04-23
-OPENSSL_VERSION=4.0.1                    # 2026-06-09
-LIBRESSL_VERSION=4.3.1                   # 2026-04-19
+BENCHMARK_VERSION=1.10.0                 # 2026-10-14
+BOOST_VERSION=1.92.0                     # 2026-08-12
+OPENSSL_VERSION=4.1.0                    # 2026-10-23
+LIBRESSL_VERSION=4.4.1                   # 2026-11-11
 CPPTRACE_VERSION=1.0.4                   # 2025-07-25
-FMT_VERSION=12.2.0                       # 2026-06-10
-XXHASH_VERSION=0.8.3                     # 2024-12-30
-LZ4_VERSION=1.10.0                       # 2024-07-22
-BROTLI_VERSION=1.2.0                     # 2025-10-27
+FMT_VERSION=12.2.1                       # 2026-11-07
+XXHASH_VERSION=0.8.4                     # 2026-09-19
+LZ4_VERSION=1.11.1                       # 2024-07-22
+BROTLI_VERSION=1.2.1                     # 2026-10-21
 ZSTD_VERSION=1.5.7                       # 2025-02-19
 LIBFUSE_VERSION=2.9.9                    # 2019-01-04
-LIBFUSE3_VERSION=3.18.2                  # 2026-03-18
+LIBFUSE3_VERSION=3.18.3                  # 2026-09-08
 MIMALLOC_VERSION=3.2.8                   # 2026-02-03
-JEMALLOC_VERSION=5.3.1                   # 2026-04-13
-XZ_VERSION=5.8.3                         # 2026-03-31
-LIBDWARF_VERSION=2.3.1                   # 2026-03-05
+JEMALLOC_VERSION=5.4.0                   # 2026-09-17
+XZ_VERSION=5.8.4                         # 2026-09-09
+LIBDWARF_VERSION=2.3.3                   # 2026-09-24
 NLOHMANN_VERSION=3.12.0                  # 2025-04-07
-UTFCPP_VERSION=4.1.1                     # 2026-05-20
+UTFCPP_VERSION=5.0.0                     # 2026-11-15
+DATE_VERSION=3.0.5                       # 2025-07-28
 RANGE_V3_VERSION=0.12.0                  # 2022-06-21
-PARALLEL_HASHMAP_VERSION=2.0.0           # 2025-01-21
+PARALLEL_HASHMAP_VERSION=2.1.0           # 2026-11-06
 
+LLVM_TARBALL="llvm-project-${LLVM_VERSION}.src.tar.xz"
 FILE_TARBALL="file-${FILE_VERSION}.tar.gz"
 BOOST_TARBALL="boost-${BOOST_VERSION}.tar.xz"
 LIBARCHIVE_TARBALL="libarchive-${LIBARCHIVE_VERSION}.tar.xz"
@@ -51,5 +54,6 @@ JEMALLOC_TARBALL="jemalloc-${JEMALLOC_VERSION}.tar.bz2"
 XZ_TARBALL="xz-${XZ_VERSION}.tar.xz"
 LIBDWARF_TARBALL="libdwarf-${LIBDWARF_VERSION}.tar.xz"
 UTFCPP_TARBALL="utfcpp-${UTFCPP_VERSION}.tar.gz"
+DATE_TARBALL="date-${DATE_VERSION}.tar.gz"
 RANGE_V3_TARBALL="range-v3-${RANGE_V3_VERSION}.tar.gz"
 PARALLEL_HASHMAP_TARBALL="parallel-hashmap-${PARALLEL_HASHMAP_VERSION}.tar.gz"

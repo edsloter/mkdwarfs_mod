@@ -24,7 +24,7 @@ boolean options). The following options are supported:
   is limited. *value* can be either `unlimited`, a size in bytes, or
   an integer value with a suffix of `k`, `m`, or `g` to indicate
   kibibytes, mebibytes, or gibibytes, respectively. The default is
-  `unlimited` on 64-bit systems and 32 MiB on 32-bit systems.
+  1 TiB on 64-bit systems and 32 MiB on 32-bit systems.
 
 - `open_mode=mmap`|`read`:
   Chooses between memory-mapped I/O (`mmap`) and using "standard" read
@@ -35,6 +35,21 @@ boolean options). The following options are supported:
   (`SIGBUS`). In such cases, you can try switching to `read` mode, which
   should prevent such crashes and deliver proper I/O error messages that
   can be useful for finding the root cause of the problem.
+
+### DWARFS\_LOG\_MEMORY\_USAGE
+
+The `DWARFS_LOG_MEMORY_USAGE` environment variable can be set to a
+file path to enable logging of memory usage statistics in TSV format.
+It will log `total` (i.e. `anon` + `file`), `anon`, `file`, and
+`allocated` memory usage in bytes over time. The `allocated` column
+is only present if DwarFS was build against `jemalloc`. This currently
+only works for `mkdwarfs`.
+
+### SOURCE\_DATE\_EPOCH
+
+The `SOURCE_DATE_EPOCH` environment variable is read by `mkdwarfs`
+and affects timestamps during fresh file system creation.
+See [mkdwarfs(1)](mkdwarfs.md) for details.
 
 ## AUTHOR
 

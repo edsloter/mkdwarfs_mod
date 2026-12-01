@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <initializer_list>
 #include <ranges>
 #include <regex>
 
@@ -52,6 +53,8 @@ using namespace std::literals::string_view_literals;
 
 namespace fs = std::filesystem;
 
+using test::kNoRdev;
+
 class mkdwarfs_build_options_test
     : public testing::TestWithParam<std::string_view> {
   DWARFS_SLOW_FIXTURE
@@ -61,11 +64,17 @@ TEST_P(mkdwarfs_build_options_test, basic) {
   auto opts = GetParam();
   auto options = test::parse_args(opts);
   std::string const image_file = "test.dwarfs";
-  std::vector<std::string> args = {
-      "-i", "/", "-o", image_file, "-C", "zstd:level=9", "--log-level=debug"};
-  args.insert(args.end(), options.begin(), options.end());
 
   auto t = mkdwarfs_tester::create_empty();
+
+  std::vector<std::string> args = {"-i",
+                                   "/",
+                                   "-o",
+                                   image_file,
+                                   "-C",
+                                   "zstd:level=9",
+                                   t.safe_log_level_opt(logger::DEBUG)};
+  args.insert(args.end(), options.begin(), options.end());
 
   t.add_root_dir();
   t.add_random_file_tree();
@@ -80,18 +89,65 @@ TEST_P(mkdwarfs_build_options_test, basic) {
   fs.dump(std::cout, {.features = reader::fsinfo_features::for_level(3)});
 }
 
+TEST(mkdwarfs_test, deprecated_nilsimsa_options) {
+  mkdwarfs_tester t;
+  ASSERT_EQ(0, t.run("-i / -o - --order=nilsimsa:max-children=1k:"
+                     "max-cluster-size=16"))
+      << t.err();
+  EXPECT_THAT(t.err(),
+              ::testing::HasSubstr(
+                  "nilsimsa option 'max-children' is deprecated and ignored"));
+  EXPECT_THAT(
+      t.err(),
+      ::testing::HasSubstr(
+          "nilsimsa option 'max-cluster-size' is deprecated and ignored"));
+}
+
+TEST(mkdwarfs_test, nilsimsa_reproducible) {
+  auto build = [](unsigned workers, std::string const& order) {
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    std::mt19937_64 rng{42};
+    // More than the exhaustive tail, so exercise projection traversal.
+    for (unsigned i = 0; i < 600; ++i) {
+      t.os->add_file("/file" + std::to_string(i),
+                     test::create_random_string(512, rng));
+    }
+    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1", "--reproducible",
+                        "--no-history-command-line", "--order=" + order,
+                        "--num-workers=" + std::to_string(workers),
+                        "--num-scanner-workers=" + std::to_string(workers),
+                        "--num-segmenter-workers=" + std::to_string(workers)}))
+        << t.err();
+    return t.out();
+  };
+  auto expected = build(1, "nilsimsa");
+  EXPECT_EQ(expected, build(4, "nilsimsa:passes=8:window=24:offset=8"));
+  EXPECT_EQ(expected, build(2, "nilsimsa:offset=0:max-children=1"));
+  EXPECT_EQ(expected, build(4, "nilsimsa:seed=0"));
+  auto seeded = build(1, "nilsimsa:seed=42");
+  EXPECT_EQ(seeded, build(4, "nilsimsa:seed=42"));
+}
+
 namespace {
 
-constexpr std::array<std::string_view, 8> const build_options = {
-    "--categorize --order=none --file-hash=none",
+constexpr std::array<std::string_view, 13> const build_options = {
+    "--categorize --order=none --no-dedupe",
     "--categorize=pcmaudio --order=path",
-    "--categorize --order=revpath --file-hash=sha512",
+    "--categorize --order=revpath",
     "--categorize=pcmaudio,incompressible --order=similarity",
     "--categorize --order=nilsimsa --time-resolution=30",
     "--categorize --order=nilsimsa:max-children=1k --time-resolution=hour",
     "--categorize --order=nilsimsa:max-cluster-size=16:max-children=16 "
     "--max-similarity-size=1M",
+    "--categorize --order=nilsimsa:passes=8:window=8:offset=0 "
+    "--max-similarity-size=1M",
+    "--categorize --order=nilsimsa:passes=8:window=64:offset=8 "
+    "--max-similarity-size=1M",
+    "--categorize --order=nilsimsa:seed=18446744073709551615",
     "--categorize -B4 -S18",
+    "--order=none --num-file-prep-workers=2 --file-prep-queue-size=2",
+    "--categorize --order=none --num-file-prep-workers=0",
 };
 
 } // namespace
@@ -118,15 +174,17 @@ std::map<std::string_view, writer::debug_filter_mode> const debug_filter_modes{
 
 class tool_filter_test
     : public testing::TestWithParam<
-          std::tuple<test::filter_test_data, std::string_view>> {};
+          std::tuple<test::filter_test_data, std::string_view, size_t>> {};
 
 TEST_P(tool_filter_test, debug_filter) {
-  auto [data, mode] = GetParam();
+  auto [data, mode, num_walker_threads] = GetParam();
   auto t = mkdwarfs_tester::create_empty();
   t.add_test_file_tree();
   t.fa->set_file("filter.txt", data.filter());
-  ASSERT_EQ(0, t.run({"-i", "/", "-F", ". filter.txt",
-                      "--debug-filter=" + std::string(mode)}))
+  ASSERT_EQ(0,
+            t.run({"-i", "/", "-F", ". filter.txt",
+                   "--num-walk-workers=" + std::to_string(num_walker_threads),
+                   "--debug-filter=" + std::string(mode)}))
       << t.err();
   auto expected = data.get_expected_filter_output(debug_filter_modes.at(mode));
   EXPECT_EQ(expected, t.out());
@@ -135,7 +193,8 @@ TEST_P(tool_filter_test, debug_filter) {
 INSTANTIATE_TEST_SUITE_P(
     mkdwarfs_test, tool_filter_test,
     ::testing::Combine(::testing::ValuesIn(dwarfs::test::get_filter_tests()),
-                       ::testing::ValuesIn(debug_filter_mode_names)));
+                       ::testing::ValuesIn(debug_filter_mode_names),
+                       ::testing::Values(1, 4)));
 
 TEST(mkdwarfs_test, filter_recursion) {
   auto t = mkdwarfs_tester::create_empty();
@@ -177,7 +236,7 @@ TEST(mkdwarfs_test, filesystem_header) {
   EXPECT_EQ(header, hdr->as_string());
 
   auto os = std::make_shared<test::os_access_mock>();
-  os->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
+  os->add("", {1, 040755, 1, 0, 0, 10, kNoRdev, 0, 0, 0});
   os->add_file("image.dwarfs", image);
 
   {
@@ -200,7 +259,7 @@ TEST(mkdwarfs_test, filesystem_header) {
 TEST(mkdwarfs_test, recoverable_errors) {
   {
     mkdwarfs_tester t;
-    t.os->set_access_fail("/somedir/ipsum.py");
+    t.os->set_open_fail("/somedir/ipsum.py");
     EXPECT_EQ(2, t.run("-i / -o - -l4")) << t.err();
     EXPECT_THAT(t.err(),
                 ::testing::HasSubstr("filesystem created with 1 error"));
@@ -208,8 +267,8 @@ TEST(mkdwarfs_test, recoverable_errors) {
 
   {
     mkdwarfs_tester t;
-    t.os->set_access_fail("/somedir/ipsum.py");
-    t.os->set_access_fail("/baz.pl");
+    t.os->set_open_fail("/somedir/ipsum.py");
+    t.os->set_open_fail("/baz.pl");
     EXPECT_EQ(2, t.run("-i / -o - -l4")) << t.err();
     EXPECT_THAT(t.err(),
                 ::testing::HasSubstr("filesystem created with 2 errors"));
@@ -384,27 +443,61 @@ TEST_P(map_file_error_test, delayed) {
                                        .max_name_len = 8,
                                        .with_errors = true});
 
-  static constexpr size_t const kSizeSmall{1 << 10};
-  static constexpr size_t const kSizeLarge{1 << 20};
-  auto gen_small = [] { return test::loremipsum(kSizeLarge); };
-  auto gen_large = [] { return test::loremipsum(kSizeLarge); };
-  t.os->add("large_link1", {43, 0100755, 2, 1000, 100, kSizeLarge, 42, 0, 0, 0},
-            gen_large);
-  t.os->add("large_link2", {43, 0100755, 2, 1000, 100, kSizeLarge, 42, 0, 0, 0},
-            gen_large);
-  t.os->add("small_link1", {44, 0100755, 2, 1000, 100, kSizeSmall, 42, 0, 0, 0},
-            gen_small);
-  t.os->add("small_link2", {44, 0100755, 2, 1000, 100, kSizeSmall, 42, 0, 0, 0},
-            gen_small);
-  for (auto const& link :
-       {"large_link1", "large_link2", "small_link1", "small_link2"}) {
-    t.os->set_map_file_error(
-        fs::path{"/"} / link,
-        std::make_exception_ptr(std::runtime_error("map_file_error")), 0);
-  }
-
   {
-    std::mt19937_64 rng{42};
+    auto seed = std::chrono::system_clock::now().time_since_epoch().count();
+    SCOPED_TRACE(fmt::format("seed={}", seed));
+    std::mt19937_64 rng{static_cast<uint64_t>(seed)};
+
+    static constexpr size_t const kSizeSmall{1 << 10};
+    static constexpr size_t const kSizeLarge{1 << 20};
+    test::lz_synthetic_generator gen({.text_mode = true, .seed = rng()});
+    auto content_small1 = gen.generate(kSizeSmall);
+    auto content_small2 = gen.generate(kSizeSmall);
+    auto content_large1 = gen.generate(kSizeLarge);
+    auto content_large2 = gen.generate(kSizeLarge);
+
+    auto st_large1 =
+        t.os->add_file("large_link1", content_large1, {.nlink = 2});
+    files.emplace_back("large_link1", content_large1);
+
+    t.os->add_file("large_link2", content_large1,
+                   {.ino = st_large1.ino, .nlink = 2});
+    files.emplace_back("large_link2", content_large1);
+
+    t.os->add_file("large_copy1", content_large2);
+    files.emplace_back("large_copy1", content_large2);
+
+    auto st_small = t.os->add_file("small_link1", content_small1, {.nlink = 2});
+    files.emplace_back("small_link1", content_small1);
+
+    t.os->add_file("small_link2", content_small1,
+                   {.ino = st_small.ino, .nlink = 2});
+    files.emplace_back("small_link2", content_small1);
+
+    t.os->add_file("small_copy1", content_small2);
+    files.emplace_back("small_copy1", content_small2);
+
+    auto set_map_file_error = [&](std::initializer_list<std::string> names,
+                                  int after_n_attempts = 0) {
+      std::vector<fs::path> paths;
+      for (auto const& name : names) {
+        paths.push_back(fs::path{"/"} / name);
+      }
+      t.os->set_map_file_error(
+          paths, std::make_exception_ptr(std::runtime_error("map_file_error")),
+          after_n_attempts);
+    };
+
+    if (rng() % 4 == 0) {
+      set_map_file_error({"large_link1", "large_link2"}, rng() % 4);
+    }
+
+    if (rng() % 4 == 0) {
+      set_map_file_error({"large_copy1"}, rng() % 4);
+    }
+
+    set_map_file_error({"small_link1", "small_link2"}, 1);
+    set_map_file_error({"small_copy1"}, 1);
 
     for (auto const& p : fs::recursive_directory_iterator(audio_data_dir)) {
       if (p.is_regular_file()) {
@@ -412,10 +505,7 @@ TEST_P(map_file_error_test, delayed) {
         files.emplace_back(fp, read_file(p.path()));
 
         if (rng() % 2 == 0) {
-          t.os->set_map_file_error(
-              fs::path{"/"} / fp,
-              std::make_exception_ptr(std::runtime_error("map_file_error")),
-              rng() % 4);
+          set_map_file_error({fp.string()}, rng() % 4);
         }
       }
     }
@@ -437,19 +527,24 @@ TEST_P(map_file_error_test, delayed) {
   {
     auto large_link1 = fs.find("/large_link1");
     auto large_link2 = fs.find("/large_link2");
+    auto large_copy1 = fs.find("/large_copy1");
     auto small_link1 = fs.find("/small_link1");
     auto small_link2 = fs.find("/small_link2");
+    auto small_copy1 = fs.find("/small_copy1");
 
     ASSERT_TRUE(large_link1);
     ASSERT_TRUE(large_link2);
+    ASSERT_TRUE(large_copy1);
     ASSERT_TRUE(small_link1);
     ASSERT_TRUE(small_link2);
     EXPECT_EQ(large_link1->inode().inode_num(),
               large_link2->inode().inode_num());
+    EXPECT_NE(large_link1->inode().inode_num(),
+              large_copy1->inode().inode_num());
     EXPECT_EQ(small_link1->inode().inode_num(),
               small_link2->inode().inode_num());
-    EXPECT_EQ(0, fs.getattr(large_link1->inode()).size());
-    EXPECT_EQ(0, fs.getattr(small_link1->inode()).size());
+    EXPECT_NE(small_link1->inode().inode_num(),
+              small_copy1->inode().inode_num());
   }
 
   std::unordered_map<fs::path, std::string, fs_path_hash> actual_files;
@@ -475,7 +570,7 @@ TEST_P(map_file_error_test, delayed) {
 
   for (auto const& [path, data] : files) {
     auto it = actual_files.find(path);
-    ASSERT_NE(actual_files.end(), it);
+    ASSERT_NE(actual_files.end(), it) << path;
     if (!it->second.empty()) {
       EXPECT_EQ(data, it->second);
       ++num_non_empty;
@@ -509,12 +604,12 @@ TEST_P(map_file_error_test, delayed) {
     auto it = original_files.find(path.relative_path());
     ASSERT_NE(original_files.end(), it);
     std::cout << "--- original (" << it->second.size() << " bytes) ---\n";
-    std::cout << hexdump(it->second) << "\n";
+    // std::cout << hexdump(it->second) << "\n";
   }
 
   auto dump = t.fa->get_file("inodes.dump");
   ASSERT_TRUE(dump);
-  if (extra_args.find("--file-hash=none") == std::string::npos) {
+  if (extra_args.find("--no-dedupe") == std::string::npos) {
     EXPECT_THAT(dump.value(), ::testing::HasSubstr("(invalid)"))
         << dump.value();
   }
@@ -534,14 +629,14 @@ TEST_P(map_file_error_test, delayed) {
 namespace {
 
 std::array const map_file_error_args{
-    "",
+    "--num-walk-workers=8",
     "--categorize",
     "--order=revpath",
     "--order=revpath --categorize",
-    "--file-hash=none",
-    "--file-hash=none --categorize",
-    "--file-hash=none --order=revpath",
-    "--file-hash=none --order=revpath --categorize",
+    "--no-dedupe --num-walk-workers=8",
+    "--no-dedupe --categorize",
+    "--no-dedupe --order=revpath",
+    "--no-dedupe --order=revpath --categorize",
 };
 
 } // namespace
@@ -553,7 +648,7 @@ TEST(block_cache, sequential_access_detector) {
   auto t = mkdwarfs_tester::create_empty();
   t.add_root_dir();
   auto paths = t.add_random_file_tree({.avg_size = 4096.0, .dimension = 10});
-  ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1", "-S14", "--file-hash=none"}))
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1", "-S14", "--no-dedupe"}))
       << t.err();
   auto image = t.out();
 
@@ -573,8 +668,7 @@ TEST(block_cache, sequential_access_detector) {
           image,
           {.block_cache = {.max_bytes = 256 * 1024,
                            .sequential_access_detector_threshold = thresh}});
-      auto info =
-          fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+      auto info = fsinfo_json(fs, 3);
       for (auto const& s : info["sections"]) {
         if (s["type"] == "BLOCK") {
           ++block_count;
@@ -886,7 +980,8 @@ TEST_P(fragment_order_test, basic) {
   t.os->add_file("c/d", 16, true);
   t.os->add_file("e", 32, true);
 
-  ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "--log-level=verbose",
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file,
+                      t.safe_log_level_opt(logger::VERBOSE),
                       "--order=" + std::string{option}, "-B0"}))
       << t.err();
 
@@ -923,6 +1018,106 @@ TEST_P(fragment_order_test, basic) {
 INSTANTIATE_TEST_SUITE_P(dwarfs, fragment_order_test,
                          ::testing::ValuesIn(fragment_orders));
 
+TEST(mkdwarfs_test, explicit_order_multiple_sources) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->add_dir("/");
+  t.os->add_dir("/first");
+  t.os->add_dir("/second");
+  t.os->add_dir("/named");
+  t.os->add_dir("/named/dir");
+  t.os->add_file("/first/one.txt", "first file");
+  t.os->add_file("/second/two.txt", "second file");
+  t.os->add_file("/named/dir/three.txt", "third file");
+  t.fa->set_file("order.dat", "/dir/three.txt\n/two.txt\none.txt\n");
+
+  ASSERT_EQ(0, t.run({"-o", "test.dwarfs", "-l1", "-B0",
+                      "--order=explicit:file=order.dat", "--", "/first/",
+                      "/second/", "/named/dir"}))
+      << t.err();
+
+  auto image = t.fs_from_file("test.dwarfs");
+  std::vector<std::pair<size_t, std::string>> offsets;
+
+  for (auto const& path : {"/one.txt", "/two.txt", "/dir/three.txt"}) {
+    auto file = image.find(path);
+    ASSERT_TRUE(file) << path;
+    auto info = image.get_inode_info(file->inode());
+    offsets.emplace_back(info["chunks"][0]["offset"].get<size_t>(), path);
+  }
+
+  std::ranges::sort(offsets);
+  std::vector<std::string> ordered_paths;
+
+  for (auto const& item : offsets) {
+    ordered_paths.push_back(item.second);
+  }
+
+  EXPECT_EQ(
+      (std::vector<std::string>{"/dir/three.txt", "/two.txt", "/one.txt"}),
+      ordered_paths);
+}
+
+TEST(mkdwarfs_test, explicit_order_partial_list) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.os->add_dir("/");
+  t.os->add_dir("/source");
+  for (auto const& name : {"a", "b", "c", "d"}) {
+    t.os->add_file("/source/" + std::string(name), std::string(name));
+  }
+  t.fa->set_file("order.dat", "d\nb\n");
+
+  ASSERT_EQ(0, t.run({"-i", "/source", "-o", "test.dwarfs", "-l1", "-B0",
+                      "--order=explicit:file=order.dat"}))
+      << t.err();
+
+  auto image = t.fs_from_file("test.dwarfs");
+  auto get_offset = [&](char const* name) {
+    auto const file = image.find(std::string("/") + name);
+    if (!file) {
+      ADD_FAILURE() << "missing file " << name;
+      return size_t{0};
+    }
+    return image.get_inode_info(file->inode())["chunks"][0]["offset"]
+        .get<size_t>();
+  };
+
+  auto const d = get_offset("d");
+  auto const b = get_offset("b");
+  auto const a = get_offset("a");
+  auto const c = get_offset("c");
+  EXPECT_LT(d, b);
+  EXPECT_LT(b, a);
+  EXPECT_LT(b, c);
+}
+
+TEST(mkdwarfs_test, explicit_order_single_input_relative_paths) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->add_dir("/");
+  t.os->add_dir("/source");
+  t.os->add_file("/source/one.txt", "first file");
+  t.os->add_file("/source/two.txt", "second file");
+  t.fa->set_file("order.dat", "/two.txt\none.txt\n");
+
+  ASSERT_EQ(0, t.run({"-i", "/source", "-o", "test.dwarfs", "-l1", "-B0",
+                      "--order=explicit:file=order.dat"}))
+      << t.err();
+
+  auto image = t.fs_from_file("test.dwarfs");
+  auto first = image.find("/one.txt");
+  auto second = image.find("/two.txt");
+
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+
+  auto first_info = image.get_inode_info(first->inode());
+  auto second_info = image.get_inode_info(second->inode());
+
+  EXPECT_LT(second_info["chunks"][0]["offset"].get<size_t>(),
+            first_info["chunks"][0]["offset"].get<size_t>());
+}
+
 class mkdwarfs_progress_test : public testing::TestWithParam<char const*> {
   DWARFS_SLOW_FIXTURE
 };
@@ -936,7 +1131,6 @@ TEST_P(mkdwarfs_progress_test, basic) {
                                 "-o",
                                 image_file,
                                 "-l1",
-                                "--file-hash=sha512",
                                 "--categorize",
                                 "--incompressible-zstd-level=19",
                                 "--order=nilsimsa",
@@ -993,7 +1187,8 @@ TEST(mkdwarfs_test, hotness_categorizer) {
   t.fa->set_file("hot", hot_files.str());
 
   ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "--categorize=hotness",
-                      "--hotness-list=hot", "-B0", "-l1", "--log-level=debug"}))
+                      "--hotness-list=hot", "-B0", "-l1",
+                      t.safe_log_level_opt(logger::DEBUG)}))
       << t.err();
 
   auto fs = t.fs_from_file(image_file);
@@ -1018,6 +1213,106 @@ TEST(mkdwarfs_test, hotness_categorizer) {
     auto info = fs.get_inode_info(dev->inode());
     EXPECT_EQ(info["chunks"][0]["category"].get<std::string>(), "<default>");
   }
+}
+
+TEST(mkdwarfs_test, hotness_categorizer_multiple_sources) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->add_dir("/");
+  t.os->add_dir("/first");
+  t.os->add_dir("/second");
+  t.os->add_dir("/second/sub");
+  t.os->add_file("/first/one.txt", "first file contents");
+  t.os->add_file("/second/sub/two.txt", "second file contents");
+  t.fa->set_file("hot", "sub/two.txt\n");
+
+  ASSERT_EQ(0, t.run({"-o", "test.dwarfs", "-l1", "-B0", "--categorize=hotness",
+                      "--hotness-list=hot", "--", "/first/", "/second/"}))
+      << t.err();
+
+  auto fs = t.fs_from_file("test.dwarfs");
+  auto hot = fs.find("/sub/two.txt");
+  auto cold = fs.find("/one.txt");
+
+  ASSERT_TRUE(hot);
+  ASSERT_TRUE(cold);
+
+  auto hot_info = fs.get_inode_info(hot->inode());
+  auto cold_info = fs.get_inode_info(cold->inode());
+
+  EXPECT_EQ("hotness", hot_info["chunks"][0]["category"].get<std::string>());
+  EXPECT_EQ("<default>", cold_info["chunks"][0]["category"].get<std::string>());
+}
+
+TEST(mkdwarfs_test, hotness_and_explicit_order_multiple_sources_dereferenced) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->add_dir("/");
+  t.os->add_dir("/first");
+  t.os->add_dir("/second");
+  t.os->add_dir("/backing");
+  t.os->add_file("/backing/a", "first hot file");
+  t.os->add_file("/backing/b", "second hot file");
+  t.os->add_file("/second/cold.txt", "cold file");
+  t.os->add_symlink("/first/one.txt", "/backing/a");
+  t.os->add_symlink("/second/two.txt", "/backing/b");
+
+  t.fa->set_file("hot", "/one.txt\ntwo.txt\n");
+  t.fa->set_file("order.dat", "/two.txt\none.txt\n");
+
+  ASSERT_EQ(0,
+            t.run({"-o", "test.dwarfs", "-l1", "-B0", "--dereference=symlinks",
+                   "--categorize=hotness", "--hotness-list=hot",
+                   "--order=hotness::explicit:file=order.dat", "--", "/first/",
+                   "/second/"}))
+      << t.err();
+
+  auto image = t.fs_from_file("test.dwarfs");
+  auto first = image.find("/one.txt");
+  auto second = image.find("/two.txt");
+  auto cold = image.find("/cold.txt");
+
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(cold);
+
+  auto first_info = image.get_inode_info(first->inode());
+  auto second_info = image.get_inode_info(second->inode());
+  auto cold_info = image.get_inode_info(cold->inode());
+
+  EXPECT_EQ("hotness", first_info["chunks"][0]["category"].get<std::string>());
+  EXPECT_EQ("hotness", second_info["chunks"][0]["category"].get<std::string>());
+  EXPECT_EQ("<default>", cold_info["chunks"][0]["category"].get<std::string>());
+  EXPECT_LT(second_info["chunks"][0]["offset"].get<size_t>(),
+            first_info["chunks"][0]["offset"].get<size_t>());
+}
+
+TEST(mkdwarfs_test, hotness_categorizer_named_source) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->add_dir("/");
+  t.os->add_dir("/data");
+  t.os->add_dir("/data/dir");
+  t.os->add_file("/data/dir/hot.txt", "hot file contents");
+  t.os->add_file("/data/dir/cold.txt", "cold file contents");
+  t.fa->set_file("hot", "/dir/hot.txt\n");
+
+  ASSERT_EQ(0, t.run({"-o", "test.dwarfs", "-l1", "--categorize=hotness",
+                      "--hotness-list=hot", "-B0", "--", "/data/dir"}))
+      << t.err();
+
+  auto fs = t.fs_from_file("test.dwarfs");
+  auto hot = fs.find("/dir/hot.txt");
+  auto cold = fs.find("/dir/cold.txt");
+
+  ASSERT_TRUE(hot);
+  ASSERT_TRUE(cold);
+
+  EXPECT_EQ("hotness", fs.get_inode_info(hot->inode())["chunks"][0]["category"]
+                           .get<std::string>());
+  EXPECT_EQ("<default>",
+            fs.get_inode_info(cold->inode())["chunks"][0]["category"]
+                .get<std::string>());
 }
 
 TEST(mkdwarfs_test, hotness_categorizer_cannot_open_hotness_file) {
@@ -1070,12 +1365,34 @@ TEST(mkdwarfs_test, hotness_categorizer_duplicate_path_in_hotness_list) {
               ::testing::HasSubstr("duplicate path in hotness list: 'foo.pl'"));
 }
 
+#ifdef _WIN32
+TEST(mkdwarfs_test, hotness_categorizer_duplicate_mixed_separators) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.os->add_dir("/");
+  t.os->add_file("/file", "contents");
+  t.fa->set_file("hot", "sub/two.txt\nsub\\two.txt\n");
+
+  EXPECT_NE(0, t.run({"-i", "/", "-o", "-", "--categorize=hotness",
+                      "--hotness-list=hot", "-B0"}))
+      << t.err();
+  EXPECT_THAT(t.err(), ::testing::HasSubstr("duplicate path in hotness list"));
+}
+#endif
+
 TEST(mkdwarfs_test, unknown_compression) {
   mkdwarfs_tester t;
 
   EXPECT_NE(0, t.run({"-i", "/", "-o", "-", "-C", "WeIrDcOmP"})) << t.err();
 
   EXPECT_THAT(t.err(), ::testing::HasSubstr("unknown compression: WeIrDcOmP"));
+}
+
+TEST(mkdwarfs_test, reject_zero_file_preparation_queue_size) {
+  mkdwarfs_tester t;
+  EXPECT_NE(0, t.run({"-i", "/", "-o", "-", "--num-file-prep-workers=2",
+                      "--file-prep-queue-size=0"}));
+  EXPECT_THAT(t.err(),
+              ::testing::HasSubstr("--file-prep-queue-size must be positive"));
 }
 
 TEST(mkdwarfs_test, cannot_use_hollow_with_no_sparse_files) {
@@ -1190,7 +1507,216 @@ TEST_P(mkdwarfs_multi_device_test, inodes_from_different_devices_are_distinct) {
   };
 
   EXPECT_EQ(expected_hardlink_groups, hardlink_groups);
+
+  auto const features = fsinfo_json_features(fs);
+  EXPECT_THAT(features, ::testing::IsEmpty());
 }
 
 INSTANTIATE_TEST_SUITE_P(dwarfs, mkdwarfs_multi_device_test,
-                         ::testing::Values("none"sv, "xxh3-128"sv));
+                         ::testing::Values("none"sv, "blake3-256"sv));
+
+class mkdwarfs_hardlink_test : public testing::TestWithParam<bool> {};
+
+TEST_P(mkdwarfs_hardlink_test, non_file_hardlinks_are_preserved) {
+  bool const no_hardlink_table = GetParam();
+
+  auto const data0 = test::create_random_string(128);
+  auto const data1 = test::create_random_string(128);
+  auto const data2 = test::create_random_string(128);
+
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+
+  t.os->add_dir("dev1", {.ino = 1, .dev = 0});
+  t.os->add_dir("dev2", {.ino = 2, .dev = 0});
+
+  // regular files
+  t.os->add_file("file-a", data0, {.ino = 10, .nlink = 2, .dev = 0});
+  t.os->add_file("file-b", data0, {.ino = 10, .nlink = 2, .dev = 0});
+  t.os->add_file("dev1/file", data1, {.ino = 10, .dev = 1});
+  t.os->add_file("dev2/file-a", data2, {.ino = 10, .nlink = 2, .dev = 2});
+  t.os->add_file("dev2/file-b", data2, {.ino = 10, .nlink = 2, .dev = 2});
+
+  // symlinks
+  t.os->add("link-a",
+            {.ino = 20, .mode = 0120777, .nlink = 2, .size = 7, .dev = 0},
+            "target0");
+  t.os->add("link-b",
+            {.ino = 20, .mode = 0120777, .nlink = 2, .size = 7, .dev = 0},
+            "target0");
+  t.os->add("dev1/link", {.ino = 20, .mode = 0120777, .size = 7, .dev = 1},
+            "target1");
+  t.os->add("dev2/link-a",
+            {.ino = 20, .mode = 0120777, .nlink = 2, .size = 7, .dev = 2},
+            "target2");
+  t.os->add("dev2/link-b",
+            {.ino = 20, .mode = 0120777, .nlink = 2, .size = 7, .dev = 2},
+            "target2");
+
+  // char devices
+  t.os->add("char-a",
+            {.ino = 30, .mode = 0020600, .nlink = 2, .rdev = {1, 1}, .dev = 0});
+  t.os->add("char-b",
+            {.ino = 30, .mode = 0020600, .nlink = 2, .rdev = {1, 1}, .dev = 0});
+  t.os->add("dev1/char",
+            {.ino = 30, .mode = 0020600, .rdev = {1, 2}, .dev = 1});
+  t.os->add("dev2/char-a",
+            {.ino = 30, .mode = 0020600, .nlink = 2, .rdev = {1, 3}, .dev = 2});
+  t.os->add("dev2/char-b",
+            {.ino = 30, .mode = 0020600, .nlink = 2, .rdev = {1, 3}, .dev = 2});
+
+  // block devices
+  t.os->add("block-a",
+            {.ino = 40, .mode = 0060600, .nlink = 2, .rdev = {2, 1}, .dev = 0});
+  t.os->add("block-b",
+            {.ino = 40, .mode = 0060600, .nlink = 2, .rdev = {2, 1}, .dev = 0});
+  t.os->add("dev1/block",
+            {.ino = 40, .mode = 0060600, .rdev = {2, 2}, .dev = 1});
+  t.os->add("dev2/block-a",
+            {.ino = 40, .mode = 0060600, .nlink = 2, .rdev = {2, 3}, .dev = 2});
+  t.os->add("dev2/block-b",
+            {.ino = 40, .mode = 0060600, .nlink = 2, .rdev = {2, 3}, .dev = 2});
+
+  // FIFOs
+  t.os->add("fifo-a", {.ino = 50, .mode = 0010644, .nlink = 2, .dev = 0});
+  t.os->add("fifo-b", {.ino = 50, .mode = 0010644, .nlink = 2, .dev = 0});
+  t.os->add("dev1/fifo", {.ino = 50, .mode = 0010644, .dev = 1});
+  t.os->add("dev2/fifo-a", {.ino = 50, .mode = 0010644, .nlink = 2, .dev = 2});
+  t.os->add("dev2/fifo-b", {.ino = 50, .mode = 0010644, .nlink = 2, .dev = 2});
+
+  // sockets
+  t.os->add("socket-a", {.ino = 60, .mode = 0140644, .nlink = 2, .dev = 0});
+  t.os->add("socket-b", {.ino = 60, .mode = 0140644, .nlink = 2, .dev = 0});
+  t.os->add("dev1/socket", {.ino = 60, .mode = 0140644, .dev = 1});
+  t.os->add("dev2/socket-a",
+            {.ino = 60, .mode = 0140644, .nlink = 2, .dev = 2});
+  t.os->add("dev2/socket-b",
+            {.ino = 60, .mode = 0140644, .nlink = 2, .dev = 2});
+
+  std::vector<std::string> args{
+      "-i", "/", "-o", "-", "--with-devices", "--with-specials"};
+
+  if (no_hardlink_table) {
+    args.push_back("--no-hardlink-table");
+  }
+
+  ASSERT_EQ(0, t.run(args)) << t.err();
+
+  auto fs = t.fs_from_stdout();
+
+  auto inode_of = [&](std::string_view path) {
+    return fs.find(path).value().inode().inode_num();
+  };
+
+  auto contents_of = [&](std::string_view path) {
+    return fs.read_string(inode_of(path));
+  };
+
+  EXPECT_EQ(data0, contents_of("file-a"));
+  EXPECT_EQ(data0, contents_of("file-b"));
+  EXPECT_EQ(data1, contents_of("dev1/file"));
+  EXPECT_EQ(data2, contents_of("dev2/file-a"));
+  EXPECT_EQ(data2, contents_of("dev2/file-b"));
+
+  std::set<std::string> const expected_paths{
+      // regular files
+      "file-a",
+      "file-b",
+      "dev1/file",
+      "dev2/file-a",
+      "dev2/file-b",
+
+      // symlinks
+      "link-a",
+      "link-b",
+      "dev1/link",
+      "dev2/link-a",
+      "dev2/link-b",
+
+      // char devices
+      "char-a",
+      "char-b",
+      "dev1/char",
+      "dev2/char-a",
+      "dev2/char-b",
+
+      // block devices
+      "block-a",
+      "block-b",
+      "dev1/block",
+      "dev2/block-a",
+      "dev2/block-b",
+
+      // FIFOs
+      "fifo-a",
+      "fifo-b",
+      "dev1/fifo",
+      "dev2/fifo-a",
+      "dev2/fifo-b",
+
+      // sockets
+      "socket-a",
+      "socket-b",
+      "dev1/socket",
+      "dev2/socket-a",
+      "dev2/socket-b",
+  };
+
+  std::map<uint64_t, std::set<std::string>> inodes;
+  std::set<std::string> seen_paths;
+
+  fs.walk([&](auto const& dev) {
+    auto const path = dev.unix_path();
+
+    if (expected_paths.contains(path)) {
+      seen_paths.insert(path);
+      inodes[dev.inode().inode_num()].insert(path);
+    }
+  });
+
+  EXPECT_EQ(expected_paths, seen_paths);
+
+  EXPECT_EQ(18, inodes.size());
+
+  std::set<std::set<std::string>> hardlink_groups;
+
+  for (auto const& [inode_num, paths] : inodes) {
+    if (paths.size() > 1) {
+      hardlink_groups.insert(paths);
+    }
+  }
+
+  std::set<std::set<std::string>> const expected_hardlink_groups{
+      // regular files
+      {"file-a", "file-b"},
+      {"dev2/file-a", "dev2/file-b"},
+
+      // symlinks
+      {"link-a", "link-b"},
+      {"dev2/link-a", "dev2/link-b"},
+
+      // char devices
+      {"char-a", "char-b"},
+      {"dev2/char-a", "dev2/char-b"},
+
+      // block devices
+      {"block-a", "block-b"},
+      {"dev2/block-a", "dev2/block-b"},
+
+      // FIFOs
+      {"fifo-a", "fifo-b"},
+      {"dev2/fifo-a", "dev2/fifo-b"},
+
+      // sockets
+      {"socket-a", "socket-b"},
+      {"dev2/socket-a", "dev2/socket-b"},
+  };
+
+  EXPECT_EQ(expected_hardlink_groups, hardlink_groups);
+
+  auto const features = fsinfo_json_features(fs);
+  EXPECT_THAT(features, ::testing::UnorderedElementsAre(
+                            "device_major_minor", "non_regfile_hardlinks"));
+}
+
+INSTANTIATE_TEST_SUITE_P(dwarfs, mkdwarfs_hardlink_test, ::testing::Bool());

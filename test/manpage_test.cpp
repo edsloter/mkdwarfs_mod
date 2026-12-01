@@ -108,11 +108,34 @@ INSTANTIATE_TEST_SUITE_P(dwarfs, manpage_render_test,
                          ::testing::Combine(::testing::ValuesIn(render_tests),
                                             ::testing::Bool()));
 
+TEST(manpage_stream_test, inline_styles_and_extended_layout) {
+  // The extended style mask (0x13) looks like a line marker; it must not
+  // terminate the line. The extended layout allows uncommon indentation.
+  constexpr char data[] = "\020Simple \002bold\001 and \003italic"
+                          "\037\003\005\001\006raw UTF-8: \303\274"
+                          "\020"
+                          "\020\007\023mixed";
+  manpage::document const doc{data, sizeof(data) - 1};
+
+  EXPECT_EQ(render_manpage(doc, 80, false),
+            "Simple bold and italic\n   raw UTF-8: \303\274\n\nmixed\n");
+  EXPECT_NE(render_manpage(doc, 80, true), render_manpage(doc, 80, false));
+}
+
+TEST(manpage_stream_test, adjacent_fragments_preserve_punctuation_wrapping) {
+  // Even a repeated style command starts another fragment; the lookahead
+  // for punctuation must behave just like the original element array.
+  constexpr char data[] = "\020abcdefghijklmnop\001.";
+  manpage::document const doc{data, sizeof(data) - 1};
+  EXPECT_EQ(render_manpage(doc, 20, false), "\nabcdefghijklmnop\n.\n");
+}
+
 namespace {
 
 std::regex const boost_po_option{R"(\n\s+(-(\w)\s+\[\s+)?--(\w[\w-]*\w))"};
-std::regex const manpage_option{R"(\n\s+(-(\w),\s+)?--(\w[\w-]*\w))"};
+std::regex const manpage_option{R"(\n\s{8}(-(\w),\s+)?--(\w[\w-]*\w))"};
 std::regex const fuse_option{R"(\n\s+-o\s+([\w()]+))"};
+std::regex const fuse_man_option{R"(\n\s{8}-o\s+([\w()]+))"};
 
 std::map<std::string, std::string>
 parse_options(std::string const& text, std::regex const& re, bool is_fuse) {
@@ -181,7 +204,7 @@ TEST_P(manpage_coverage_test, options) {
   auto help_opts = parse_options(
       help, tool.is_fuse ? fuse_option : boost_po_option, tool.is_fuse);
   auto man_opts = parse_options(
-      man, tool.is_fuse ? fuse_option : manpage_option, tool.is_fuse);
+      man, tool.is_fuse ? fuse_man_option : manpage_option, tool.is_fuse);
 
   if (tool.is_fuse) {
     man_opts.erase("allow_root");
@@ -213,115 +236,35 @@ TEST_P(manpage_coverage_test, options) {
     }
   }
 
+#ifndef DWARFS_HAVE_LIBMAGIC
+  if (tool_name == "mkdwarfs") {
+    man_opts.erase("libmagic-category");
+    man_opts.erase("libmagic-database");
+    man_opts.erase("libmagic-max-bytes");
+  }
+#endif
+
   if (tool_name == "dwarfsextract") {
 #ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
     man_opts.erase("format");
     man_opts.erase("format-filters");
     man_opts.erase("format-options");
 #endif
-#ifndef DWARFS_PERFMON_ENABLED
-    man_opts.erase("perfmon");
-    man_opts.erase("perfmon-trace");
-#endif
     man_opts.erase("pattern");
   }
 
+#ifndef DWARFS_PERFMON_ENABLED
+  if (tool_name == "dwarfsextract" || tool_name == "dwarfsck") {
+    man_opts.erase("perfmon");
+    man_opts.erase("perfmon-trace");
+  }
+#endif
+
   for (auto const& [opt, short_opt] : man_opts) {
-    auto it = help_opts.find(opt);
-    if (it == help_opts.end()) {
-      FAIL() << "option " << opt << " is obsolete for " << tool_name;
-    }
+    EXPECT_TRUE(help_opts.contains(opt))
+        << "option " << opt << " is obsolete for " << tool_name;
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(dwarfs, manpage_coverage_test,
                          ::testing::ValuesIn(coverage_tests));
-
-TEST(pager_test, find_pager_program) {
-  auto resolver = [](std::filesystem::path const& name) {
-    std::map<std::string, std::filesystem::path> const programs = {
-        {"less", "/whatever/bin/less"},
-        {"more", "/somewhere/bin/more"},
-        {"cat", "/bin/cat"},
-    };
-    for (auto const& [n, p] : programs) {
-      if (name == n || name == p) {
-        return p;
-      }
-    }
-    return std::filesystem::path{};
-  };
-
-  {
-    test::os_access_mock os;
-    os.set_executable_resolver(
-        [](std::filesystem::path const&) { return std::filesystem::path{}; });
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_FALSE(pager);
-    }
-
-    os.set_executable_resolver(resolver);
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/whatever/bin/less", pager->name);
-      EXPECT_EQ(std::vector<std::string>({"-R"}), pager->args);
-    }
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/whatever/bin/less", pager->name);
-      EXPECT_EQ(std::vector<std::string>({"-R"}), pager->args);
-    }
-
-    os.set_access_fail("more");
-    os.set_access_fail("less");
-
-    os.setenv("PAGER", "more");
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/somewhere/bin/more", pager->name);
-      EXPECT_TRUE(pager->args.empty());
-    }
-
-    os.setenv("PAGER", "less");
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/whatever/bin/less", pager->name);
-      EXPECT_THAT(pager->args, ::testing::ElementsAre("-R"));
-    }
-
-    os.setenv("PAGER", "cat");
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_FALSE(pager);
-    }
-
-    os.setenv("PAGER", "/bla/foo");
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/bla/foo", pager->name);
-      EXPECT_TRUE(pager->args.empty());
-    }
-
-    os.setenv("PAGER", R"("/bla/foo")");
-
-    {
-      auto pager = find_pager_program(os);
-      ASSERT_TRUE(pager);
-      EXPECT_EQ("/bla/foo", pager->name);
-      EXPECT_TRUE(pager->args.empty());
-    }
-  }
-}

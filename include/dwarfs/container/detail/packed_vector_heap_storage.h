@@ -65,27 +65,44 @@ struct packed_vector_heap_storage {
       round_up_to_multiple(sizeof(heap_prefix), payload_alignment);
 
   static_assert(payload_offset % payload_alignment == 0);
+  static_assert(payload_offset % alignof(T) == 0);
   static_assert(block_alignment >= alignof(heap_prefix));
   static_assert(block_alignment >= payload_alignment);
 
   [[nodiscard]] static auto
-  raw_block(T const* payload) noexcept -> std::byte const* {
+  raw_block(T const* payload) noexcept -> void const* {
     return reinterpret_cast<std::byte const*>(payload) - payload_offset;
   }
 
-  [[nodiscard]] static auto raw_block(T* payload) noexcept -> std::byte* {
+  [[nodiscard]] static auto raw_block(T* payload) noexcept -> void* {
     return reinterpret_cast<std::byte*>(payload) - payload_offset;
   }
 
   [[nodiscard]] static auto
   header(T const* payload) noexcept -> heap_prefix const* {
-    return payload ? std::launder(reinterpret_cast<heap_prefix const*>(
-                         raw_block(payload)))
+    return payload ? std::launder(
+                         static_cast<heap_prefix const*>(raw_block(payload)))
                    : nullptr;
   }
 
   [[nodiscard]] static auto header(T* payload) noexcept -> heap_prefix* {
     return const_cast<heap_prefix*>(header(static_cast<T const*>(payload)));
+  }
+
+  [[nodiscard]] static auto aligned_new(size_type size) -> void* {
+    if constexpr (block_alignment <= __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+      return ::operator new(size);
+    } else {
+      return ::operator new(size, std::align_val_t{block_alignment});
+    }
+  }
+
+  static void aligned_delete(void* ptr) noexcept {
+    if constexpr (block_alignment <= __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+      ::operator delete(ptr);
+    } else {
+      ::operator delete(ptr, std::align_val_t{block_alignment});
+    }
   }
 
  public:
@@ -104,13 +121,17 @@ struct packed_vector_heap_storage {
     auto const payload_bytes = capacity_blocks * sizeof(T);
     auto const total_bytes = payload_offset + payload_bytes;
 
-    auto* raw = static_cast<std::byte*>(
-        ::operator new(total_bytes, std::align_val_t{block_alignment}));
+    auto* raw = aligned_new(total_bytes);
 
-    std::construct_at(reinterpret_cast<heap_prefix*>(raw),
+    assert(reinterpret_cast<std::uintptr_t>(raw) % block_alignment == 0);
+
+    std::construct_at(static_cast<heap_prefix*>(raw),
                       heap_prefix{size, capacity_blocks});
 
-    auto* payload = reinterpret_cast<T*>(raw + payload_offset);
+    // NOLINTBEGIN(bugprone-casting-through-void)
+    auto* payload = static_cast<T*>(
+        static_cast<void*>(static_cast<std::byte*>(raw) + payload_offset));
+    // NOLINTEND(bugprone-casting-through-void)
 
     if (capacity_blocks > 0) {
       if (init == initialization::zero_init) {
@@ -125,7 +146,7 @@ struct packed_vector_heap_storage {
 
   static void deallocate(T* payload) noexcept {
     if (payload) {
-      ::operator delete(raw_block(payload), std::align_val_t{block_alignment});
+      aligned_delete(raw_block(payload));
     }
   }
 

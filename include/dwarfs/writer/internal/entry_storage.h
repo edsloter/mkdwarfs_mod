@@ -23,10 +23,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 
 #include <dwarfs/file_stat.h>
 
@@ -35,7 +37,8 @@
 #include <dwarfs/writer/internal/entry_id.h>
 #include <dwarfs/writer/internal/inode_handle.h>
 #include <dwarfs/writer/internal/inode_id.h>
-#include <dwarfs/writer/internal/unique_inode_id.h>
+#include <dwarfs/writer/internal/inode_identity.h>
+#include <dwarfs/writer/internal/physical_mapping.h>
 
 #include <dwarfs/gen-cpp-lite/metadata_types.h>
 
@@ -95,11 +98,25 @@ class entry_storage {
 
   [[nodiscard]] bool empty() const noexcept { return entry_impl_->empty(); }
 
-  void set_entry_index(entry_id id, std::size_t index) {
+  [[nodiscard]] entry_handle
+  find_entry(dir_handle root, std::filesystem::path const& relative_path);
+
+  // Map a logical ancestor to a physical path.
+  std::size_t add_physical_path_mapping(std::filesystem::path const& path,
+                                        entry_id anchor) {
+    return entry_impl_->add_physical_path_mapping(path, anchor);
+  }
+
+  // The physical mapping ID of the logical ancestor of the entry.
+  [[nodiscard]] std::size_t physical_mapping_id(entry_id id) const {
+    return entry_impl_->physical_mapping_id(id);
+  }
+
+  void set_entry_index(dir_id id, std::size_t index) {
     entry_impl_->set_entry_index(id, index);
   }
 
-  [[nodiscard]] std::optional<std::size_t> get_entry_index(entry_id id) const {
+  [[nodiscard]] std::optional<std::size_t> get_entry_index(dir_id id) const {
     return entry_impl_->get_entry_index(id);
   }
 
@@ -115,7 +132,7 @@ class entry_storage {
     entry_impl_->set_link_target(id, std::move(link_target), prog);
   }
 
-  [[nodiscard]] std::string get_link_target(link_id id) const {
+  [[nodiscard]] std::string_view get_link_target(link_id id) const {
     return entry_impl_->get_link_target(id);
   }
 
@@ -127,8 +144,16 @@ class entry_storage {
     return entry_impl_->get_path(id);
   }
 
+  [[nodiscard]] std::filesystem::path get_logical_fs_path(entry_id id) const {
+    return entry_impl_->get_logical_fs_path(id);
+  }
+
   [[nodiscard]] std::string get_unix_dpath(entry_id id) const {
     return entry_impl_->get_unix_dpath(id);
+  }
+
+  [[nodiscard]] std::string get_logical_path(entry_id id) const {
+    return entry_impl_->get_logical_path(id);
   }
 
   [[nodiscard]] std::string get_name(entry_id id) const {
@@ -181,8 +206,8 @@ class entry_storage {
     entry_impl_->pack_entry(id, entry_v2, data, timeres);
   }
 
-  unique_inode_id get_unique_inode_id(entry_id id) const {
-    return entry_impl_->get_unique_inode_id(id);
+  inode_identity get_inode_identity(entry_id id) const {
+    return entry_impl_->get_inode_identity(id);
   }
 
   file_stat::nlink_type get_nlink(entry_id id) const {
@@ -203,13 +228,16 @@ class entry_storage {
     return entry_impl_->is_file_invalid(id);
   }
 
-  std::span<std::byte>
-  get_file_hash_buffer(file_id id, std::size_t buffer_size) {
-    return entry_impl_->get_file_hash_buffer(id, buffer_size);
+  void set_file_digest(file_id id, std::span<std::byte const> digest) {
+    entry_impl_->set_file_digest(id, digest);
   }
 
-  std::string_view get_file_hash(file_id id) const {
-    return entry_impl_->get_file_hash(id);
+  std::span<std::byte const> get_file_digest(file_id id) const {
+    return entry_impl_->get_file_digest(id);
+  }
+
+  std::optional<std::size_t> get_file_digest_index(file_id id) const {
+    return entry_impl_->get_file_digest_index(id);
   }
 
   file_size_t get_entry_size(entry_id id) const {
@@ -220,8 +248,6 @@ class entry_storage {
     return entry_impl_->get_entry_size_info(id);
   }
 
-  void set_entry_empty(entry_id id) { entry_impl_->set_entry_empty(id); }
-
   void set_inode_num_for_entry(entry_id id, std::uint64_t ino) {
     entry_impl_->set_inode_num_for_entry(id, ino);
   }
@@ -230,7 +256,7 @@ class entry_storage {
     return entry_impl_->get_inode_num_for_entry(id);
   }
 
-  file_stat::dev_type get_represented_device(device_id id) const {
+  device_number get_represented_device(device_id id) const {
     return entry_impl_->get_represented_device(id);
   }
 
@@ -250,7 +276,15 @@ class entry_storage {
     entry_impl_->sort_file_id_vector(fv);
   }
 
-  void drop_file_hashes() { entry_impl_->drop_file_hashes(); }
+  void compress_path_components(logger& lgr, progress& prog) {
+    entry_impl_->compress_path_components(lgr, prog);
+  }
+
+  void drop_file_digests() { entry_impl_->drop_file_digests(); }
+
+  void drop_similarity_data() { inode_impl_->drop_similarity_data(); }
+
+  void drop_inode_payload() { inode_impl_->drop_inode_payload(); }
 
   inode_handle create_inode();
 
@@ -353,35 +387,50 @@ class entry_storage {
    public:
     virtual ~entry_impl() = default;
 
-    virtual entry_id make_file(std::filesystem::path const& path,
-                               file_stat const& st, dir_id parent) = 0;
-    virtual entry_id make_dir(std::filesystem::path const& path,
-                              file_stat const& st, dir_id parent) = 0;
-    virtual entry_id make_link(std::filesystem::path const& path,
-                               file_stat const& st, dir_id parent) = 0;
-    virtual entry_id make_device(std::filesystem::path const& path,
-                                 file_stat const& st, dir_id parent) = 0;
-    virtual entry_id make_other(std::filesystem::path const& path,
-                                file_stat const& st, dir_id parent) = 0;
+    virtual std::size_t
+    add_physical_path_mapping(std::filesystem::path const& path,
+                              entry_id anchor) = 0;
+
+    virtual entry_id
+    make_file(std::filesystem::path const& path, file_stat const& st,
+              dir_id parent, physical_mapping_type const& mapping) = 0;
+    virtual entry_id make_hardlinked_file(std::filesystem::path const& path,
+                                          dir_id parent, file_id source) = 0;
+    virtual entry_id
+    make_dir(std::filesystem::path const& path, file_stat const& st,
+             dir_id parent, physical_mapping_type const& mapping) = 0;
+    virtual entry_id
+    make_link(std::filesystem::path const& path, file_stat const& st,
+              dir_id parent, physical_mapping_type const& mapping) = 0;
+    virtual entry_id
+    make_device(std::filesystem::path const& path, file_stat const& st,
+                dir_id parent, physical_mapping_type const& mapping) = 0;
+    virtual entry_id
+    make_other(std::filesystem::path const& path, file_stat const& st,
+               dir_id parent, physical_mapping_type const& mapping) = 0;
+
+    virtual std::size_t physical_mapping_id(entry_id id) const = 0;
 
     virtual void create_packed_file_data(file_id id) = 0;
 
     virtual void set_file_inode(file_id id, inode_id ino) = 0;
     virtual inode_id get_file_inode(file_id id) const = 0;
 
-    virtual void set_entry_index(entry_id id, std::size_t index) = 0;
-    virtual std::optional<std::size_t> get_entry_index(entry_id id) const = 0;
+    virtual void set_entry_index(dir_id id, std::size_t index) = 0;
+    virtual std::optional<std::size_t> get_entry_index(dir_id id) const = 0;
 
     virtual void set_file_order_index(file_id id, std::size_t index) = 0;
     virtual std::size_t get_file_order_index(file_id id) const = 0;
 
     virtual void
     set_link_target(link_id id, std::string link_target, progress& prog) = 0;
-    virtual std::string get_link_target(link_id id) const = 0;
+    virtual std::string_view get_link_target(link_id id) const = 0;
 
     virtual dir_id get_parent(entry_id id) const = 0;
     virtual std::filesystem::path get_path(entry_id id) const = 0;
+    virtual std::filesystem::path get_logical_fs_path(entry_id id) const = 0;
     virtual std::string get_unix_dpath(entry_id id) const = 0;
+    virtual std::string get_logical_path(entry_id id) const = 0;
     virtual std::string get_name(entry_id id) const = 0;
     virtual void remove_empty_dirs(progress& prog) = 0;
     virtual void
@@ -403,7 +452,7 @@ class entry_storage {
         global_entry_data const& data,
         time_resolution_converter const& timeres) const = 0;
 
-    virtual unique_inode_id get_unique_inode_id(entry_id id) const = 0;
+    virtual inode_identity get_inode_identity(entry_id id) const = 0;
 
     virtual file_stat::nlink_type get_nlink(entry_id id) const = 0;
 
@@ -414,19 +463,20 @@ class entry_storage {
     virtual void set_file_invalid(file_id id) = 0;
     virtual bool is_file_invalid(file_id id) const = 0;
 
-    virtual std::span<std::byte>
-    get_file_hash_buffer(file_id id, std::size_t buffer_size) = 0;
-    virtual std::string_view get_file_hash(file_id id) const = 0;
+    virtual void
+    set_file_digest(file_id id, std::span<std::byte const> digest) = 0;
+    virtual std::span<std::byte const> get_file_digest(file_id id) const = 0;
+    virtual std::optional<std::size_t>
+    get_file_digest_index(file_id id) const = 0;
 
     virtual file_size_t get_entry_size(entry_id id) const = 0;
     virtual file_size_info get_entry_size_info(entry_id id) const = 0;
-    virtual void set_entry_empty(entry_id id) = 0;
 
     virtual void set_inode_num_for_entry(entry_id id, std::uint64_t ino) = 0;
     virtual std::optional<std::uint64_t>
     get_inode_num_for_entry(entry_id id) const = 0;
 
-    virtual file_stat::dev_type get_represented_device(device_id id) const = 0;
+    virtual device_number get_represented_device(device_id id) const = 0;
 
     virtual bool empty() const = 0;
     virtual void dump(std::ostream& os) const = 0;
@@ -434,7 +484,8 @@ class entry_storage {
 
     virtual void sort_file_id_vector(file_id_vector& fv) const = 0;
 
-    virtual void drop_file_hashes() = 0;
+    virtual void compress_path_components(logger& lgr, progress& prog) = 0;
+    virtual void drop_file_digests() = 0;
 
     virtual std::unique_ptr<entry_impl> freeze(logger& lgr, progress& prog) = 0;
   };
@@ -490,29 +541,40 @@ class entry_storage {
     virtual void dump(std::ostream& os) const = 0;
     virtual void dump_events(std::ostream& os) const = 0;
 
+    virtual void drop_similarity_data() = 0;
+    virtual void drop_inode_payload() = 0;
+
     virtual std::unique_ptr<inode_impl> freeze() = 0;
   };
 
  private:
   friend class provisional_entry;
 
+  dir_handle create_root_dir(std::filesystem::path const& path,
+                             file_stat const& st, std::size_t physical_mapping);
+
+  file_handle create_hardlinked_file(std::filesystem::path const& path,
+                                     dir_handle parent, file_handle source);
+
+  file_handle
+  create_file(std::filesystem::path const& path, dir_handle parent,
+              file_stat const& st, physical_mapping_type const& mapping);
+
   dir_handle
-  create_root_dir(std::filesystem::path const& path, file_stat const& st);
+  create_dir(std::filesystem::path const& path, dir_handle parent,
+             file_stat const& st, physical_mapping_type const& mapping);
 
-  file_handle create_file(std::filesystem::path const& path, dir_handle parent,
-                          file_stat const& st);
+  link_handle
+  create_link(std::filesystem::path const& path, dir_handle parent,
+              file_stat const& st, physical_mapping_type const& mapping);
 
-  dir_handle create_dir(std::filesystem::path const& path, dir_handle parent,
-                        file_stat const& st);
+  device_handle
+  create_device(std::filesystem::path const& path, dir_handle parent,
+                file_stat const& st, physical_mapping_type const& mapping);
 
-  link_handle create_link(std::filesystem::path const& path, dir_handle parent,
-                          file_stat const& st);
-
-  device_handle create_device(std::filesystem::path const& path,
-                              dir_handle parent, file_stat const& st);
-
-  other_handle create_other(std::filesystem::path const& path,
-                            dir_handle parent, file_stat const& st);
+  other_handle
+  create_other(std::filesystem::path const& path, dir_handle parent,
+               file_stat const& st, physical_mapping_type const& mapping);
 
   std::unique_ptr<entry_impl> entry_impl_;
   std::unique_ptr<inode_impl> inode_impl_;

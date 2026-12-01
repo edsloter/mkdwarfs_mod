@@ -38,6 +38,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <locale>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -152,6 +154,7 @@ void get_self_memory_usage_linux(memory_usage_mode const mode,
   std::string_view const kAnonPrefix = kAccurate ? "Pss_Anon:" : "RssAnon:";
   std::string_view const kFilePrefix = kAccurate ? "Pss_File:" : "RssFile:";
   std::string_view const kShmemPrefix = kAccurate ? "Pss_Shmem:" : "RssShmem:";
+  std::string_view const kSwapPrefix = kAccurate ? "Swap:" : "VmSwap:";
 
   struct fclose_deleter {
     // NOLINTNEXTLINE(cert-err33-c,cppcoreguidelines-owning-memory)
@@ -182,7 +185,7 @@ void get_self_memory_usage_linux(memory_usage_mode const mode,
     size_t linebuf_size{0};
 
     // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
-    scope_exit free_linebuf([&linebuf]() { std::free(linebuf); });
+    scope_exit free_linebuf([&linebuf] { std::free(linebuf); });
 
     for (;;) {
       auto const read = getline(&linebuf, &linebuf_size, fh.get());
@@ -197,8 +200,10 @@ void get_self_memory_usage_linux(memory_usage_mode const mode,
       try_parse_line(line, kAnonPrefix, usage.anon);
       try_parse_line(line, kFilePrefix, usage.file);
       try_parse_line(line, kShmemPrefix, usage.shmem);
+      try_parse_line(line, kSwapPrefix, usage.swap);
 
-      if (usage.total && usage.anon && usage.file && usage.shmem) {
+      if (usage.total && usage.anon && usage.file && usage.shmem &&
+          usage.swap) {
         break;
       }
     }
@@ -402,18 +407,25 @@ OutT path_to_utf8_string_sanitized_impl(std::filesystem::path const& p) {
 
 } // namespace
 
-std::string size_with_unit(file_size_t const size) {
+namespace detail {
+
+std::string size_with_unit_impl(std::uint64_t const size) {
   static constexpr std::array units{"B",   "KiB", "MiB", "GiB",
                                     "TiB", "PiB", "EiB"};
-  auto const mag =
-      (std::bit_width(
-           static_cast<std::make_unsigned_t<file_size_t>>(size | 1)) -
-       1) /
-      10;
+  auto const mag = (std::bit_width(size | 1) - 1) / 10;
   return fmt::format("{:.4g} {}",
                      static_cast<double>(size) / (1ULL << (mag * 10)),
                      units[mag]);
 }
+
+std::string size_with_unit_impl_signed(std::int64_t const size) {
+  if (size >= 0) {
+    return size_with_unit_impl(static_cast<std::uint64_t>(size));
+  }
+  return "-" + size_with_unit_impl(-static_cast<std::uint64_t>(size));
+}
+
+} // namespace detail
 
 std::string time_with_unit(double const sec) {
   return time_with_unit(
@@ -702,7 +714,8 @@ std::chrono::nanoseconds parse_time_with_unit(std::string const& str) {
   case 'm':
     if (ptr[1] == '\0' || suffix == "min") {
       return std::chrono::minutes(value);
-    } else if (suffix == "ms" || suffix == "msec") {
+    }
+    if (suffix == "ms" || suffix == "msec") {
       return std::chrono::milliseconds(value);
     }
     break;
@@ -847,19 +860,39 @@ void shorten_path_string(std::string& path, char separator, size_t max_len) {
   }
 }
 
+namespace {
+
+std::filesystem::path add_extended_length_prefix(std::filesystem::path p) {
+#ifdef _WIN32
+  if (auto wstr = p.wstring(); !wstr.starts_with(L"\\\\")) {
+    p = std::filesystem::path(L"\\\\?\\" + wstr);
+  }
+#endif
+  return p;
+}
+
+} // namespace
+
+std::filesystem::path
+strict_canonical_path(std::filesystem::path const& p, std::error_code& ec) {
+  auto resolved = std::filesystem::canonical(p, ec);
+
+  if (ec) {
+    return {};
+  }
+
+  return add_extended_length_prefix(std::move(resolved));
+}
+
 std::filesystem::path canonical_path(std::filesystem::path p) {
   if (!p.empty()) {
-    try {
-      p = std::filesystem::canonical(p);
-    } catch (std::filesystem::filesystem_error const&) {
-      p = std::filesystem::absolute(p);
+    std::error_code ec;
+
+    if (auto resolved = strict_canonical_path(p, ec); !ec) {
+      return resolved;
     }
 
-#ifdef _WIN32
-    if (auto wstr = p.wstring(); !wstr.starts_with(L"\\\\")) {
-      p = std::filesystem::path(L"\\\\?\\" + wstr);
-    }
-#endif
+    p = add_extended_length_prefix(std::filesystem::absolute(p));
   }
 
   return p;
@@ -934,8 +967,71 @@ bool getenv_is_enabled(os_access const& os, char const* var) {
   return false;
 }
 
+namespace {
+
+#ifdef _WIN32
+
+std::string wchar_to_utf8(wchar_t wc) {
+  std::string out;
+  if (wc != 0) {
+    try {
+      static_assert(sizeof(wchar_t) == 2);
+      auto const cu = static_cast<char16_t>(wc);
+      utf8::utf16to8(&cu, &cu + 1, std::back_inserter(out));
+    } catch (std::exception const&) {
+      out.clear();
+    }
+  }
+  return out;
+}
+
+// `numpunct<char>` replacement that disables grouping for char streams.
+struct safe_numpunct : std::numpunct<char> {
+  std::string do_grouping() const override { return {}; }
+  char do_decimal_point() const override { return '.'; }
+};
+
+void install_number_formatting_facets() {
+  bool needs_wide_chars = true; // safe default
+
+  // Now check if number formatting uses multi-byte UTF-8 characters.
+  // If so, we can provide fmt with a custom facet that uses UTF-8 strings
+  // based on the wide-character locale.
+  try {
+    auto const& np = std::use_facet<std::numpunct<wchar_t>>(std::locale());
+    auto const grouping = np.grouping();
+
+    // Empty grouping means "don't group" -> we're done.
+    if (grouping.empty()) {
+      needs_wide_chars = false;
+    } else {
+      auto const sep = wchar_to_utf8(np.thousands_sep());
+      auto dp = wchar_to_utf8(np.decimal_point());
+
+      needs_wide_chars = sep.size() > 1 || dp.size() > 1;
+
+      if (needs_wide_chars) {
+        std::locale::global(std::locale(
+            std::locale(),
+            new fmt::format_facet<std::locale>(sep, grouping, std::move(dp))));
+      }
+    }
+  } catch (std::exception const&) {
+    // fall back to the safe default
+    needs_wide_chars = true;
+  }
+
+  if (needs_wide_chars) {
+    std::locale::global(std::locale(std::locale(), new safe_numpunct));
+  }
+}
+
+#endif
+
+} // namespace
+
 void setup_default_locale() {
-  char const* const candidates[] = {
+  auto const candidates = std::array{
 #ifdef _WIN32
       ".UTF-8",
 #else
@@ -946,6 +1042,8 @@ void setup_default_locale() {
   };
 
   std::vector<std::string> errors;
+
+  // NOLINTBEGIN(cert-err33-c)
 
   for (auto const name : candidates) {
     try {
@@ -968,7 +1066,11 @@ void setup_default_locale() {
     std::setlocale(LC_ALL, "C");
   }
 
+  // NOLINTEND(cert-err33-c)
+
 #ifdef _WIN32
+  install_number_formatting_facets();
+
   SetConsoleOutputCP(CP_UTF8);
 #endif
 }

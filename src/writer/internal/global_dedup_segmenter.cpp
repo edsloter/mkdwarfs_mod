@@ -127,9 +127,12 @@ class global_dedup_progress : public progress::context {
     if (f) {
       st.path.emplace(f.path_as_string());
     }
-    st.bytes_processed.emplace(bytes_processed.load());
-    st.bytes_total.emplace(bytes_total_);
-    st.pass_bytes_processed.emplace(pass_bytes_processed.load());
+    uint64_t const bar_processed = pass_bytes_processed.load() > 0
+                                       ? pass_bytes_processed.load()
+                                       : bytes_processed.load();
+    st.processed.emplace(bar_processed);
+    st.total.emplace(bytes_total_);
+    st.unit = "B";
     return st;
   }
 
@@ -932,7 +935,7 @@ create_global_dedup_segmenter(logger& lgr, progress& prog,
                               file_size_t total_size,
                               segmenter::block_ready_cb block_ready) {
   return make_unique_logging_object<segmenter::impl, global_dedup_segmenter_,
-                                    logger_policies>(
+                                    hot_path_logger_policy>(
       lgr, prog, std::move(blkmgr), cfg, cc, total_size,
       std::move(block_ready));
 }

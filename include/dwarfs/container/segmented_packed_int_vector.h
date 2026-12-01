@@ -30,8 +30,12 @@
 
 #include <array>
 #include <bit>
+#include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <iterator>
+#include <limits>
+#include <ranges>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -49,7 +53,10 @@ class segmented_packed_int_vector {
  public:
   using value_type = T;
   using size_type = std::size_t;
-  using segment_type = auto_packed_int_vector<value_type>;
+  using segment_type = basic_packed_int_vector<
+      value_type, packed_vector_bit_width_strategy::automatic,
+      detail::heap_only_packed_vector_policy,
+      detail::element_bounded_block_growth_policy<SegmentElements>>;
   using reference =
       detail::index_based_value_proxy<segmented_packed_int_vector>;
   using const_reference = value_type;
@@ -62,14 +69,16 @@ class segmented_packed_int_vector {
 
   static constexpr size_type segment_elements = SegmentElements;
   static constexpr size_type bits_per_block = segment_type::bits_per_block;
-  static constexpr size_type max_size_value =
+  static constexpr size_type max_size_value = std::min(
+      static_cast<size_type>(
+          std::numeric_limits<typename iterator::difference_type>::max()),
 #if defined(__APPLE__) && defined(__clang__) && __clang_major__ < 16
       segment_type::max_size()
 #else
       detail::saturating_mul(segment_elements,
                              std::vector<segment_type>{}.max_size())
 #endif
-      ;
+  );
 
   static constexpr size_type max_size() noexcept { return max_size_value; }
 
@@ -96,24 +105,28 @@ class segmented_packed_int_vector {
   segmented_packed_int_vector&
   operator=(segmented_packed_int_vector&&) noexcept = default;
 
-  [[nodiscard]] iterator begin() noexcept { return iterator{this, 0}; }
+  [[nodiscard]] iterator begin() noexcept {
+    return iterator::from_index(*this, 0);
+  }
 
-  [[nodiscard]] iterator end() noexcept { return iterator{this, size()}; }
+  [[nodiscard]] iterator end() noexcept {
+    return iterator::from_index(*this, size());
+  }
 
   [[nodiscard]] const_iterator begin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator end() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] const_iterator cbegin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator cend() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] auto rbegin() noexcept {
@@ -154,6 +167,14 @@ class segmented_packed_int_vector {
     return total;
   }
 
+  [[nodiscard]] size_type capacity_in_bytes() const {
+    size_type total = 0;
+    for (auto const& seg : segments_) {
+      total += seg.capacity_in_bytes();
+    }
+    return total;
+  }
+
   [[nodiscard]] auto
   field_sizes_in_bytes() const -> std::array<size_type, field_count>
     requires(field_count > 1)
@@ -180,7 +201,7 @@ class segmented_packed_int_vector {
     return hist;
   }
 
-  void clear() {
+  void clear() noexcept {
     segments_.clear();
     size_ = 0;
   }
@@ -246,6 +267,42 @@ class segmented_packed_int_vector {
 
     segments_.back().push_back(value);
     ++size_;
+  }
+
+  template <std::ranges::forward_range R>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, value_type>
+  void append_range(R&& range) {
+    auto first = std::ranges::begin(range);
+    auto const last = std::ranges::end(range);
+
+    while (first != last) {
+      auto const new_segment =
+          segments_.empty() || segments_.back().size() == segment_elements;
+      auto const available = new_segment
+                                 ? segment_elements
+                                 : segment_elements - segments_.back().size();
+      auto next = std::ranges::next(
+          first,
+          static_cast<std::iter_difference_t<decltype(first)>>(available),
+          last);
+      auto const count =
+          static_cast<size_type>(std::ranges::distance(first, next));
+
+      if (count > max_size() - size_) {
+        throw std::length_error("segmented_packed_int_vector::append_range");
+      }
+
+      if (new_segment) {
+        // exception safety: construct the new segment first, then commit
+        auto seg = make_empty_segment();
+        seg.insert(seg.end(), first, next);
+        segments_.push_back(std::move(seg));
+      } else {
+        segments_.back().insert(segments_.back().end(), first, next);
+      }
+      size_ += count;
+      first = next;
+    }
   }
 
   void pop_back() {

@@ -25,6 +25,7 @@
 
 #include <dwarfs/reader/fsinfo_options.h>
 
+#include "test_tool_main_checks.h"
 #include "test_tool_main_tester.h"
 
 using namespace dwarfs::test;
@@ -34,15 +35,6 @@ namespace fs = std::filesystem;
 
 using namespace std::literals::string_view_literals;
 using namespace dwarfs::binary_literals;
-using ts = file_stat::timespec_type;
-
-namespace {
-
-constexpr auto make_ts(file_stat::time_type sec, uint32_t nsec) {
-  return file_stat::timespec_type{.sec = sec, .nsec = nsec};
-}
-
-} // namespace
 
 using testing::HasSubstr;
 
@@ -61,32 +53,21 @@ TEST(mkdwarfs_test, time_resolution_default) {
   auto fs = t.fs_from_stdout();
 
   // ensure that by default, times are stored with second resolution
-  auto const info =
-      fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+  auto const info = fsinfo_json(fs, 2);
   EXPECT_EQ(1, info["time_resolution"].get<int>());
   EXPECT_EQ(1.0f, info["time_resolution"].get<float>());
 
-  {
-    auto dev = fs.find("/");
-    ASSERT_TRUE(dev);
-    auto iv = dev->inode();
-    EXPECT_TRUE(iv.is_directory());
-    auto stat = fs.getattr(iv);
-    EXPECT_EQ(make_ts(1, 0), stat.atimespec());
-    EXPECT_EQ(make_ts(3, 0), stat.mtimespec());
-    EXPECT_EQ(make_ts(5, 0), stat.ctimespec());
-  }
-
-  {
-    auto dev = fs.find("/bar.pl");
-    ASSERT_TRUE(dev);
-    auto iv = dev->inode();
-    EXPECT_TRUE(iv.is_regular_file());
-    auto stat = fs.getattr(iv);
-    EXPECT_EQ(make_ts(1001001, 0), stat.atimespec());
-    EXPECT_EQ(make_ts(3003003, 0), stat.mtimespec());
-    EXPECT_EQ(make_ts(5005005, 0), stat.ctimespec());
-  }
+  ASSERT_NO_FATAL_FAILURE(
+      expect_attrs(fs, {{"/",
+                         {.type = posix_file_type::directory,
+                          .atimespec = make_ts(1, 0),
+                          .mtimespec = make_ts(3, 0),
+                          .ctimespec = make_ts(5, 0)}},
+                        {"/bar.pl",
+                         {.type = posix_file_type::regular,
+                          .atimespec = make_ts(1001001, 0),
+                          .mtimespec = make_ts(3003003, 0),
+                          .ctimespec = make_ts(5005005, 0)}}}));
 }
 
 TEST(mkdwarfs_test, time_resolution_finer_than_native) {
@@ -129,65 +110,37 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "--keep-all-times",
                         "--time-resolution=ns"}))
         << t.err();
-    auto img = t.fa->get_file(image_file);
-    ASSERT_TRUE(img);
-    image = std::move(img.value());
+    image = t.get_file(image_file);
     auto fs = t.fs_from_file(image_file);
 
-    auto const info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(1e-9f, info["time_resolution"].get<float>());
 
-    {
-      auto dev = fs.find("/");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1, 2), stat.atimespec());
-      EXPECT_EQ(make_ts(3, 4), stat.mtimespec());
-      EXPECT_EQ(make_ts(5, 6), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(10, 20), stat.atimespec());
-      EXPECT_EQ(make_ts(30, 40), stat.mtimespec());
-      EXPECT_EQ(make_ts(50, 60), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/bar.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1001001, 2002002), stat.atimespec());
-      EXPECT_EQ(make_ts(3003003, 4004004), stat.mtimespec());
-      EXPECT_EQ(make_ts(5005005, 6006006), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir/foo.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(2001, 5002), stat.atimespec());
-      EXPECT_EQ(make_ts(4003, 7004), stat.mtimespec());
-      EXPECT_EQ(make_ts(6005, 9006), stat.ctimespec());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(1, 2),
+                            .mtimespec = make_ts(3, 4),
+                            .ctimespec = make_ts(5, 6)}},
+                          {"/dir",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(10, 20),
+                            .mtimespec = make_ts(30, 40),
+                            .ctimespec = make_ts(50, 60)}},
+                          {"/bar.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(1001001, 2002002),
+                            .mtimespec = make_ts(3003003, 4004004),
+                            .ctimespec = make_ts(5005005, 6006006)}},
+                          {"/dir/foo.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(2001, 5002),
+                            .mtimespec = make_ts(4003, 7004),
+                            .ctimespec = make_ts(6005, 9006)}}}));
   }
 
   auto rebuild_tester = [&image_file](std::string const& image_data) {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    t.os->add_file(image_file, image_data);
-    return t;
+    return mkdwarfs_tester::create_with_image(image_data, image_file);
   };
 
   {
@@ -209,53 +162,30 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     auto fs = t.fs_from_stdout();
     image = t.out();
 
-    auto const info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(25e-9f, info["time_resolution"].get<float>());
 
-    {
-      auto dev = fs.find("/");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(3, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(5, 0), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(10, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(30, 25), stat.mtimespec());
-      EXPECT_EQ(make_ts(50, 50), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/bar.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1001001, 2002000), stat.atimespec());
-      EXPECT_EQ(make_ts(3003003, 4004000), stat.mtimespec());
-      EXPECT_EQ(make_ts(5005005, 6006000), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir/foo.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(2001, 5000), stat.atimespec());
-      EXPECT_EQ(make_ts(4003, 7000), stat.mtimespec());
-      EXPECT_EQ(make_ts(6005, 9000), stat.ctimespec());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(1, 0),
+                            .mtimespec = make_ts(3, 0),
+                            .ctimespec = make_ts(5, 0)}},
+                          {"/dir",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(10, 0),
+                            .mtimespec = make_ts(30, 25),
+                            .ctimespec = make_ts(50, 50)}},
+                          {"/bar.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(1001001, 2002000),
+                            .mtimespec = make_ts(3003003, 4004000),
+                            .ctimespec = make_ts(5005005, 6006000)}},
+                          {"/dir/foo.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(2001, 5000),
+                            .mtimespec = make_ts(4003, 7000),
+                            .ctimespec = make_ts(6005, 9000)}}}));
   }
 
   {
@@ -289,31 +219,20 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     auto fs = t.fs_from_stdout();
     image = t.out();
 
-    auto const info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(25e-9f, info["time_resolution"].get<float>());
 
-    {
-      auto dev = fs.find("/");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(3, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(5, 0), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(10, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(30, 25), stat.mtimespec());
-      EXPECT_EQ(make_ts(50, 50), stat.ctimespec());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(1, 0),
+                            .mtimespec = make_ts(3, 0),
+                            .ctimespec = make_ts(5, 0)}},
+                          {"/dir",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(10, 0),
+                            .mtimespec = make_ts(30, 25),
+                            .ctimespec = make_ts(50, 50)}}}));
   }
 
   {
@@ -324,53 +243,30 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     auto fs = t.fs_from_stdout();
     image = t.out();
 
-    auto const info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(1e-6f, info["time_resolution"].get<float>());
 
-    {
-      auto dev = fs.find("/");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(3, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(5, 0), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(10, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(30, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(50, 0), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/bar.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1001001, 2002000), stat.atimespec());
-      EXPECT_EQ(make_ts(3003003, 4004000), stat.mtimespec());
-      EXPECT_EQ(make_ts(5005005, 6006000), stat.ctimespec());
-    }
-
-    {
-      auto dev = fs.find("/dir/foo.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(2001, 5000), stat.atimespec());
-      EXPECT_EQ(make_ts(4003, 7000), stat.mtimespec());
-      EXPECT_EQ(make_ts(6005, 9000), stat.ctimespec());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(1, 0),
+                            .mtimespec = make_ts(3, 0),
+                            .ctimespec = make_ts(5, 0)}},
+                          {"/dir",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(10, 0),
+                            .mtimespec = make_ts(30, 0),
+                            .ctimespec = make_ts(50, 0)}},
+                          {"/bar.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(1001001, 2002000),
+                            .mtimespec = make_ts(3003003, 4004000),
+                            .ctimespec = make_ts(5005005, 6006000)}},
+                          {"/dir/foo.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(2001, 5000),
+                            .mtimespec = make_ts(4003, 7000),
+                            .ctimespec = make_ts(6005, 9000)}}}));
   }
 
   {
@@ -381,52 +277,152 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     auto fs = t.fs_from_stdout();
     image = t.out();
 
-    auto const info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(2.0f, info["time_resolution"].get<float>());
 
-    {
-      auto dev = fs.find("/");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(0, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(2, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(4, 0), stat.ctimespec());
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(0, 0),
+                            .mtimespec = make_ts(2, 0),
+                            .ctimespec = make_ts(4, 0)}},
+                          {"/dir",
+                           {.type = posix_file_type::directory,
+                            .atimespec = make_ts(10, 0),
+                            .mtimespec = make_ts(30, 0),
+                            .ctimespec = make_ts(50, 0)}},
+                          {"/bar.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(1001000, 0),
+                            .mtimespec = make_ts(3003002, 0),
+                            .ctimespec = make_ts(5005004, 0)}},
+                          {"/dir/foo.pl",
+                           {.type = posix_file_type::regular,
+                            .atimespec = make_ts(2000, 0),
+                            .mtimespec = make_ts(4002, 0),
+                            .ctimespec = make_ts(6004, 0)}}}));
+  }
+}
+
+TEST(mkdwarfs_test, source_date_epoch_clamps_scanned_timestamps) {
+  constexpr auto epoch = 100;
+
+  for (bool const keep_all_times : {false, true}) {
+    SCOPED_TRACE(keep_all_times);
+
+    auto t = mkdwarfs_tester::create_empty();
+
+    t.os->setenv("SOURCE_DATE_EPOCH", std::to_string(epoch));
+
+    t.os->add_dir("/", {.atim = make_ts(99, 7),
+                        .mtim = make_ts(100, 1),
+                        .ctim = make_ts(101, 0)});
+    t.os->add_dir("/dir", {.atim = make_ts(101, 17),
+                           .mtim = make_ts(102, 0),
+                           .ctim = make_ts(99, 42)});
+    t.os->add_file("/old", "old",
+                   {.atim = make_ts(90, 7),
+                    .mtim = make_ts(99, 99),
+                    .ctim = make_ts(80, 23)});
+    t.os->add_file("/boundary", "x",
+                   {.atim = make_ts(100, 0),
+                    .mtim = make_ts(100, 1),
+                    .ctim = make_ts(100, 2)});
+    t.os->add_file("/future", "data",
+                   {.atim = make_ts(105, 7),
+                    .mtim = make_ts(110, 8),
+                    .ctim = make_ts(120, 9)});
+    t.os->add("/link",
+              {.ino = 1000,
+               .mode = posix_file_type::symlink | 0777,
+               .size = 7,
+               .atim = {90, 20},
+               .mtim = {102, 5},
+               .ctim = {101, 0}},
+              "/future");
+
+    std::vector<std::string> args{"-i", "/",   "-o",
+                                  "-",  "-l1", "--time-resolution=ns"};
+    if (keep_all_times) {
+      args.emplace_back("--keep-all-times");
     }
 
-    {
-      auto dev = fs.find("/dir");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_directory());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(10, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(30, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(50, 0), stat.ctimespec());
-    }
+    ASSERT_EQ(0, t.run(args)) << t.err();
+    auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/bar.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(1001000, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(3003002, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(5005004, 0), stat.ctimespec());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/", {.mtimespec = make_ts(100, 0)}},
+                          {"/dir", {.mtimespec = make_ts(100, 0)}},
+                          {"/old", {.mtimespec = make_ts(99, 99)}},
+                          {"/boundary", {.mtimespec = make_ts(100, 0)}},
+                          {"/future", {.mtimespec = make_ts(100, 0)}},
+                          {"/link", {.mtimespec = make_ts(100, 0)}}}));
 
-    {
-      auto dev = fs.find("/dir/foo.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(make_ts(2000, 0), stat.atimespec());
-      EXPECT_EQ(make_ts(4002, 0), stat.mtimespec());
-      EXPECT_EQ(make_ts(6004, 0), stat.ctimespec());
+    if (keep_all_times) {
+      ASSERT_NO_FATAL_FAILURE(expect_attrs(
+          fs,
+          {{"/", {.atimespec = make_ts(99, 7), .ctimespec = make_ts(100, 0)}},
+           {"/dir",
+            {.atimespec = make_ts(100, 0), .ctimespec = make_ts(99, 42)}},
+           {"/old",
+            {.atimespec = make_ts(90, 7), .ctimespec = make_ts(80, 23)}},
+           {"/boundary",
+            {.atimespec = make_ts(100, 0), .ctimespec = make_ts(100, 0)}},
+           {"/future",
+            {.atimespec = make_ts(100, 0), .ctimespec = make_ts(100, 0)}},
+           {"/link",
+            {.atimespec = make_ts(90, 20), .ctimespec = make_ts(100, 0)}}}));
     }
   }
+}
+
+TEST(mkdwarfs_test, source_date_epoch_clamping_respects_set_time) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->setenv("SOURCE_DATE_EPOCH", "100");
+
+  t.os->add_dir("/", {.atim = make_ts(200, 9),
+                      .mtim = make_ts(200, 9),
+                      .ctim = make_ts(200, 9)});
+  t.os->add_file("/file", "data",
+                 {.atim = make_ts(200, 9),
+                  .mtim = make_ts(200, 9),
+                  .ctim = make_ts(200, 9)});
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1", "--keep-all-times",
+                      "--time-resolution=ns", "--set-time=250"}))
+      << t.err();
+
+  auto fs = t.fs_from_stdout();
+
+  ASSERT_NO_FATAL_FAILURE(expect_attrs(fs, {{"/",
+                                             {.atimespec = make_ts(250, 0),
+                                              .mtimespec = make_ts(250, 0),
+                                              .ctimespec = make_ts(250, 0)}},
+                                            {"/file",
+                                             {.atimespec = make_ts(250, 0),
+                                              .mtimespec = make_ts(250, 0),
+                                              .ctimespec = make_ts(250, 0)}}}));
+}
+
+TEST(mkdwarfs_test, source_date_epoch_clamping_with_reproducible) {
+  auto t = mkdwarfs_tester::create_empty();
+
+  t.os->setenv("SOURCE_DATE_EPOCH", "100");
+  t.os->add_dir("/", {.mtim = make_ts(110, 0)});
+  t.os->add_file("/file", "data", {.mtim = make_ts(200, 0)});
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1", "--reproducible"}))
+      << t.err();
+
+  auto fs = t.fs_from_stdout();
+
+  ASSERT_NO_FATAL_FAILURE(
+      expect_attrs(fs, {{"/", {.mtime = 100}}, {"/file", {.mtime = 100}}}));
+
+  auto const info = fsinfo_json(fs, 2);
+
+  EXPECT_FALSE(info.contains("created_on"));
+  ASSERT_EQ(info.at("history").size(), 1);
+  EXPECT_FALSE(info["history"][0].contains("timestamp"));
 }

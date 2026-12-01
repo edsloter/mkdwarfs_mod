@@ -60,6 +60,7 @@ struct filesystem_extractor_options {
   bool enable_progress{false};
   bool skip_devices{false};
   bool skip_specials{false};
+  bool disable_hardlinks{false};
 };
 
 class filesystem_extractor {
@@ -70,7 +71,7 @@ class filesystem_extractor {
   };
 
   filesystem_extractor(logger& lgr, os_access const& os,
-                       std::shared_ptr<file_access const> fa = nullptr);
+                       std::shared_ptr<file_access const> const& fa = nullptr);
 
   static void add_library_dependencies(library_dependencies& deps);
 

@@ -46,7 +46,7 @@ BLOATY
 }
 
 my $BASE_IMAGE = <<'BASEIMAGE';
-FROM alpine:edge@sha256:9a341ff2287c54b86425cbee0141114d811ae69d88a36019087be6d896cef241 AS base
+FROM alpine:edge@sha256:020dfcbaaf4cc1078bf2d9c7ba31a8466e334061dcd2f248001d68f79e52c000 AS base
 BASEIMAGE
 
 print <<ENDHEADER;
@@ -64,9 +64,9 @@ print <<ENDHEADER;
 ###############################################################################
 
 $BASE_IMAGE
-RUN apk update
-RUN apk upgrade
-RUN apk add --no-cache \\
+RUN apk update && \\
+    apk upgrade && \\
+    apk add --no-cache \\
         bash-completion \\
         build-base \\
         wget \\
@@ -77,7 +77,8 @@ RUN apk add --no-cache \\
         less \\
         gcc \\
         g++ \\
-        clang22 \\
+        clang23 \\
+        llvm23 \\
         lld \\
         git \\
         xz \\
@@ -90,9 +91,11 @@ RUN apk add --no-cache \\
         make \\
         bison \\
         flex \\
-        ronn \\
+        flock \\
+        mandoc \\
         perf \\
         hyperfine \\
+        py3-markdown-it-py \\
         py3-pip \\
         py3-xxhash \\
         py3-zstd \\
@@ -105,6 +108,7 @@ RUN apk add --no-cache \\
         strace \\
         gdb \\
         gmp-dev \\
+        util-linux \\
         zlib-static \\
         zstd-static \\
         zlib-dev \\
@@ -230,14 +234,12 @@ if ($opt{upx}) {
 
 # Install UPX
 RUN $WITH_CACHES \\
-    /usr/local/bin/fetch.sh https://github.com/upx/upx/releases/download/v5.1.1/upx-5.1.1-$opt{upx}_linux.tar.xz - \\
+    /usr/local/bin/fetch.sh https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-$opt{upx}_linux.tar.xz - \\
         | tar -xJf - -C /usr/local/bin --strip-components=1 --wildcards "*/upx"
 ENDUPX
 }
 
 print <<ENDFINAL;
-
-RUN pip3 install --break-system-packages --root-user-action ignore mistletoe
 
 # Set up git & user
 RUN git config --global --add safe.directory /workspace

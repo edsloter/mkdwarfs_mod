@@ -30,6 +30,7 @@
 #include <vector>
 
 #include <dwarfs/container/packed_int_vector.h>
+#include <dwarfs/device_number.h>
 
 #include <dwarfs/writer/internal/entry_id.h>
 
@@ -39,6 +40,7 @@ namespace dwarfs {
 
 struct filesystem_version;
 
+class history;
 class logger;
 
 namespace writer {
@@ -77,15 +79,15 @@ class metadata_builder {
   metadata_builder(logger& lgr, thrift::metadata::metadata const& md,
                    thrift::metadata::fs_options const* orig_fs_options,
                    filesystem_version const& orig_fs_version,
-                   metadata_options const& options);
+                   history const& hist, metadata_options const& options);
   metadata_builder(logger& lgr, thrift::metadata::metadata&& md,
                    thrift::metadata::fs_options const* orig_fs_options,
                    filesystem_version const& orig_fs_version,
-                   metadata_options const& options);
+                   history const& hist, metadata_options const& options);
 
   ~metadata_builder();
 
-  void set_devices(std::vector<uint64_t> devices) {
+  void set_devices(std::vector<device_number> devices) {
     impl_->set_devices(std::move(devices));
   }
 
@@ -144,13 +146,14 @@ class metadata_builder {
     impl_->remap_blocks(mapping, new_block_count);
   }
 
-  thrift::metadata::metadata const& build() { return impl_->build(); }
+  // Transfers ownership of the metadata to the caller, can only be called once.
+  thrift::metadata::metadata build() { return impl_->build(); }
 
   class impl {
    public:
     virtual ~impl() = default;
 
-    virtual void set_devices(std::vector<uint64_t> devices) = 0;
+    virtual void set_devices(std::vector<device_number> devices) = 0;
     virtual void set_symlink_table_size(size_t size) = 0;
     virtual void set_block_size(uint32_t block_size) = 0;
     virtual void set_shared_files_table(
@@ -175,7 +178,7 @@ class metadata_builder {
     virtual void remap_blocks(std::span<block_mapping const> mapping,
                               size_t new_block_count) = 0;
 
-    virtual thrift::metadata::metadata const& build() = 0;
+    virtual thrift::metadata::metadata build() = 0;
   };
 
  private:

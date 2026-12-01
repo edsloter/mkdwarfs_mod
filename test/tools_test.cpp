@@ -113,6 +113,7 @@ constexpr auto kDefaultTimeout{30s};
 auto test_dir = fs::path(TEST_DATA_DIR).make_preferred();
 auto test_data_dwarfs = test_dir / "data.dwarfs";
 auto test_catdata_dwarfs = test_dir / "catdata.dwarfs";
+auto test_multisource_dwarfs = test_dir / "multisource.dwarfs";
 
 #ifdef _WIN32
 #define EXE_EXT ".exe"
@@ -577,11 +578,6 @@ class subprocess {
   subprocess(std::filesystem::path const& prog, Args&&... args)
       : subprocess(nullptr, prog, std::forward<Args>(args)...) {}
 
-  template <subprocess_arg... Args>
-  subprocess(boost::asio::io_context& ios, std::filesystem::path const& prog,
-             Args&&... args)
-      : subprocess(&ios, prog, std::forward<Args>(args)...) {}
-
   ~subprocess() {
     if (pt_) {
       std::cerr << "subprocess still running in destructor: " << cmdline()
@@ -662,7 +658,9 @@ class subprocess {
     auto const [out, err, ec] = run(std::forward<Args>(args)...);
 
     if (ec != 0) {
-      std::cerr << "stdout:\n" << out << "\nstderr:\n" << err << "\n";
+      std::cerr << "stdout:\n"
+                << out << "\nstderr:\n"
+                << err << "\nexit code: " << ec << "\n";
       return std::nullopt;
     }
 
@@ -1194,6 +1192,108 @@ class tools_test : public ::testing::TestWithParam<binary_type> {
 
 } // namespace
 
+TEST(tools_test, input_list_formats_have_identical_digests) {
+  tool_helper mkdwarfs{tool_type::mkdwarfs};
+  tool_helper dwarfsck{tool_type::dwarfsck};
+
+  GTEST_REQUIRES_HELPER(mkdwarfs);
+  GTEST_REQUIRES_HELPER(dwarfsck);
+
+  dwarfs::temporary_directory tempdir("dwarfs-input-list");
+  auto const td = tempdir.path();
+  auto const source = td / "source";
+
+  ASSERT_TRUE(fs::create_directories(source / "sub" / "empty"));
+  dwarfs::write_file(source / "alpha", "alpha contents\n");
+  dwarfs::write_file(source / "sub" / "beta", "beta contents\n");
+
+  std::vector<std::string> const common_args{
+      "--set-time=123456789",
+      "--set-owner=0",
+      "--set-group=0",
+      "--root-mode=0755",
+      "--chmod=D=755,F=644",
+      "--no-progress",
+      "-l1",
+      "-C",
+      "null",
+  };
+
+  auto digests = [&](fs::path const& image) {
+    return subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsck.path(),
+                                 dwarfsck.args(), "--compute-digests", "-q",
+                                 "-i", image);
+  };
+
+  auto const regular_image = td / "regular.dwarfs";
+  ASSERT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ mkdwarfs.path(),
+                                    mkdwarfs.args(), "-i", source, "-o",
+                                    regular_image, common_args));
+
+  auto const reference = digests(regular_image);
+  ASSERT_TRUE(reference);
+  ASSERT_THAT(*reference, ::testing::StartsWith("filesystem digests:"));
+
+  for (auto const format : {"plain", "gen_init_cpio", "jsonl"}) {
+    for (bool const include_root : {false, true}) {
+      SCOPED_TRACE(fmt::format("{} include_root={}", format, include_root));
+
+      std::string list;
+      if (format == "plain"sv) {
+        if (include_root) {
+          list += source.generic_string() + "\n";
+        }
+
+        for (auto const& path : {"alpha", "sub", "sub/beta", "sub/empty"}) {
+          list += (source / path).generic_string() + "\n";
+        }
+      } else if (format == "gen_init_cpio"sv) {
+        if (include_root) {
+          list = "dir / 0755 0 0\n";
+        }
+
+        list += R"(file /alpha alpha 0644 0 0
+dir /sub 0755 0 0
+file /sub/beta sub/beta 0644 0 0
+dir /sub/empty 0755 0 0
+)";
+      } else {
+        if (include_root) {
+          list = R"({"type":"dir","path":"/","mode":"0755"}
+)";
+        }
+
+        list += R"({"type":"file","path":"alpha","source":"alpha","mode":"0644"}
+{"type":"dir","path":"sub","mode":"0755"}
+{"type":"file","path":"sub/beta","source":"sub/beta","mode":"0644"}
+{"type":"dir","path":"sub/empty","mode":"0755"}
+)";
+      }
+
+      auto const name =
+          fmt::format("{}-{}", format, include_root ? "root" : "no-root");
+      auto const input_list = td / (name + ".list");
+
+      dwarfs::write_file(input_list, list);
+
+      auto const image = td / (name + ".dwarfs");
+      std::vector<std::string> format_args;
+
+      if (format != "plain"sv) {
+        format_args.emplace_back("--input-list-format=" + std::string(format));
+      }
+
+      ASSERT_TRUE(subprocess::check_run(
+          DWARFS_ARG_EMULATOR_ mkdwarfs.path(), mkdwarfs.args(), "-i", source,
+          "--input-list", input_list, "-o", image, format_args, common_args));
+
+      auto const actual = digests(image);
+      ASSERT_TRUE(actual);
+      EXPECT_EQ(*reference, *actual);
+    }
+  }
+}
+
 TEST_P(tools_test, end_to_end) {
   dwarfs::temporary_directory tempdir("dwarfs");
   auto td = tempdir.path();
@@ -1252,10 +1352,10 @@ TEST_P(tools_test, end_to_end) {
     ASSERT_TRUE(fs::exists(image));
     ASSERT_GT(fs::file_size(image), 1000);
 
-    auto out = subprocess::check_run(DWARFS_ARG_EMULATOR_ mkdwarfs_->path(),
-                                     mkdwarfs_->args(), "-i", fsdata_dir, "-o",
-                                     "-", "--no-progress", "--no-history",
-                                     "--no-create-timestamp");
+    auto out = subprocess::check_run(
+        DWARFS_ARG_EMULATOR_ mkdwarfs_->path(), mkdwarfs_->args(), "-i",
+        fsdata_dir, "-o", "-", "--no-progress", "--no-history",
+        "--no-create-timestamp", "--num-walk-workers=8");
     ASSERT_TRUE(out);
     std::string ref;
     ASSERT_TRUE(read_file(image, ref));
@@ -1410,7 +1510,11 @@ TEST_P(tools_test, end_to_end) {
         "-ocase_insensitive,block_allocator=mmap",
         "-ooffset=auto",
         "-omlock=try",
+#if DWARFS_DEBUG_LOGGING_ENABLED
         "-odebuglevel=debug",
+#else
+        "-odebuglevel=verbose",
+#endif
         "-otidy_strategy=time,cache_files",
         "-otidy_interval=1s,tidy_max_age=2s",
         "-opreload_all",
@@ -1955,6 +2059,108 @@ TEST_P(tools_test, categorize) {
       std::ranges::copy(mkdwarfs_args_recompress, std::back_inserter(ref_args));
       EXPECT_EQ(ref_args, info["history"][1]["arguments"]);
     }
+  }
+}
+
+TEST_P(tools_test, mkdwarfs_multi_source_deref) {
+  GTEST_REQUIRES_HELPER(*mkdwarfs_);
+
+  dwarfs::temporary_directory tempdir("dwarfs");
+  auto td = tempdir.path();
+  auto input = td / "input";
+
+  ASSERT_TRUE(*dwarfsextract_);
+  ASSERT_TRUE(fs::create_directory(input));
+
+  ASSERT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract_->path(),
+                                    dwarfsextract_->args(), "-i",
+                                    test_multisource_dwarfs, "-o", input));
+
+  ASSERT_TRUE(fs::is_symlink(input / "alias-alpha"));
+  ASSERT_TRUE(fs::is_directory(input / "alias-alpha"));
+  ASSERT_TRUE(fs::is_symlink(input / "alpha/linked-file"));
+  ASSERT_TRUE(fs::is_symlink(input / "alpha/linked-directory"));
+  ASSERT_TRUE(fs::is_directory(input / "alpha/linked-directory"));
+
+  auto const alpha = (input / "alpha").string() + "/./";
+  auto const beta = (input / "beta").string() + "/../beta/";
+  auto const named = (input / "outside").string() + "/./subdir";
+
+  auto build_image = [&](fs::path const& image,
+                         std::vector<std::string> extra_args) {
+    std::vector<std::string> args{"-o", image.string(), "-l1", "--order=none"};
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    return subprocess::check_run(DWARFS_ARG_EMULATOR_ mkdwarfs_->path(),
+                                 mkdwarfs_->args(), args);
+  };
+
+  auto extract_image = [&](fs::path const& image, fs::path const& output) {
+    fs::create_directory(output);
+    return subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract_->path(),
+                                 dwarfsextract_->args(), "-i", image, "-o",
+                                 output);
+  };
+
+  auto expect_contents = [](fs::path const& path, std::string_view expected) {
+    std::string contents;
+    ASSERT_TRUE(read_file(path, contents)) << path;
+    EXPECT_EQ(expected, contents) << path;
+  };
+
+  {
+    auto const merged_image = td / "merged.dwarfs";
+    auto const merged = td / "merged";
+
+    ASSERT_TRUE(build_image(merged_image, {"--", alpha, beta, named}));
+    ASSERT_TRUE(extract_image(merged_image, merged));
+
+    expect_contents(merged / "overlap.txt", "first source wins\n");
+    expect_contents(merged / "shared/one.txt", "from alpha\n");
+    expect_contents(merged / "shared/two.txt", "from beta\n");
+    expect_contents(merged / "subdir/child.txt", "dereferenced directory\n");
+
+    EXPECT_TRUE(fs::is_symlink(merged / "linked-file"));
+    EXPECT_TRUE(fs::is_symlink(merged / "linked-directory"));
+  }
+
+  {
+    auto const input_image = td / "noncanonical-input.dwarfs";
+    auto const input_output = td / "noncanonical-input";
+    auto const noncanonical = (input / "beta").string() + "/../alpha";
+
+    ASSERT_TRUE(subprocess::check_run(
+        DWARFS_ARG_EMULATOR_ mkdwarfs_->path(), mkdwarfs_->args(), "-i",
+        noncanonical, "-o", input_image, "-l1", "--order=none"));
+    ASSERT_TRUE(extract_image(input_image, input_output));
+
+    expect_contents(input_output / "overlap.txt", "first source wins\n");
+
+    EXPECT_TRUE(fs::is_symlink(input_output / "linked-file"));
+  }
+
+  {
+    auto const deref_image = td / "deref.dwarfs";
+    auto const deref = td / "deref";
+    auto const alias = (input / "alias-alpha").string() + "/";
+
+    ASSERT_TRUE(
+        build_image(deref_image, {"--dereference", "--", alias, beta, named}));
+    ASSERT_TRUE(extract_image(deref_image, deref));
+
+    expect_contents(deref / "overlap.txt", "first source wins\n");
+    expect_contents(deref / "shared/two.txt", "from beta\n");
+    expect_contents(deref / "subdir/child.txt", "dereferenced directory\n");
+
+    EXPECT_TRUE(fs::is_regular_file(deref / "linked-file"));
+    EXPECT_FALSE(fs::is_symlink(deref / "linked-file"));
+
+    expect_contents(deref / "linked-file", "dereferenced file\n");
+
+    EXPECT_TRUE(fs::is_directory(deref / "linked-directory"));
+    EXPECT_FALSE(fs::is_symlink(deref / "linked-directory"));
+
+    expect_contents(deref / "linked-directory/child.txt",
+                    "dereferenced directory\n");
   }
 }
 
@@ -2644,7 +2850,8 @@ TEST_F(sparse_files_test, random_large_files) {
                             dwarfsck.args(), image.string(), "-d9");
   ASSERT_TRUE(dump.has_value());
   EXPECT_THAT(*dump, ::testing::HasSubstr("] -> HOLE (size="));
-  EXPECT_THAT(*dump, ::testing::HasSubstr("] -> DATA (block="));
+  EXPECT_THAT(*dump, ::testing::HasSubstr("] -> DATA"));
+  EXPECT_THAT(*dump, ::testing::HasSubstr("(block="));
 
   auto const extracted = td->path() / "extracted";
   ASSERT_TRUE(extract_to_dir(image, extracted));

@@ -73,7 +73,7 @@ class worker_context_model final : public worker_context {
 
   template <typename... Ts>
     requires(sizeof...(Ts) == sizeof...(Args) &&
-             (std::constructible_from<Args, Ts &&> && ...))
+             (std::constructible_from<Args, Ts&&> && ...))
   explicit worker_context_model(Ts&&... args)
       : args_(std::forward<Ts>(args)...) {}
 
@@ -162,7 +162,7 @@ class basic_worker_group {
    */
   template <typename... Ts>
     requires(sizeof...(Args) > 0 && sizeof...(Ts) == sizeof...(Args) &&
-             (std::constructible_from<Args, Ts &&> && ...) &&
+             (std::constructible_from<Args, Ts&&> && ...) &&
              (std::copy_constructible<Args> && ...))
   basic_worker_group(logger& lgr, os_access const& os,
                      std::string_view group_name, Ts&&... args)
@@ -171,7 +171,7 @@ class basic_worker_group {
 
   template <typename... Ts>
     requires(sizeof...(Args) > 0 && sizeof...(Ts) == sizeof...(Args) &&
-             (std::constructible_from<Args, Ts &&> && ...) &&
+             (std::constructible_from<Args, Ts&&> && ...) &&
              (std::copy_constructible<Args> && ...))
   basic_worker_group(logger& lgr, os_access const& os,
                      std::string_view group_name, options_type options,
@@ -207,20 +207,27 @@ class basic_worker_group {
 
   template <detail::forwards_to_job<job_type> F>
   bool add_job(F&& job) {
-    auto wrapped = job_type(std::forward<F>(job));
-
     return impl_->add_job(
-        [wrapped = std::move(wrapped)](detail::worker_context& ctx) mutable {
-          auto& typed_ctx =
-              static_cast<detail::worker_context_model<Args...>&>(ctx);
-          std::apply(wrapped, typed_ctx.args());
+        [job = std::forward<F>(job)](
+            [[maybe_unused]] detail::worker_context& ctx) mutable {
+          if constexpr (sizeof...(Args) == 0) {
+            std::invoke(job);
+          } else {
+            auto& typed_ctx =
+                static_cast<detail::worker_context_model<Args...>&>(ctx);
+            std::apply(
+                [&](Args... args) {
+                  std::invoke(job, std::forward<Args>(args)...);
+                },
+                typed_ctx.args());
+          }
         });
   }
 
   template <typename T>
     requires(sizeof...(Args) == 0)
   bool add_job(std::packaged_task<T()>&& task) {
-    return add_job([task = std::move(task)]() mutable { task(); });
+    return add_job([task = std::move(task)] mutable { task(); });
   }
 
   size_t size() const { return impl_->size(); }

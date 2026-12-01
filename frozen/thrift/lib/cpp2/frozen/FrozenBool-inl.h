@@ -21,7 +21,9 @@ struct BoolLayout : public LayoutBase {
   using Base = LayoutBase;
   using T = bool;
 
-  BoolLayout() : LayoutBase(typeid(T)) {}
+  static constexpr bool kMayRequirePerItemInspection = false;
+
+  BoolLayout() = default;
 
   FieldPosition maximize() {
     FieldPosition pos = startFieldPosition();
@@ -40,24 +42,49 @@ struct BoolLayout : public LayoutBase {
   void freeze(FreezeRoot&, const T& o, FreezePosition self) const {
     if (bits) {
       if (o) {
-        dwarfs::bit_view(self.start).set(self.bitOffset);
+        dwarfs::container::bit_view(self.start).set(self.bitOffset);
       } else {
-        dwarfs::bit_view(self.start).clear(self.bitOffset);
+        dwarfs::container::bit_view(self.start).clear(self.bitOffset);
       }
     }
   }
 
   void thaw(ViewPosition self, T& out) const {
     if (bits) {
-      out = dwarfs::bit_view(self.start).test(self.bitOffset);
+      out = dwarfs::container::bit_view(self.start).test(self.bitOffset);
     } else {
       out = false;
     }
   }
 
-  void print(std::ostream& os, int level) const override {
-    LayoutBase::print(os, level);
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    LayoutBase::print(os, options, level);
     os << "packed bool";
+  }
+
+  void validate(LoadRoot& root) const override {
+    Base::validate(root);
+    if (empty()) {
+      return;
+    }
+    if (bits != 1 || (size != 0 && size != 1)) {
+      throw schema::SchemaValidationException("invalid packed bool layout");
+    }
+  }
+
+  void inspectData(
+      DataInspectionContext& context, DataPosition position) const override {
+    Base::inspectData(context, position);
+    if (!empty()) {
+      context.requirePackedRead(position, bits, 1, "packed bool");
+    }
   }
 
   using View = T;
@@ -72,6 +99,7 @@ struct BoolLayout : public LayoutBase {
 
 template <>
 struct Layout<bool, void> : public apache::thrift::frozen::detail::BoolLayout {
+  static constexpr bool kCanReuseItemLayoutAfterFirstPass = true;
 };
 
 } // namespace apache::thrift::frozen

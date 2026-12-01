@@ -22,13 +22,15 @@ struct PairLayout : public LayoutBase {
   using LayoutSelf = PairLayout;
   using FirstDecayed = std::decay_t<First>;
   using SecondDecayed = std::decay_t<Second>;
+
+  static constexpr bool kMayRequirePerItemInspection =
+      may_require_per_item_inspection_v<Layout<FirstDecayed>> ||
+      may_require_per_item_inspection_v<Layout<SecondDecayed>>;
+
   Field<FirstDecayed> firstField;
   Field<SecondDecayed> secondField;
 
-  PairLayout()
-      : LayoutBase(typeid(T)),
-        firstField(1, "first"),
-        secondField(2, "second") {}
+  PairLayout() : firstField(1, "first"), secondField(2, "second") {}
 
   FieldPosition maximize() {
     FieldPosition pos = startFieldPosition();
@@ -60,14 +62,28 @@ struct PairLayout : public LayoutBase {
     thawField(self, secondField, const_cast<SecondDecayed&>(out.second));
   }
 
+  void inspectData(
+      DataInspectionContext& context, DataPosition self) const override {
+    Base::inspectData(context, self);
+    inspectDataField(context, self, firstField);
+    inspectDataField(context, self, secondField);
+  }
+
   FROZEN_VIEW(FROZEN_VIEW_FIELD(first, FirstDecayed)
                   FROZEN_VIEW_FIELD(second, SecondDecayed))
 
-  void print(std::ostream& os, int level) const final {
-    LayoutBase::print(os, level);
-    os << dwarfs::thrift_lite::demangle(type.name());
-    firstField.print(os, level + 1);
-    secondField.print(os, level + 1);
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const final {
+    LayoutBase::print(os, options, level);
+    os << dwarfs::thrift_lite::type_name<T>;
+    firstField.print(os, options, level + 1);
+    secondField.print(os, options, level + 1);
   }
 
   void clear() final {

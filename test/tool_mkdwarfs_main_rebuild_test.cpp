@@ -21,6 +21,19 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <ctime>
+#include <sstream>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+#include <fmt/chrono.h>
+#include <fmt/format.h>
+#if FMT_VERSION >= 110000
+#include <fmt/ranges.h>
+#endif
+
 #include <gmock/gmock.h>
 
 #include <nlohmann/json.hpp>
@@ -29,11 +42,15 @@
 #include <range/v3/view/map.hpp>
 
 #include <dwarfs/binary_literals.h>
+#include <dwarfs/container/sorted_array_map.h>
+#include <dwarfs/device_number.h>
 #include <dwarfs/file_util.h>
 #include <dwarfs/reader/fsinfo_options.h>
-#include <dwarfs/sorted_array_map.h>
+#include <dwarfs/superblock_editor.h>
+#include <dwarfs/util.h>
 #include <dwarfs/vfs_stat.h>
 
+#include "test_tool_main_checks.h"
 #include "test_tool_main_tester.h"
 
 using namespace dwarfs::test;
@@ -44,6 +61,39 @@ namespace fs = std::filesystem;
 using namespace std::literals::string_view_literals;
 using namespace dwarfs::binary_literals;
 
+namespace {
+
+constexpr inline filesystem_version FS_VERSION_ACCEPTED{MAJOR_VERSION,
+                                                        MINOR_VERSION_ACCEPTED};
+
+// attributes of the hardlinked pair /foo.pl and /bar.pl, which are identical
+// in every variant that checks their timestamps
+constexpr expected_attrs kFooBarWithTimes{.type = posix_file_type::regular,
+                                          .size = 23'456,
+                                          .atime = 4001,
+                                          .mtime = 4002,
+                                          .ctime = 4003,
+                                          .uid = 1337,
+                                          .gid = 0,
+                                          .permissions = 0600,
+                                          .nlink = 2};
+
+constexpr expected_attrs kFooBarWithoutTimes{.type = posix_file_type::regular,
+                                             .size = 23'456,
+                                             .uid = 1337,
+                                             .gid = 0,
+                                             .permissions = 0600,
+                                             .nlink = 2};
+
+void expect_foo_bar(reader::filesystem_v2 const& fs,
+                    expected_attrs const& attrs) {
+  ASSERT_NO_FATAL_FAILURE(
+      expect_attrs(fs, {{"/foo.pl", attrs}, {"/bar.pl", attrs}}));
+  EXPECT_NO_FATAL_FAILURE(expect_same_inode(fs, "/foo.pl", "/bar.pl"));
+}
+
+} // namespace
+
 TEST(mkdwarfs_test, rebuild_metadata) {
   std::string const image_file = "test.dwarfs";
   std::string image;
@@ -53,70 +103,32 @@ TEST(mkdwarfs_test, rebuild_metadata) {
     ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "--with-devices",
                         "--with-specials", "--keep-all-times", "-l3"}))
         << t.err();
-    auto img = t.fa->get_file(image_file);
-    ASSERT_TRUE(img);
-    image = std::move(img.value());
+    image = t.get_file(image_file);
     auto fs = t.fs_from_file(image_file);
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6001, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6003, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-      EXPECT_EQ(1, stat.nlink());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6001,
+                            .mtime = 6002,
+                            .ctime = 6003,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644,
+                            .nlink = 1}}}));
+
+    ASSERT_NO_FATAL_FAILURE(expect_foo_bar(fs, kFooBarWithTimes));
 
     {
-      auto foo_dev = fs.find("/foo.pl");
-      auto bar_dev = fs.find("/bar.pl");
-      ASSERT_TRUE(foo_dev);
-      ASSERT_TRUE(bar_dev);
-      auto foo_iv = foo_dev->inode();
-      auto bar_iv = bar_dev->inode();
-      EXPECT_TRUE(foo_iv.is_regular_file());
-      EXPECT_TRUE(bar_iv.is_regular_file());
-      auto foo_stat = fs.getattr(foo_iv);
-      auto bar_stat = fs.getattr(bar_iv);
-      EXPECT_EQ(23'456, foo_stat.size());
-      EXPECT_EQ(4001, foo_stat.atime());
-      EXPECT_EQ(4002, foo_stat.mtime());
-      EXPECT_EQ(4003, foo_stat.ctime());
-      EXPECT_EQ(1337, foo_stat.uid());
-      EXPECT_EQ(0, foo_stat.gid());
-      EXPECT_EQ(0600, foo_stat.permissions());
-      EXPECT_EQ(2, foo_stat.nlink());
-      EXPECT_EQ(23'456, bar_stat.size());
-      EXPECT_EQ(4001, bar_stat.atime());
-      EXPECT_EQ(4002, bar_stat.mtime());
-      EXPECT_EQ(4003, bar_stat.ctime());
-      EXPECT_EQ(1337, bar_stat.uid());
-      EXPECT_EQ(0, bar_stat.gid());
-      EXPECT_EQ(0600, bar_stat.permissions());
-      EXPECT_EQ(2, bar_stat.nlink());
-      EXPECT_EQ(foo_stat.ino(), bar_stat.ino());
-    }
-
-    {
-      auto analysis =
-          fs.dump({.features = reader::fsinfo_features::for_level(2)});
+      auto analysis = fsinfo_dump(fs, 2);
       EXPECT_THAT(analysis, ::testing::HasSubstr("nlink_minus_one"));
       EXPECT_THAT(analysis, ::testing::HasSubstr("inodes_have_nlink"));
     }
   }
 
   auto rebuild_tester = [&image_file](std::string const& image_data) {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    t.os->add_file(image_file, image_data);
-    return t;
+    return mkdwarfs_tester::create_with_image(image_data, image_file);
   };
 
   {
@@ -126,80 +138,35 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6001, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6003, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6001,
+                            .mtime = 6002,
+                            .ctime = 6003,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000010001,
+                            .mtime = 4000020002,
+                            .ctime = 4000030003,
+                            .uid = 0,
+                            .gid = 0,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 8001,
+                            .mtime = 8002,
+                            .ctime = 8003,
+                            .uid = 1337,
+                            .gid = 0,
+                            .permissions = 0600}}}));
+
+    ASSERT_NO_FATAL_FAILURE(expect_foo_bar(fs, kFooBarWithTimes));
 
     {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000010001, stat.atime());
-      EXPECT_EQ(4000020002, stat.mtime());
-      EXPECT_EQ(4000030003, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(8001, stat.atime());
-      EXPECT_EQ(8002, stat.mtime());
-      EXPECT_EQ(8003, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
-
-    {
-      auto foo_dev = fs.find("/foo.pl");
-      auto bar_dev = fs.find("/bar.pl");
-      ASSERT_TRUE(foo_dev);
-      ASSERT_TRUE(bar_dev);
-      auto foo_iv = foo_dev->inode();
-      auto bar_iv = bar_dev->inode();
-      EXPECT_TRUE(foo_iv.is_regular_file());
-      EXPECT_TRUE(bar_iv.is_regular_file());
-      auto foo_stat = fs.getattr(foo_iv);
-      auto bar_stat = fs.getattr(bar_iv);
-      EXPECT_EQ(23'456, foo_stat.size());
-      EXPECT_EQ(4001, foo_stat.atime());
-      EXPECT_EQ(4002, foo_stat.mtime());
-      EXPECT_EQ(4003, foo_stat.ctime());
-      EXPECT_EQ(1337, foo_stat.uid());
-      EXPECT_EQ(0, foo_stat.gid());
-      EXPECT_EQ(0600, foo_stat.permissions());
-      EXPECT_EQ(2, foo_stat.nlink());
-      EXPECT_EQ(23'456, bar_stat.size());
-      EXPECT_EQ(4001, bar_stat.atime());
-      EXPECT_EQ(4002, bar_stat.mtime());
-      EXPECT_EQ(4003, bar_stat.ctime());
-      EXPECT_EQ(1337, bar_stat.uid());
-      EXPECT_EQ(0, bar_stat.gid());
-      EXPECT_EQ(0600, bar_stat.permissions());
-      EXPECT_EQ(2, bar_stat.nlink());
-      EXPECT_EQ(foo_stat.ino(), bar_stat.ino());
-    }
-
-    {
-      auto analysis =
-          fs.dump({.features = reader::fsinfo_features::for_level(2)});
+      auto analysis = fsinfo_dump(fs, 2);
 
       EXPECT_THAT(analysis,
                   ::testing::HasSubstr("1 metadata_version_history..."));
@@ -237,74 +204,35 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6002, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6002, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6002,
+                            .mtime = 6002,
+                            .ctime = 6002,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000020002,
+                            .mtime = 4000020002,
+                            .ctime = 4000020002,
+                            .uid = 0,
+                            .gid = 0,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 8002,
+                            .mtime = 8002,
+                            .ctime = 8002,
+                            .uid = 1337,
+                            .gid = 0,
+                            .permissions = 0600}}}));
+
+    ASSERT_NO_FATAL_FAILURE(expect_foo_bar(fs, kFooBarWithoutTimes));
 
     {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000020002, stat.atime());
-      EXPECT_EQ(4000020002, stat.mtime());
-      EXPECT_EQ(4000020002, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(8002, stat.atime());
-      EXPECT_EQ(8002, stat.mtime());
-      EXPECT_EQ(8002, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
-
-    {
-      auto foo_dev = fs.find("/foo.pl");
-      auto bar_dev = fs.find("/bar.pl");
-      ASSERT_TRUE(foo_dev);
-      ASSERT_TRUE(bar_dev);
-      auto foo_iv = foo_dev->inode();
-      auto bar_iv = bar_dev->inode();
-      EXPECT_TRUE(foo_iv.is_regular_file());
-      EXPECT_TRUE(bar_iv.is_regular_file());
-      auto foo_stat = fs.getattr(foo_iv);
-      auto bar_stat = fs.getattr(bar_iv);
-      EXPECT_EQ(23'456, foo_stat.size());
-      EXPECT_EQ(1337, foo_stat.uid());
-      EXPECT_EQ(0, foo_stat.gid());
-      EXPECT_EQ(0600, foo_stat.permissions());
-      EXPECT_EQ(2, foo_stat.nlink());
-      EXPECT_EQ(23'456, bar_stat.size());
-      EXPECT_EQ(1337, bar_stat.uid());
-      EXPECT_EQ(0, bar_stat.gid());
-      EXPECT_EQ(0600, bar_stat.permissions());
-      EXPECT_EQ(2, bar_stat.nlink());
-      EXPECT_EQ(foo_stat.ino(), bar_stat.ino());
-    }
-
-    {
-      auto analysis =
-          fs.dump({.features = reader::fsinfo_features::for_level(2)});
+      auto analysis = fsinfo_dump(fs, 2);
       EXPECT_THAT(analysis, ::testing::HasSubstr("nlink_minus_one"));
       EXPECT_THAT(analysis, ::testing::HasSubstr("inodes_have_nlink"));
     }
@@ -317,46 +245,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6000, stat.atime());
-      EXPECT_EQ(6000, stat.mtime());
-      EXPECT_EQ(6000, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000020000, stat.atime());
-      EXPECT_EQ(4000020000, stat.mtime());
-      EXPECT_EQ(4000020000, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(7980, stat.atime());
-      EXPECT_EQ(7980, stat.mtime());
-      EXPECT_EQ(7980, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6000,
+                            .mtime = 6000,
+                            .ctime = 6000,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000020000,
+                            .mtime = 4000020000,
+                            .ctime = 4000020000,
+                            .uid = 0,
+                            .gid = 0,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 7980,
+                            .mtime = 7980,
+                            .ctime = 7980,
+                            .uid = 1337,
+                            .gid = 0,
+                            .permissions = 0600}}}));
 
     auto t2 = rebuild_tester(t.out());
     EXPECT_EQ(1, t2.run({"-i", image_file, "-o", "-", "--rebuild-metadata",
@@ -374,46 +286,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(98765, stat.atime());
-      EXPECT_EQ(98765, stat.mtime());
-      EXPECT_EQ(98765, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(98765, stat.atime());
-      EXPECT_EQ(98765, stat.mtime());
-      EXPECT_EQ(98765, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(98765, stat.atime());
-      EXPECT_EQ(98765, stat.mtime());
-      EXPECT_EQ(98765, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 98765,
+                            .mtime = 98765,
+                            .ctime = 98765,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 98765,
+                            .mtime = 98765,
+                            .ctime = 98765,
+                            .uid = 0,
+                            .gid = 0,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 98765,
+                            .mtime = 98765,
+                            .ctime = 98765,
+                            .uid = 1337,
+                            .gid = 0,
+                            .permissions = 0600}}}));
   }
 
   {
@@ -423,46 +319,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6002, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6002, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000020002, stat.atime());
-      EXPECT_EQ(4000020002, stat.mtime());
-      EXPECT_EQ(4000020002, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(8002, stat.atime());
-      EXPECT_EQ(8002, stat.mtime());
-      EXPECT_EQ(8002, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6002,
+                            .mtime = 6002,
+                            .ctime = 6002,
+                            .uid = 123,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000020002,
+                            .mtime = 4000020002,
+                            .ctime = 4000020002,
+                            .uid = 123,
+                            .gid = 0,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 8002,
+                            .mtime = 8002,
+                            .ctime = 8002,
+                            .uid = 123,
+                            .gid = 0,
+                            .permissions = 0600}}}));
   }
 
   {
@@ -472,46 +352,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6002, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6002, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000020002, stat.atime());
-      EXPECT_EQ(4000020002, stat.mtime());
-      EXPECT_EQ(4000020002, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(8002, stat.atime());
-      EXPECT_EQ(8002, stat.mtime());
-      EXPECT_EQ(8002, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6002,
+                            .mtime = 6002,
+                            .ctime = 6002,
+                            .uid = 1000,
+                            .gid = 456,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000020002,
+                            .mtime = 4000020002,
+                            .ctime = 4000020002,
+                            .uid = 0,
+                            .gid = 456,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 8002,
+                            .mtime = 8002,
+                            .ctime = 8002,
+                            .uid = 1337,
+                            .gid = 456,
+                            .permissions = 0600}}}));
   }
 
   {
@@ -522,46 +386,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6000, stat.atime());
-      EXPECT_EQ(6000, stat.mtime());
-      EXPECT_EQ(6000, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000009980, stat.atime());
-      EXPECT_EQ(4000020000, stat.mtime());
-      EXPECT_EQ(4000029960, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0666, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(7980, stat.atime());
-      EXPECT_EQ(7980, stat.mtime());
-      EXPECT_EQ(7980, stat.ctime());
-      EXPECT_EQ(123, stat.uid());
-      EXPECT_EQ(456, stat.gid());
-      EXPECT_EQ(0600, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6000,
+                            .mtime = 6000,
+                            .ctime = 6000,
+                            .uid = 123,
+                            .gid = 456,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000009980,
+                            .mtime = 4000020000,
+                            .ctime = 4000029960,
+                            .uid = 123,
+                            .gid = 456,
+                            .permissions = 0666}},
+                          {"/baz.pl",
+                           {.atime = 7980,
+                            .mtime = 7980,
+                            .ctime = 7980,
+                            .uid = 123,
+                            .gid = 456,
+                            .permissions = 0600}}}));
   }
 
   {
@@ -571,46 +419,30 @@ TEST(mkdwarfs_test, rebuild_metadata) {
         << t.err();
     auto fs = t.fs_from_stdout();
 
-    {
-      auto dev = fs.find("/somedir/ipsum.py");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      EXPECT_TRUE(iv.is_regular_file());
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(10'000, stat.size());
-      EXPECT_EQ(6001, stat.atime());
-      EXPECT_EQ(6002, stat.mtime());
-      EXPECT_EQ(6003, stat.ctime());
-      EXPECT_EQ(1000, stat.uid());
-      EXPECT_EQ(100, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/somedir/zero");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(4000010001, stat.atime());
-      EXPECT_EQ(4000020002, stat.mtime());
-      EXPECT_EQ(4000030003, stat.ctime());
-      EXPECT_EQ(0, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
-
-    {
-      auto dev = fs.find("/baz.pl");
-      ASSERT_TRUE(dev);
-      auto iv = dev->inode();
-      auto stat = fs.getattr(iv);
-      EXPECT_EQ(8001, stat.atime());
-      EXPECT_EQ(8002, stat.mtime());
-      EXPECT_EQ(8003, stat.ctime());
-      EXPECT_EQ(1337, stat.uid());
-      EXPECT_EQ(0, stat.gid());
-      EXPECT_EQ(0644, stat.permissions());
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_attrs(fs, {{"/somedir/ipsum.py",
+                           {.type = posix_file_type::regular,
+                            .size = 10'000,
+                            .atime = 6001,
+                            .mtime = 6002,
+                            .ctime = 6003,
+                            .uid = 1000,
+                            .gid = 100,
+                            .permissions = 0644}},
+                          {"/somedir/zero",
+                           {.atime = 4000010001,
+                            .mtime = 4000020002,
+                            .ctime = 4000030003,
+                            .uid = 0,
+                            .gid = 0,
+                            .permissions = 0644}},
+                          {"/baz.pl",
+                           {.atime = 8001,
+                            .mtime = 8002,
+                            .ctime = 8003,
+                            .uid = 1337,
+                            .gid = 0,
+                            .permissions = 0644}}}));
   }
 }
 
@@ -632,9 +464,7 @@ TEST(mkdwarfs_test, change_block_size) {
                         "--with-specials", "--keep-all-times", "--categorize",
                         "-S18", "-B3", "-l4"}))
         << t.err();
-    auto img = t.fa->get_file(image_file);
-    ASSERT_TRUE(img);
-    image = std::move(img.value());
+    image = t.get_file(image_file);
 
     auto fs = t.fs_from_file(image_file);
 
@@ -664,10 +494,7 @@ TEST(mkdwarfs_test, change_block_size) {
   }
 
   auto rebuild_tester = [&image_file](std::string const& image_data) {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    t.os->add_file(image_file, image_data);
-    return t;
+    return mkdwarfs_tester::create_with_image(image_data, image_file);
   };
 
 #ifdef DWARFS_TEST_CROSS_COMPILE
@@ -678,11 +505,18 @@ TEST(mkdwarfs_test, change_block_size) {
   static constexpr int kMaxBlockSize = 26;
 #endif
 
+  auto get_info = [](reader::filesystem_v2 const& fs) {
+    return fs.info_as_json({.features = {
+                                reader::fsinfo_feature::metadata_summary,
+                                reader::fsinfo_feature::metadata_details,
+                            }});
+  };
+
   for (int lg_block_size = kMinBlockSize; lg_block_size <= kMaxBlockSize;
        ++lg_block_size) {
     auto t = rebuild_tester(image);
     ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "-S",
-                        std::to_string(lg_block_size), "-C", "zstd:level=5",
+                        std::to_string(lg_block_size), "-C", "zstd:level=-1",
                         "--change-block-size", "--keep-all-times"}))
         << t.err();
 
@@ -691,8 +525,7 @@ TEST(mkdwarfs_test, change_block_size) {
       EXPECT_EQ(ref_checksums, checksums);
 
       auto fs = t.fs_from_stdout();
-      auto info =
-          fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+      auto info = get_info(fs);
 
       EXPECT_EQ(1 << lg_block_size, info["block_size"].get<int>());
 
@@ -704,9 +537,12 @@ TEST(mkdwarfs_test, change_block_size) {
     }
 
     auto t2 = rebuild_tester(t.out());
-    ASSERT_EQ(0, t2.run({"-i", image_file, "-o", "-", "-S18", "-C",
-                         "zstd:level=5", "--change-block-size",
-                         "--keep-all-times", "--log-level=debug"}))
+    ASSERT_EQ(
+        0, t2.run({"-i", image_file, "-o", "-", "-S18", "-C", "zstd:level=-1",
+                   "--change-block-size", "--keep-all-times",
+                   t.safe_log_level_opt(lg_block_size == kMaxBlockSize
+                                            ? logger::DEBUG
+                                            : logger::INFO)}))
         << t2.err();
 
     {
@@ -714,8 +550,7 @@ TEST(mkdwarfs_test, change_block_size) {
       EXPECT_EQ(ref_checksums, checksums);
 
       auto fs = t2.fs_from_stdout();
-      auto info =
-          fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+      auto info = get_info(fs);
 
       EXPECT_EQ(1 << 18, info["block_size"].get<int>());
 
@@ -730,15 +565,14 @@ TEST(mkdwarfs_test, change_block_size) {
     if (lg_block_size == kMinBlockSize) {
       auto t3 = rebuild_tester(t2.out());
       ASSERT_EQ(
-          0, t3.run({"-i", image_file, "-o", "-", "-S20", "-C", "zstd:level=5",
+          0, t3.run({"-i", image_file, "-o", "-", "-S20", "-C", "zstd:level=-1",
                      "--change-block-size", "--keep-all-times", "--no-check",
-                     "--log-level=debug", "--no-metadata-version-history"}))
+                     "--no-metadata-version-history"}))
           << t3.err();
 
       {
         auto fs = t3.fs_from_stdout();
-        auto info = fs.info_as_json(
-            {.features = reader::fsinfo_features::for_level(3)});
+        auto info = get_info(fs);
 
         EXPECT_EQ(1 << 20, info["block_size"].get<int>());
 
@@ -751,7 +585,7 @@ TEST(mkdwarfs_test, change_block_size) {
 
 namespace {
 
-constexpr sorted_array_map catdata_md5{
+constexpr container::sorted_array_map catdata_md5{
     std::pair{"audio/test16-1.wav"sv, "f9c2148b3e0f2bb9527cc1ebc7ff18da"sv},
     std::pair{"audio/test16-2.aiff"sv, "330d63fc43b29d7b381b5ef2a0ae9339"sv},
     std::pair{"audio/test16-2.caf"sv, "3f54aa0f2536b7afcc960e05d36e304b"sv},
@@ -922,69 +756,75 @@ TEST(mkdwarfs_test, change_block_size_catdata) {
 
   auto t0 = mkdwarfs_tester::create_empty();
   auto fs0 = t0.fs_from_data(image0);
-  auto info0 =
-      fs0.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info0 = fsinfo_json(fs0, 3);
 
   EXPECT_THAT(get_md5_checksums(image0), ::testing::ContainerEq(ref_checksums));
 
+  auto num_padding_sections = [](auto const& info) {
+    return std::ranges::count_if(info["sections"], [](auto const& sec) {
+      return sec["type"] == "PADDING";
+    });
+  };
+
   EXPECT_EQ(1 << 24, info0["block_size"].get<int>());
-  EXPECT_EQ(55, info0["sections"].size());
+  EXPECT_EQ(55 + num_padding_sections(info0), info0["sections"].size())
+      << info0.dump(2);
 
   auto rebuild_tester = [&image_file](std::string const& image_data) {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    t.os->add_file(image_file, image_data);
-    return t;
+    return mkdwarfs_tester::create_with_image(image_data, image_file);
   };
 
   auto t1 = rebuild_tester(std::move(image0));
   ASSERT_EQ(0, t1.run({"-i", image_file, "-o", "-", "-S", "15", "-C",
                        "zstd:level=5", "-C", "pcmaudio/waveform::zstd:level=5",
-                       "--change-block-size"}))
+                       "--change-block-size", "--no-backwards-compat"}))
       << t1.err();
   auto image1 = t1.out();
   auto fs1 = t1.fs_from_stdout();
-  auto info1 =
-      fs1.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info1 = fsinfo_json(fs1, 3);
 
   EXPECT_THAT(get_md5_checksums(image1), ::testing::ContainerEq(ref_checksums));
 
   EXPECT_EQ(1 << 15, info1["block_size"].get<int>());
-  EXPECT_EQ(1757, info1["sections"].size());
+  EXPECT_EQ(1758 + num_padding_sections(info1), info1["sections"].size())
+      << info1.dump(2);
 
 #ifdef DWARFS_HAVE_FLAC
 
   auto t1b = rebuild_tester(image1);
   ASSERT_EQ(0, t1b.run({"-i", image_file, "-o", "-", "-C", "zstd:level=5", "-S",
                         "15", "-C", "pcmaudio/waveform::flac:level=3",
-                        "--change-block-size"}))
+                        "--change-block-size", "--no-backwards-compat"}))
       << t1b.err();
   auto image1b = t1b.out();
   auto fs1b = t1b.fs_from_stdout();
-  auto info1b =
-      fs1b.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info1b = fsinfo_json(fs1b, 3);
 
   EXPECT_THAT(get_md5_checksums(image1b),
               ::testing::ContainerEq(ref_checksums));
 
   EXPECT_EQ(1 << 15, info1b["block_size"].get<int>());
-  EXPECT_EQ(1761, info1b["sections"].size());
+  EXPECT_EQ(1762 + num_padding_sections(info1b), info1b["sections"].size())
+      << info1b.dump(2);
 
   auto t1c = rebuild_tester(image1);
   ASSERT_EQ(0, t1c.run({"-i", image_file, "-o", "-", "-C", "zstd:level=5", "-S",
                         "16", "-C", "pcmaudio/waveform::flac:level=3",
                         "--change-block-size"}))
       << t1c.err();
+  EXPECT_THAT(t1c.err(), ::testing::HasSubstr(
+                             "disabling backwards compatibility for input"));
   auto image1c = t1c.out();
   auto fs1c = t1c.fs_from_stdout();
-  auto info1c =
-      fs1c.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info1c = fsinfo_json(fs1c, 3);
 
   EXPECT_THAT(get_md5_checksums(image1c),
               ::testing::ContainerEq(ref_checksums));
 
   EXPECT_EQ(1 << 16, info1c["block_size"].get<int>());
-  EXPECT_EQ(897, info1c["sections"].size());
+  EXPECT_EQ(898 + num_padding_sections(info1c), info1c["sections"].size())
+      << info1c.dump(2);
+  EXPECT_EQ(fs1c.version(), FS_VERSION_ACCEPTED);
 
   EXPECT_LT(image1c.size(), image1b.size());
 
@@ -996,36 +836,36 @@ TEST(mkdwarfs_test, change_block_size_catdata) {
   auto t2 = rebuild_tester(image1);
   ASSERT_EQ(0, t2.run({"-i", image_file, "-o", "-", "-S", "24", "-C",
                        "zstd:level=5", "-C", "pcmaudio/waveform::zstd:level=5",
-                       "--change-block-size"}))
+                       "--change-block-size", "--no-backwards-compat"}))
       << t2.err();
   auto image2 = t2.out();
   auto fs2 = t2.fs_from_stdout();
-  auto info2 =
-      fs2.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info2 = fsinfo_json(fs2, 3);
 
   EXPECT_THAT(get_md5_checksums(image2), ::testing::ContainerEq(ref_checksums));
 
   // Back to original block size and block count
   EXPECT_EQ(1 << 24, info2["block_size"].get<int>());
-  EXPECT_EQ(55, info2["sections"].size());
+  EXPECT_EQ(56 + num_padding_sections(info2), info2["sections"].size())
+      << info2.dump(2);
 
 #ifdef DWARFS_HAVE_FLAC
 
   auto t2b = rebuild_tester(image1);
   ASSERT_EQ(0, t2b.run({"-i", image_file, "-o", "-", "--recompress", "-C",
                         "pcmaudio/waveform::zstd:level=5", "--rebuild-metadata",
-                        "--no-category-metadata"}))
+                        "--no-category-metadata", "--no-backwards-compat"}))
       << t2b.err();
   auto image2b = t2b.out();
   auto fs2b = t2b.fs_from_stdout();
-  auto info2b =
-      fs2b.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info2b = fsinfo_json(fs2b, 3);
 
   EXPECT_THAT(get_md5_checksums(image2b),
               ::testing::ContainerEq(ref_checksums));
 
   EXPECT_EQ(1 << 16, info2b["block_size"].get<int>());
-  EXPECT_EQ(897, info2b["sections"].size());
+  EXPECT_EQ(898 + num_padding_sections(info2b), info2b["sections"].size())
+      << info2b.dump(2);
 
   auto t2c = rebuild_tester(image2b);
   EXPECT_NE(0,
@@ -1059,8 +899,7 @@ TEST(mkdwarfs_test, recompress_with_metadata) {
   auto const ref_checksums = get_md5_checksums(image);
 
   auto fs = t.fs_from_stdout();
-  auto info =
-      fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info = fsinfo_json(fs, 3);
 
   std::set<std::string> const expected_compressors{
       "NONE",
@@ -1083,10 +922,7 @@ TEST(mkdwarfs_test, recompress_with_metadata) {
   std::string const image_file = "image.dwarfs";
 
   auto recompress_tester = [&image_file](std::string const& image_data) {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    t.os->add_file(image_file, image_data);
-    return t;
+    return mkdwarfs_tester::create_with_image(image_data, image_file);
   };
 
   std::vector<std::string> args{"-i",           image_file, "-o",           "-",
@@ -1105,8 +941,7 @@ TEST(mkdwarfs_test, recompress_with_metadata) {
 
   auto image2 = t2.out();
   auto fs2 = t2.fs_from_stdout();
-  auto info2 =
-      fs2.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info2 = fsinfo_json(fs2, 3);
 
   compressors.clear();
 
@@ -1159,8 +994,7 @@ TEST(mkdwarfs_test, recompress_with_metadata) {
 
   auto image3 = t3.out();
   auto fs3 = t3.fs_from_stdout();
-  auto info3 =
-      fs3.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info3 = fsinfo_json(fs3, 3);
 
   compressors.clear();
 
@@ -1180,14 +1014,244 @@ TEST(mkdwarfs_test, recompress_with_metadata) {
 
   auto fs4 = t4.fs_from_stdout();
 
-  auto info4 =
-      fs4.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info4 = fsinfo_json(fs4, 3);
 
   for (auto const& sec : info4["sections"]) {
     EXPECT_FALSE(sec.contains("category"));
   }
 }
 #endif
+
+TEST(mkdwarfs_test, reproducible) {
+  struct variant {
+    std::vector<std::string> extra;
+    bool superblock;
+  };
+
+  for (auto const& test : std::vector<variant>{
+           {{}, false},
+           {{"--no-backwards-compat"}, true},
+           {{"--no-backwards-compat", "--uuid=nil"}, true},
+           {{"--no-backwards-compat", "--no-superblock"}, false},
+       }) {
+    SCOPED_TRACE(fmt::format("extra: {}, superblock: {}",
+                             fmt::join(test.extra, " "), test.superblock));
+    mkdwarfs_tester t;
+    std::vector<std::string> args{"-i", "/",   "-o",
+                                  "-",  "-l1", "--reproducible"};
+    args.insert(args.end(), test.extra.begin(), test.extra.end());
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto fs = t.fs_from_stdout();
+    auto const info = fsinfo_json(fs, 2);
+    EXPECT_FALSE(info.contains("created_on"));
+    ASSERT_EQ(1, info["history"].size());
+    EXPECT_FALSE(info["history"][0].contains("timestamp"));
+    EXPECT_EQ(fs.has_superblock(), test.superblock);
+
+    if (test.superblock) {
+      std::istringstream input(t.out());
+      superblock_editor editor;
+      ASSERT_NO_THROW(editor.read(input));
+      EXPECT_FALSE(editor.fs_uuid());
+    }
+  }
+}
+
+TEST(mkdwarfs_test, reproducible_file_output) {
+  mkdwarfs_tester t;
+  t.fa->sync_files_to(*t.os);
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l1",
+                      "--no-backwards-compat", "--reproducible"}))
+      << t.err();
+
+  auto const image = t.fa->get_file("image.dwarfs");
+  ASSERT_TRUE(image);
+  std::istringstream input(*image);
+  superblock_editor editor;
+  ASSERT_NO_THROW(editor.read(input));
+  EXPECT_FALSE(editor.fs_uuid());
+  ASSERT_TRUE(editor.fs_size());
+  EXPECT_EQ(*editor.fs_size(), image->size());
+}
+
+TEST(mkdwarfs_test, reproducible_matches_explicit_options) {
+  auto build = [](std::vector<std::string> extra) {
+    mkdwarfs_tester t;
+    std::vector<std::string> args{"-i", "/",   "-o",
+                                  "-",  "-l1", "--no-history-command-line"};
+    args.insert(args.end(), extra.begin(), extra.end());
+    EXPECT_EQ(0, t.run(args)) << t.err();
+    return t.out();
+  };
+
+  EXPECT_EQ(build({"--reproducible", "--no-backwards-compat"}),
+            build({"--no-create-timestamp", "--no-history-timestamps",
+                   "--uuid=nil", "--no-backwards-compat"}));
+
+  EXPECT_EQ(build({"--reproducible"}),
+            build({"--no-create-timestamp", "--no-history-timestamps"}));
+}
+
+TEST(mkdwarfs_test, reproducible_uuid_conflicts) {
+  for (auto const& uuid :
+       {"random", "keep", "1fe2720a-2a81-446b-afc4-28cae43edade"}) {
+    mkdwarfs_tester t;
+    EXPECT_EQ(1, t.run({"-i", "/", "-o", "-", "-l1", "--no-backwards-compat",
+                        "--reproducible", std::string("--uuid=") + uuid}))
+        << t.err();
+    EXPECT_THAT(t.err(), ::testing::HasSubstr("only --uuid=nil is allowed"));
+  }
+}
+
+TEST(mkdwarfs_test, reproducible_rewriting) {
+  mkdwarfs_tester source;
+  source.fa->sync_files_to(*source.os);
+  ASSERT_EQ(0, source.run({"-i", "/", "-o", "source.dwarfs", "-l1",
+                           "--no-backwards-compat"}))
+      << source.err();
+  auto const image = source.fa->get_file("source.dwarfs");
+  ASSERT_TRUE(image);
+
+  for (auto const& rebuild : {false, true}) {
+    auto t = mkdwarfs_tester::create_with_image(*image, "input.dwarfs");
+    std::vector<std::string> args{"-i", "input.dwarfs", "-o",
+                                  "-",  "-l1",          "--reproducible"};
+    args.push_back(rebuild ? "--rebuild-metadata" : "--recompress=none");
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto fs = t.fs_from_stdout();
+    ASSERT_TRUE(fs.has_superblock());
+    std::istringstream input(t.out());
+    superblock_editor editor;
+    ASSERT_NO_THROW(editor.read(input));
+    EXPECT_FALSE(editor.fs_uuid());
+
+    auto const info = fsinfo_json(fs, 2);
+    EXPECT_EQ(info.contains("created_on"), !rebuild);
+    ASSERT_EQ(2, info["history"].size());
+    for (auto const& entry : info["history"]) {
+      EXPECT_FALSE(entry.contains("timestamp"));
+    }
+  }
+}
+
+TEST(mkdwarfs_test, source_date_epoch_sets_generated_timestamps) {
+  constexpr std::time_t epoch = 1'700'000'000;
+  auto const created_on = fmt::format("{:%FT%T}", safe_localtime(epoch));
+
+  for (auto const& extra :
+       {std::vector<std::string>{},
+        std::vector<std::string>{"--no-backwards-compat"}}) {
+    mkdwarfs_tester t;
+    t.os->setenv("SOURCE_DATE_EPOCH", std::to_string(epoch));
+    std::vector<std::string> args{"-i", "/", "-o", "-", "-l1"};
+    args.insert(args.end(), extra.begin(), extra.end());
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto const info = fsinfo_json(t.fs_from_stdout(), 2);
+    EXPECT_EQ(info.at("created_on"), created_on);
+    ASSERT_EQ(info.at("history").size(), 1);
+    EXPECT_EQ(info["history"][0]["timestamp"]["epoch"], epoch);
+  }
+}
+
+TEST(mkdwarfs_test, source_date_epoch_respects_timestamp_omission) {
+  constexpr std::time_t epoch = 1'700'000'000;
+
+  struct test_case {
+    std::vector<std::string> extra;
+    bool create_timestamp;
+    bool history_timestamp;
+  };
+
+  for (auto const& tc : std::vector<test_case>{
+           {{"--no-create-timestamp"}, false, true},
+           {{"--no-history-timestamps"}, true, false},
+           {{"--reproducible"}, false, false},
+       }) {
+    mkdwarfs_tester t;
+    t.os->setenv("SOURCE_DATE_EPOCH", std::to_string(epoch));
+    std::vector<std::string> args{"-i", "/", "-o", "-", "-l1"};
+    args.insert(args.end(), tc.extra.begin(), tc.extra.end());
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto const info = fsinfo_json(t.fs_from_stdout(), 2);
+    EXPECT_EQ(info.contains("created_on"), tc.create_timestamp);
+    ASSERT_EQ(info.at("history").size(), 1);
+    EXPECT_EQ(info["history"][0].contains("timestamp"), tc.history_timestamp);
+    if (tc.history_timestamp) {
+      EXPECT_EQ(info["history"][0]["timestamp"]["epoch"], epoch);
+    }
+  }
+}
+
+TEST(mkdwarfs_test, source_date_epoch_rejects_invalid_values) {
+  for (auto const& epoch :
+       {"", "-1", "+42", "1.5", "42foo", " 42", "9223372036854775808"}) {
+    mkdwarfs_tester t;
+    t.os->setenv("SOURCE_DATE_EPOCH", epoch);
+    EXPECT_EQ(1, t.run({"-i", "/", "-o", "-", "-l1"})) << t.err();
+    EXPECT_THAT(t.err(), ::testing::HasSubstr("invalid SOURCE_DATE_EPOCH"));
+  }
+
+  // zero is a valid epoch
+  mkdwarfs_tester t;
+  t.os->setenv("SOURCE_DATE_EPOCH", "0");
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "-l1"})) << t.err();
+  auto const info = fsinfo_json(t.fs_from_stdout(), 2);
+  EXPECT_EQ(info.at("history")[0]["timestamp"]["epoch"], 0);
+  EXPECT_EQ(info.at("created_on"),
+            fmt::format("{:%FT%T}", safe_localtime(std::time_t{0})));
+}
+
+TEST(mkdwarfs_test, source_date_epoch_is_ignored_when_rewriting) {
+  constexpr std::time_t source_epoch = 1'600'000'000;
+  constexpr std::time_t rewrite_epoch = 1'700'000'000;
+
+  mkdwarfs_tester source;
+  source.os->setenv("SOURCE_DATE_EPOCH", std::to_string(source_epoch));
+  source.fa->sync_files_to(*source.os);
+  ASSERT_EQ(0, source.run({"-i", "/", "-o", "source.dwarfs", "-l1"}))
+      << source.err();
+  auto const image = source.fa->get_file("source.dwarfs");
+  ASSERT_TRUE(image);
+
+  for (auto const& [option, env] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"--recompress=none", std::to_string(rewrite_epoch)},
+           {"--recompress=all", "not-a-timestamp"},
+           {"--rebuild-metadata", std::to_string(rewrite_epoch)},
+       }) {
+    SCOPED_TRACE(option);
+    auto t = mkdwarfs_tester::create_with_image(*image, "input.dwarfs");
+    t.os->setenv("SOURCE_DATE_EPOCH", env);
+    auto const before = std::time(nullptr);
+    ASSERT_EQ(0, t.run({"-i", "input.dwarfs", "-o", "-", "-l1", option}))
+        << t.err();
+    auto const after = std::time(nullptr);
+    EXPECT_THAT(t.err(), ::testing::HasSubstr("SOURCE_DATE_EPOCH is ignored"));
+
+    auto const info = fsinfo_json(t.fs_from_stdout(), 2);
+    auto const expected_creation =
+        option == "--rebuild-metadata" ? before : source_epoch;
+    if (option == "--rebuild-metadata") {
+      EXPECT_GE(info.at("created_on").get<std::string>(),
+                fmt::format("{:%FT%T}", safe_localtime(before)));
+      EXPECT_LE(info.at("created_on").get<std::string>(),
+                fmt::format("{:%FT%T}", safe_localtime(after)));
+    } else {
+      EXPECT_EQ(info.at("created_on"),
+                fmt::format("{:%FT%T}", safe_localtime(expected_creation)));
+    }
+    ASSERT_EQ(info.at("history").size(), 2);
+    EXPECT_EQ(info["history"][0]["timestamp"]["epoch"], source_epoch);
+    auto const new_timestamp =
+        info["history"][1]["timestamp"]["epoch"].get<std::time_t>();
+    EXPECT_GE(new_timestamp, before);
+    EXPECT_LE(new_timestamp, after);
+  }
+}
 
 TEST(mkdwarfs_test, no_timestamps) {
   {
@@ -1196,8 +1260,7 @@ TEST(mkdwarfs_test, no_timestamps) {
         0, t.run("-i / -o - -l2 --no-create-timestamp --no-history-timestamps"))
         << t.err();
     auto fs = t.fs_from_stdout();
-    auto info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto info = fsinfo_json(fs, 2);
     EXPECT_FALSE(info.contains("created_on"));
     ASSERT_EQ(1, info["history"].size());
     EXPECT_FALSE(info["history"][0].contains("timestamp"));
@@ -1207,23 +1270,19 @@ TEST(mkdwarfs_test, no_timestamps) {
     mkdwarfs_tester t;
     EXPECT_EQ(0, t.run("-i / -o - -l2")) << t.err();
     auto fs = t.fs_from_stdout();
-    auto info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto info = fsinfo_json(fs, 2);
     EXPECT_TRUE(info.contains("created_on"));
     ASSERT_EQ(1, info["history"].size());
     EXPECT_TRUE(info["history"][0].contains("timestamp"));
 
-    auto t2 = mkdwarfs_tester::create_empty();
-    t2.add_root_dir();
-    t2.os->add_file("test.dwarfs", t.out());
+    auto t2 = mkdwarfs_tester::create_with_image(t.out(), "test.dwarfs");
 
     EXPECT_EQ(
         0, t2.run({"-i", "test.dwarfs", "-o", "-", "-l2", "--rebuild-metadata",
                    "--no-create-timestamp", "--no-history-timestamps"}))
         << t2.err();
     auto fs2 = t2.fs_from_stdout();
-    auto info2 =
-        fs2.info_as_json({.features = reader::fsinfo_features::for_level(2)});
+    auto info2 = fsinfo_json(fs2, 2);
     EXPECT_FALSE(info2.contains("created_on"));
     ASSERT_EQ(2, info2["history"].size());
     EXPECT_FALSE(info2["history"][0].contains("timestamp"));
@@ -1234,75 +1293,75 @@ TEST(mkdwarfs_test, no_timestamps) {
 TEST(mkdwarfs_test, empty_filesystem) {
   auto t = mkdwarfs_tester::create_empty();
   t.add_root_dir();
-  EXPECT_EQ(0, t.run("-i / -o -")) << t.err();
+  EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "--image-size-alignment=512",
+                      "--no-backwards-compat"}))
+      << t.err();
   auto fs = t.fs_from_stdout();
-  auto info =
-      fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info = fsinfo_json(fs, 3);
   EXPECT_EQ(0, info["original_filesystem_size"].get<int>());
   EXPECT_EQ(0, info["block_count"].get<int>());
   EXPECT_EQ(16_MiB, info["block_size"].get<int>());
   EXPECT_EQ(1, info["inode_count"].get<int>());
-  EXPECT_EQ(4, info["sections"].size());
+  EXPECT_EQ(6, info["sections"].size());
+  EXPECT_TRUE(fs.image_size() % 512 == 0);
+  EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
 
-  auto t2 = mkdwarfs_tester::create_empty();
-  t2.add_root_dir();
-  t2.os->add_file("test.dwarfs", t.out());
+  auto t2 = mkdwarfs_tester::create_with_image(t.out(), "test.dwarfs");
   EXPECT_EQ(0, t2.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata"}))
       << t2.err();
+  EXPECT_THAT(t2.err(), ::testing::HasSubstr(
+                            "disabling backwards compatibility for input"));
   auto fs2 = t2.fs_from_stdout();
-  auto info2 =
-      fs2.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info2 = fsinfo_json(fs2, 3);
   EXPECT_EQ(0, info2["original_filesystem_size"].get<int>());
   EXPECT_EQ(0, info2["block_count"].get<int>());
   EXPECT_EQ(16_MiB, info2["block_size"].get<int>());
   EXPECT_EQ(1, info2["inode_count"].get<int>());
-  EXPECT_EQ(4, info2["sections"].size());
+  EXPECT_EQ(6, info2["sections"].size());
+  EXPECT_TRUE(fs.image_size() % 512 == 0);
+  EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
 
-  auto t3 = mkdwarfs_tester::create_empty();
-  t3.add_root_dir();
-  t3.os->add_file("test.dwarfs", t2.out());
+  auto t3 = mkdwarfs_tester::create_with_image(t2.out(), "test.dwarfs");
   EXPECT_EQ(0, t3.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata",
-                       "-S10", "--change-block-size"}))
+                       "-S10", "--change-block-size", "--no-backwards-compat"}))
       << t3.err();
   auto fs3 = t3.fs_from_stdout();
-  auto info3 =
-      fs3.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info3 = fsinfo_json(fs3, 3);
   EXPECT_EQ(0, info3["original_filesystem_size"].get<int>());
   EXPECT_EQ(0, info3["block_count"].get<int>());
   EXPECT_EQ(1_KiB, info3["block_size"].get<int>());
   EXPECT_EQ(1, info3["inode_count"].get<int>());
-  EXPECT_EQ(4, info3["sections"].size());
+  EXPECT_EQ(6, info3["sections"].size());
+  EXPECT_TRUE(fs.image_size() % 512 == 0);
+  EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
 }
 
 TEST(mkdwarfs_test, minimal_empty_filesystem) {
   auto t = mkdwarfs_tester::create_empty();
   t.add_root_dir();
-  EXPECT_EQ(
-      0,
-      t.run("-i / -o - --no-create-timestamp --no-history --no-section-index"))
+  EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "--no-create-timestamp",
+                      "--no-superblock", "--no-history", "--no-section-index"}))
       << t.err();
   auto fs = t.fs_from_stdout();
-  auto info =
-      fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info = fsinfo_json(fs, 3);
   EXPECT_EQ(0, info["original_filesystem_size"].get<int>());
   EXPECT_EQ(0, info["block_count"].get<int>());
   EXPECT_EQ(1, info["inode_count"].get<int>());
   EXPECT_EQ(2, info["sections"].size());
+  EXPECT_FALSE(fs.has_symlinks());
 
-  auto t2 = mkdwarfs_tester::create_empty();
-  t2.add_root_dir();
-  t2.os->add_file("test.dwarfs", t.out());
+  auto t2 = mkdwarfs_tester::create_with_image(t.out(), "test.dwarfs");
   EXPECT_EQ(0, t2.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata",
                        "--no-create-timestamp", "--no-history",
                        "--no-section-index"}))
       << t2.err();
   auto fs2 = t2.fs_from_stdout();
-  auto info2 =
-      fs2.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+  auto info2 = fsinfo_json(fs2, 3);
   EXPECT_EQ(0, info2["original_filesystem_size"].get<int>());
   EXPECT_EQ(0, info2["block_count"].get<int>());
   EXPECT_EQ(1, info2["inode_count"].get<int>());
   EXPECT_EQ(2, info2["sections"].size());
+  EXPECT_FALSE(fs2.has_symlinks());
 }
 
 TEST(mkdwarfs_test, metadata_only_filesystem) {
@@ -1314,48 +1373,51 @@ TEST(mkdwarfs_test, metadata_only_filesystem) {
   t.add_special_files(false);
 
   {
-    EXPECT_EQ(0, t.run("-i / -o - --with-devices --with-specials")) << t.err();
+    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "--with-devices",
+                        "--with-specials", "--no-backwards-compat"}))
+        << t.err();
     auto fs = t.fs_from_stdout();
-    auto info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+    auto info = fsinfo_json(fs, 3);
     EXPECT_EQ(kTotalSymlinkSize, info["original_filesystem_size"].get<int>());
     EXPECT_EQ(0, info["block_count"].get<int>());
     EXPECT_EQ(16_MiB, info["block_size"].get<int>());
     EXPECT_EQ(kTotalInodeCount, info["inode_count"].get<int>());
-    EXPECT_EQ(4, info["sections"].size());
+    EXPECT_EQ(5, info["sections"].size());
+    EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
+    EXPECT_TRUE(fs.has_symlinks());
   }
 
-  auto t2 = mkdwarfs_tester::create_empty();
-  t2.add_root_dir();
-  t2.os->add_file("test.dwarfs", t.out());
+  auto t2 = mkdwarfs_tester::create_with_image(t.out(), "test.dwarfs");
   EXPECT_EQ(0, t2.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata"}))
       << t2.err();
+  EXPECT_THAT(t2.err(), ::testing::HasSubstr(
+                            "disabling backwards compatibility for input"));
   {
     auto fs = t2.fs_from_stdout();
-    auto info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+    auto info = fsinfo_json(fs, 3);
     EXPECT_EQ(kTotalSymlinkSize, info["original_filesystem_size"].get<int>());
     EXPECT_EQ(0, info["block_count"].get<int>());
     EXPECT_EQ(16_MiB, info["block_size"].get<int>());
     EXPECT_EQ(kTotalInodeCount, info["inode_count"].get<int>());
-    EXPECT_EQ(4, info["sections"].size());
+    EXPECT_EQ(5, info["sections"].size());
+    EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
+    EXPECT_TRUE(fs.has_symlinks());
   }
 
-  auto t3 = mkdwarfs_tester::create_empty();
-  t3.add_root_dir();
-  t3.os->add_file("test.dwarfs", t2.out());
+  auto t3 = mkdwarfs_tester::create_with_image(t2.out(), "test.dwarfs");
   EXPECT_EQ(0, t3.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata",
-                       "-S10", "--change-block-size"}))
+                       "-S10", "--change-block-size", "--no-backwards-compat"}))
       << t3.err();
   {
     auto fs = t3.fs_from_stdout();
-    auto info =
-        fs.info_as_json({.features = reader::fsinfo_features::for_level(3)});
+    auto info = fsinfo_json(fs, 3);
     EXPECT_EQ(kTotalSymlinkSize, info["original_filesystem_size"].get<int>());
     EXPECT_EQ(0, info["block_count"].get<int>());
     EXPECT_EQ(1_KiB, info["block_size"].get<int>());
     EXPECT_EQ(kTotalInodeCount, info["inode_count"].get<int>());
-    EXPECT_EQ(4, info["sections"].size());
+    EXPECT_EQ(5, info["sections"].size());
+    EXPECT_EQ(fs.version(), FS_VERSION_ACCEPTED);
+    EXPECT_TRUE(fs.has_symlinks());
 
     size_t symlink_size{0};
     fs.walk([&](reader::dir_entry_view const& e) {
@@ -1374,9 +1436,7 @@ TEST(mkdwarfs_test, metadata_repair_allocated_gh307) {
   auto const catdata_image = test_dir / "bugs" / image_file;
   auto const image_data = read_file(catdata_image);
 
-  auto t = mkdwarfs_tester::create_empty();
-  t.add_root_dir();
-  t.os->add_file(image_file, image_data);
+  auto t = mkdwarfs_tester::create_with_image(image_data, image_file);
 
   ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata"}))
       << t.err();
@@ -1385,7 +1445,6 @@ TEST(mkdwarfs_test, metadata_repair_allocated_gh307) {
       t.err(),
       ::testing::HasSubstr(
           "clearing total allocated file system size for non-sparse image"));
-  EXPECT_THAT(t.err(), ::testing::HasSubstr("correcting total hardlink size"));
 
   auto origfs = t.fs_from_data(image_data);
   auto newfs = t.fs_from_stdout();
@@ -1402,5 +1461,207 @@ TEST(mkdwarfs_test, metadata_repair_allocated_gh307) {
 
   EXPECT_EQ(7481, newstat.total_fs_size);
   EXPECT_EQ(7481, newstat.total_allocated_fs_size);
-  EXPECT_EQ(12136, newstat.total_hardlink_size);
+  EXPECT_EQ(3222, newstat.total_hardlink_size);
+
+  auto originfo = fsinfo_json(origfs, 1);
+  auto newinfo = fsinfo_json(newfs, 1);
+
+  EXPECT_EQ("\\", originfo["preferred_path_separator"]);
+  EXPECT_EQ("\\", newinfo["preferred_path_separator"]);
+}
+
+namespace {
+
+class mkdwarfs_repair_test : public ::testing::TestWithParam<std::string_view> {
+};
+
+constexpr std::array kGh307Images{
+    "gh307-v0.15.dwarfs"sv,
+    "gh307-v0.15-2.dwarfs"sv,
+};
+
+} // namespace
+
+TEST_P(mkdwarfs_repair_test, repair_gh307_v0_15) {
+  std::string const image_file(GetParam());
+  auto const catdata_image = test_dir / "bugs" / image_file;
+  auto const image_data = read_file(catdata_image);
+
+  auto t = mkdwarfs_tester::create_with_image(image_data, image_file);
+
+  ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata"}))
+      << t.err();
+
+  EXPECT_THAT(t.err(), ::testing::HasSubstr("correcting total hardlink size"));
+
+  EXPECT_THAT(t.err(), ::testing::HasSubstr(
+                           "preferred path separator is inconsistent with "
+                           "symlink table, changing from '/' to '\\'"));
+
+  auto origfs = t.fs_from_data(image_data);
+  auto newfs = t.fs_from_stdout();
+
+  vfs_stat origstat;
+  vfs_stat newstat;
+
+  origfs.statvfs(&origstat);
+  newfs.statvfs(&newstat);
+
+  EXPECT_EQ(7481, origstat.total_fs_size);
+  EXPECT_EQ(7481, origstat.total_allocated_fs_size);
+  EXPECT_EQ(12136, origstat.total_hardlink_size);
+
+  EXPECT_EQ(7481, newstat.total_fs_size);
+  EXPECT_EQ(7481, newstat.total_allocated_fs_size);
+  EXPECT_EQ(3222, newstat.total_hardlink_size);
+
+  auto originfo = fsinfo_json(origfs, 1);
+  auto newinfo = fsinfo_json(newfs, 1);
+
+  EXPECT_EQ("/", originfo["preferred_path_separator"]);
+  EXPECT_EQ("\\", newinfo["preferred_path_separator"]);
+}
+
+INSTANTIATE_TEST_SUITE_P(dwarfs, mkdwarfs_repair_test,
+                         ::testing::ValuesIn(kGh307Images));
+
+namespace {
+
+using legacy_image_param =
+    std::tuple<std::string_view, std::optional<std::string_view>>;
+
+class mkdwarfs_rebuild_devices_test
+    : public ::testing::TestWithParam<legacy_image_param> {};
+
+constexpr std::array kImagesWithLegacyDevices{
+    legacy_image_param{"dev-freebsd-0.13.0.dwarfs"sv, std::nullopt},
+    legacy_image_param{
+        "dev-freebsd-0.13.0-win-0.13.0-no-history-no-meta-history.dwarfs"sv,
+        "freebsd"sv},
+    legacy_image_param{"dev-linux-0.12.3.dwarfs"sv, std::nullopt},
+    legacy_image_param{"dev-linux-0.3.1.dwarfs"sv, std::nullopt},
+    legacy_image_param{
+        "dev-linux-0.5.6-win-0.13.0-no-history-no-meta-history.dwarfs"sv,
+        "linux"sv},
+    legacy_image_param{"dev-linux-0.5.6-win-0.13.0-no-history.dwarfs"sv,
+                       std::nullopt},
+    legacy_image_param{"dev-linux-0.5.6-win-0.13.0.dwarfs"sv, std::nullopt},
+    legacy_image_param{"dev-linux-0.5.6.dwarfs"sv, std::nullopt},
+    legacy_image_param{"dev-macos-0.12.4.dwarfs"sv, std::nullopt},
+    legacy_image_param{"dev-macos-0.13.0.dwarfs"sv, std::nullopt},
+};
+
+} // namespace
+
+TEST_P(mkdwarfs_rebuild_devices_test, rebuild_legacy_devices) {
+  auto const [image_file_sv, os_hint] = GetParam();
+  std::string const image_file(image_file_sv);
+  auto const catdata_image = test_dir / "compat" / image_file;
+  auto const image_data = read_file(catdata_image);
+
+  auto t = mkdwarfs_tester::create_with_image(image_data, image_file);
+
+  ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata"}))
+      << t.err();
+
+  if (os_hint) {
+    EXPECT_THAT(t.err(),
+                ::testing::HasSubstr(
+                    "detected source OS is unknown, cannot upgrade devices"));
+
+    t = mkdwarfs_tester::create_with_image(image_data, image_file);
+    ASSERT_EQ(
+        0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata",
+                  "--rebuild-metadata-source-os-hint", std::string{*os_hint}}))
+        << t.err();
+
+    EXPECT_THAT(t.err(),
+                ::testing::Not(::testing::HasSubstr(
+                    "detected source OS is unknown, cannot upgrade devices")));
+  }
+
+  auto fs = t.fs_from_stdout();
+
+  auto const chardev = fs.find("/char");
+  ASSERT_TRUE(chardev);
+
+  auto const iv = chardev->inode();
+
+  auto const st = fs.getattr(iv);
+  EXPECT_TRUE(st.is_device());
+
+  bool const is_macos_image = image_file.contains("macos");
+  auto const expected_major = is_macos_image ? 234 : 2345;
+
+  auto const info = fs.info_as_json(
+      {.features = {reader::fsinfo_feature::metadata_full_dump}});
+  auto const& md = info["full_metadata"];
+
+  ASSERT_TRUE(md.contains("devices"));
+  ASSERT_EQ(3, md["devices"].size());
+  ASSERT_GE(iv.inode_num(), 1);
+  ASSERT_LE(iv.inode_num(), md["devices"].size());
+
+  auto const dev_info = md["devices"][iv.inode_num() - 1];
+
+  EXPECT_EQ(expected_major, dev_info["major_id"].get<int>());
+  EXPECT_EQ(123456, dev_info["minor_id"].get<int>());
+
+  {
+    std::error_code ec;
+    auto const dev = fs.get_device(iv, ec);
+
+    EXPECT_FALSE(ec);
+
+    EXPECT_EQ(expected_major, dev.major_id());
+    EXPECT_EQ(123456, dev.minor_id());
+  }
+
+  EXPECT_EQ(device_number(expected_major, 123456), st.rdev_device());
+  EXPECT_EQ(st.rdev_device(), st.rdev_device_unchecked());
+
+#ifndef _WIN32
+  struct ::stat native_stat{};
+  ASSERT_NO_THROW(st.copy_to(&native_stat));
+  EXPECT_EQ(st.rdev(), static_cast<file_stat::dev_type>(native_stat.st_rdev));
+#endif
+
+  {
+    std::error_code ec;
+    device_number const dev(st.rdev(), ec);
+
+    EXPECT_FALSE(ec);
+
+#ifdef __APPLE__
+    if (is_macos_image) {
+      EXPECT_EQ(234, dev.major_id());
+      EXPECT_EQ(123456, dev.minor_id());
+    } else {
+      EXPECT_EQ(0, dev.major_id());
+      EXPECT_EQ(0, dev.minor_id());
+    }
+#else
+    EXPECT_EQ(expected_major, dev.major_id());
+    EXPECT_EQ(123456, dev.minor_id());
+#endif
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(dwarfs, mkdwarfs_rebuild_devices_test,
+                         ::testing::ValuesIn(kImagesWithLegacyDevices));
+
+TEST(mkdwarfs_test, rebuild_legacy_devices_error) {
+  std::string const image_file("image.dwarfs");
+  auto const catdata_image =
+      test_dir / "compat" /
+      "dev-freebsd-0.13.0-win-0.13.0-no-history-no-meta-history.dwarfs";
+  auto const image_data = read_file(catdata_image);
+
+  auto t = mkdwarfs_tester::create_with_image(image_data, image_file);
+
+  EXPECT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata",
+                      "--rebuild-metadata-source-os-hint=macos"}))
+      << t.err();
+
+  EXPECT_THAT(t.err(), ::testing::HasSubstr("failed to convert device number"));
 }

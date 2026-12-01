@@ -19,8 +19,10 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <typeindex>
 #include <typeinfo>
@@ -40,9 +42,9 @@
 #include <thrift/lib/cpp2/frozen/schema/MemorySchema.h>
 #include <thrift/lib/thrift/gen-cpp-lite/frozen_types.h>
 
-#include <dwarfs/bit_view.h>
+#include <dwarfs/container/bit_view.h>
 #include <dwarfs/thrift_lite/assert.h>
-#include <dwarfs/thrift_lite/demangle.h>
+#include <dwarfs/thrift_lite/type_name.h>
 #include <dwarfs/thrift_lite/utility.h>
 
 namespace apache::thrift::frozen {
@@ -79,6 +81,8 @@ namespace apache::thrift::frozen {
 using byte = uint8_t;
 
 class LoadRoot;
+class DataInspectionContext;
+struct DataPosition;
 
 /**
  * Simply represents an indented line separator for use in debugging
@@ -172,6 +176,12 @@ struct ViewPosition {
   }
 };
 
+/** Options controlling recursive layout printing. */
+struct LayoutPrintOptions {
+  /** Include raw IDs for layouts loaded from a serialized schema. */
+  bool includeSchemaLayoutIds = false;
+};
+
 /**
  * LayoutBase is the common base of all layouts, which will specialize
  * Layout<T>.  Layout<T> represents all information needed to specify the layout
@@ -180,6 +190,8 @@ struct ViewPosition {
  * fields, given a ViewPosition and a field.
  */
 struct LayoutBase {
+  static constexpr int16_t kNoSchemaLayoutId = -1;
+
   /**
    * The number of bytes occupied by this layout. If this layout was not
    * inlined, this also includes enough bytes to store 'bits' bits. If this is
@@ -196,7 +208,11 @@ struct LayoutBase {
    * layout.
    */
   bool inlined = false;
-  std::type_index type;
+  /**
+   * Raw ID of the schema layout from which this contextual layout was loaded.
+   * Locally computed layouts use kNoSchemaLayoutId.
+   */
+  int16_t schemaLayoutId = kNoSchemaLayoutId;
 
   /**
    * Default constructor: Initializes a fully usable zero-byte layout. A view of
@@ -204,7 +220,7 @@ struct LayoutBase {
    * needed for representing fields which were not present in a serialized
    * structure.
    */
-  explicit LayoutBase(std::type_index _type) : type(_type) {}
+  LayoutBase() = default;
 
   /**
    * Internal: Updates the size of this structure according the the result of a
@@ -235,9 +251,29 @@ struct LayoutBase {
   virtual void clear();
 
   /**
+   * Returns the demangled name of the type for which this layout was created.
+   */
+  virtual std::string_view type_name() const;
+
+  /**
    * Prints a description of this layout to the given stream, recursively
    */
-  virtual void print(std::ostream& os, int level) const;
+  virtual void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const;
+
+  /**
+   * Validates constraints imposed by the concrete layout type after loading
+   * it from a schema. Composite field bounds are checked by LoadRoot.
+   */
+  virtual void validate(LoadRoot&) const;
+
+  /**
+   * Inspects all data accesses performed by this layout at the specified
+   * position. Composite layouts override this to recurse into their fields.
+   */
+  virtual void inspectData(DataInspectionContext&, DataPosition) const;
 
   /**
    * Populates a 'layout' with a description of this layout in the context of
@@ -263,6 +299,7 @@ struct LayoutBase {
       const SchemaInfo::Schema&, const SchemaInfo::Layout& layout, LoadRoot&) {
     size = layout.getSize();
     bits = layout.getBits();
+    inlined = size == 0 && bits > 0;
   }
 
   template <typename K>
@@ -284,7 +321,179 @@ struct Layout : public LayoutBase {
       "'#include \"..._layouts.h\"'");
 };
 
+namespace detail {
+
+template <class LayoutType>
+inline constexpr bool may_require_per_item_inspection_v =
+    LayoutType::kMayRequirePerItemInspection;
+
+// Layouts with this property are guaranteed not to change across multiple
+// passes to find the fixed point in `doLayout()`.
+template <class LayoutType, class = void>
+struct CanReuseItemLayout : std::false_type {};
+
+template <class LayoutType>
+struct CanReuseItemLayout<
+    LayoutType,
+    std::void_t<decltype(LayoutType::kCanReuseItemLayoutAfterFirstPass)>>
+    : std::bool_constant<LayoutType::kCanReuseItemLayoutAfterFirstPass> {};
+
+template <class LayoutType>
+inline constexpr bool can_reuse_item_layout_v =
+    CanReuseItemLayout<LayoutType>::value;
+
+} // namespace detail
+
 std::ostream& operator<<(std::ostream& os, const LayoutBase& layout);
+
+class DataInspectionException : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct DataInspectionOptions {
+  bool checkAssociativeConsistency{false};
+};
+
+struct DataPosition {
+  size_t byteOffset{0};
+  size_t bitOffset{0};
+
+  friend bool operator==(const DataPosition&, const DataPosition&) = default;
+};
+
+enum class DataRegionKind {
+  RootObject,
+  RangeItems,
+  StringBytes,
+};
+
+/**
+ * A physical region reached while inspecting Frozen data. The layout pointer
+ * refers to the concrete node in the loaded layout tree and remains valid only
+ * as long as that layout tree remains alive.
+ */
+struct DataRegion {
+  const LayoutBase* layout{nullptr};
+  DataRegionKind kind{DataRegionKind::RootObject};
+
+  // Position of the layout instance which owns or references this region.
+  DataPosition objectPosition{};
+
+  // Half-open byte interval [offset, offset + size) in the logical data range.
+  size_t offset{0};
+  size_t size{0};
+
+  // Populated for ranges and strings. At most one stride is non-zero.
+  size_t elementCount{0};
+  size_t elementByteStride{0};
+  size_t elementBitStride{0};
+};
+
+/**
+ * Regions are returned in inspection order. Their layout pointers borrow from
+ * the layout tree passed to inspectFrozenData().
+ */
+struct DataInspectionResult {
+  std::vector<DataRegion> regions;
+};
+
+/**
+ * Inspection state for an immutable Frozen data range. All positions are
+ * represented as offsets until their complete physical read range has been
+ * checked. The same pass both validates every reachable access and records
+ * the physical regions reached through the loaded layout tree.
+ */
+class DataInspectionContext {
+ private:
+  struct PathComponent;
+
+ public:
+  class PathScope {
+   public:
+    PathScope(const PathScope&) = delete;
+    PathScope& operator=(const PathScope&) = delete;
+    PathScope(PathScope&& other) noexcept;
+    PathScope& operator=(PathScope&&) = delete;
+    ~PathScope();
+
+    void setPosition(DataPosition position) noexcept;
+
+   private:
+    friend class DataInspectionContext;
+
+    PathScope(DataInspectionContext& context, PathComponent component);
+
+    DataInspectionContext* context_;
+    size_t pathSize_;
+    std::optional<DataPosition> previousPosition_;
+  };
+
+  explicit DataInspectionContext(
+      std::span<const byte> data, DataInspectionOptions options = {});
+  DataInspectionContext(
+      std::span<const byte> data,
+      std::string_view rootType,
+      DataInspectionOptions options = {});
+
+  const DataInspectionOptions& options() const noexcept { return options_; }
+  size_t logicalSize() const noexcept { return logicalSize_; }
+
+  [[nodiscard]] PathScope pushField(std::string_view name);
+  [[nodiscard]] PathScope pushIndex(size_t index);
+
+  [[noreturn]] void fail(std::string_view message) const;
+
+  size_t checkedAdd(size_t lhs, size_t rhs, std::string_view what) const;
+  size_t checkedMultiply(size_t lhs, size_t rhs, std::string_view what) const;
+
+  DataPosition position(DataPosition parent, FieldPosition field) const;
+
+  void requireLogicalBytes(
+      size_t offset, size_t size, std::string_view what) const;
+  void requireLogicalBits(
+      DataPosition position, size_t bits, std::string_view what) const;
+  void requirePhysicalBytes(
+      size_t offset, size_t size, std::string_view what) const;
+  void requirePackedRead(
+      DataPosition position,
+      size_t bits,
+      size_t wordBytes,
+      std::string_view what) const;
+  void requireAlignment(
+      size_t offset, size_t alignment, std::string_view what) const;
+
+  void registerRegion(DataRegion region, std::string_view what);
+
+  ViewPosition viewPosition(DataPosition position) const;
+
+  DataInspectionResult takeResult() && noexcept;
+
+ private:
+  struct PathComponent {
+    enum class Kind { Field, Index } kind;
+    std::string_view field;
+    size_t index{0};
+  };
+
+  struct OccupiedRegion {
+    size_t end;
+    std::string what;
+    std::string location;
+  };
+
+  void initialize();
+  std::string path() const;
+
+  std::span<const byte> data_;
+  DataInspectionOptions options_;
+  size_t logicalSize_{0};
+  std::string_view rootType_;
+  std::vector<PathComponent> path_;
+  std::optional<DataPosition> currentPosition_;
+  std::map<size_t, OccupiedRegion> occupiedRegions_;
+  std::vector<DataRegion> regions_;
+};
 
 /**
  * FieldBase (with concrete implementations provided by Field<T,...>) represents
@@ -324,6 +533,39 @@ struct FieldBase {
   virtual void clear() = 0;
 };
 
+enum class FieldPlacement {
+  Embedded,
+  OutOfLine,
+};
+
+/**
+ * Context object threaded through Layout::load() calls when deserializing
+ * and validating a layout tree from a schema.
+ */
+class LoadRoot {
+ public:
+  LoadRoot() = default;
+
+  void registerField(
+      const LayoutBase& parent,
+      const FieldBase& field,
+      const LayoutBase& child,
+      int16_t encodedOffset,
+      FieldPlacement placement);
+
+  void finish();
+
+ private:
+  struct FieldInterval {
+    const LayoutBase* parent;
+    size_t begin;
+    size_t end;
+    const char* name;
+  };
+
+  std::vector<FieldInterval> fields_;
+};
+
 template <class T, class Layout = Layout<std::decay_t<T>>>
 struct Field final : public FieldBase {
   Layout layout;
@@ -333,7 +575,10 @@ struct Field final : public FieldBase {
   /**
    * Prints a description of this layout to the given stream, recursively.
    */
-  void print(std::ostream& os, int level) const {
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const {
     os << DebugLine(level) << name;
     if (pos.offset) {
       os << " @ offset " << pos.offset;
@@ -342,7 +587,7 @@ struct Field final : public FieldBase {
     } else {
       os << " @ start";
     }
-    layout.print(os, level + 1);
+    layout.print(os, options, level + 1);
   }
 
   /**
@@ -361,15 +606,22 @@ struct Field final : public FieldBase {
   void load(
       const SchemaInfo::Schema& schema,
       const SchemaInfo::Field& field,
-      LoadRoot& root) {
+      LoadRoot& root,
+      const LayoutBase& parent,
+      FieldPlacement placement = FieldPlacement::Embedded) {
+    pos = FieldPosition();
     auto offset = field.getOffset();
     if (offset < 0) {
       pos.bitOffset = -offset;
     } else {
       pos.offset = offset;
     }
+    this->layout.schemaLayoutId = field.getLayoutId();
     this->layout.template load<SchemaInfo>(
         schema, schema.getLayoutForField(field), root);
+    this->layout.validate(root);
+    root.registerField(
+        parent, *this, this->layout, field.getOffset(), placement);
   }
 
   /**
@@ -401,6 +653,29 @@ struct Field final : public FieldBase {
     parent.addField(std::move(field));
   }
 };
+
+template <class T, class Layout>
+void inspectDataField(
+    DataInspectionContext& context,
+    DataPosition self,
+    const Field<T, Layout>& field) {
+  auto scope = context.pushField(field.name);
+  const auto position = context.position(self, field.pos);
+  scope.setPosition(position);
+  field.layout.inspectData(context, position);
+}
+
+template <class T, class Layout>
+auto inspectDataFieldView(
+    DataInspectionContext& context,
+    DataPosition self,
+    const Field<T, Layout>& field) {
+  auto scope = context.pushField(field.name);
+  const auto position = context.position(self, field.pos);
+  scope.setPosition(position);
+  field.layout.inspectData(context, position);
+  return field.layout.view(context.viewPosition(position));
+}
 
 /**
  * A view of an unqualified field of a Frozen object. It provides a consistent
@@ -544,82 +819,11 @@ Layout<T> maximumLayout() {
   return layout;
 }
 
-class FieldCycleHolder {
- public:
-  template <class T, class D>
-  Field<T>* pushCycle(
-      std::unique_ptr<Field<T>, D>& owned, int16_t key, const char* name) {
-    auto& slot = cyclicFields_[typeid(T)];
-    if (slot.refCount++ == 0) {
-      if (!owned) {
-        owned = std::make_unique<Field<T>>(key, name);
-      }
-      slot.field = owned.get();
-    }
-    TL_CHECK(slot.field, "internal error");
-    return static_cast<Field<T>*>(slot.field);
-  }
-
-  template <class T, class D>
-  void popCycle(std::unique_ptr<Field<T>, D>& owned) {
-    auto& slot = cyclicFields_[typeid(T)];
-    if (--slot.refCount == 0) {
-      TL_CHECK(owned != nullptr, "internal error");
-      TL_CHECK(owned.get() == slot.field, "internal error");
-      slot.field = nullptr;
-    } else {
-      TL_CHECK(owned == nullptr, "internal error");
-    }
-  }
-
-  template <class T>
-  Field<T>* pushCycle(
-      std::shared_ptr<Field<T>>& owned, int16_t key, const char* name) {
-    auto& slot = cyclicFields_[typeid(T)];
-    if (slot.refCount++ == 0) {
-      if (!owned) {
-        owned = std::make_shared<Field<T>>(key, name);
-      }
-      slot.field = owned.get();
-    }
-    TL_CHECK(slot.field, "internal error");
-    return static_cast<Field<T>*>(slot.field);
-  }
-
-  template <class T>
-  void popCycle(std::shared_ptr<Field<T>>& owned) {
-    auto& slot = cyclicFields_[typeid(T)];
-    if (--slot.refCount == 0) {
-      TL_CHECK(owned != nullptr, "internal error");
-      TL_CHECK(owned.get() == slot.field, "internal error");
-      slot.field = nullptr;
-    } else {
-      TL_CHECK(owned == nullptr, "internal error");
-    }
-  }
-
-  template <class T>
-  void updateCycle(std::shared_ptr<Field<T>>& owned) {
-    TL_CHECK(owned != nullptr, "internal error");
-    auto& slot = cyclicFields_[typeid(T)];
-    // only the first one can update, otherwise we have no way to inform others
-    TL_CHECK(slot.refCount == 1, "internal error");
-    slot.field = owned.get();
-  }
-
- private:
-  struct SharedField {
-    FieldBase* field = nullptr;
-    size_t refCount = 0;
-  };
-  std::unordered_map<std::type_index, SharedField> cyclicFields_;
-};
-
 /**
  * LayoutRoot calculates the layout necessary to store a given object,
  * recursively. The logic of layout should closely match that of freezing.
  */
-class LayoutRoot : public FieldCycleHolder {
+class LayoutRoot {
   LayoutRoot() = default;
   /**
    * Lays out a given object from the root, repeatedly running layout until a
@@ -628,6 +832,7 @@ class LayoutRoot : public FieldCycleHolder {
   template <class T>
   size_t doLayout(const T& root, Layout<T>& _layout, size_t& resizes) {
     for (resizes = 0; resizes < 1000; ++resizes) {
+      pass_ = resizes;
       resized_ = false;
       cursor_ = _layout.size;
       auto after = _layout.layout(*this, root, {0, 0});
@@ -635,9 +840,6 @@ class LayoutRoot : public FieldCycleHolder {
       if (!resized_) {
         return cursor_ + kPaddingBytes;
       }
-      // clear the trackers to restart graph traversal
-      sharedFields_.clear();
-      positions_.clear();
     }
     assert(false); // layout should always reach a fixed point.
     return 0;
@@ -652,6 +854,11 @@ class LayoutRoot : public FieldCycleHolder {
    */
   static constexpr size_t kPaddingBytes = 8;
   static constexpr size_t kMaxAlignment = 8;
+
+  /**
+   * The number of the current layout pass in `doLayout`.
+   */
+  size_t pass() const noexcept { return pass_; }
 
   /**
    * Adjust 'layout' so it is sufficient for freezing root, and return the total
@@ -748,41 +955,10 @@ class LayoutRoot : public FieldCycleHolder {
     return worstCaseDistance;
   }
 
-  template <typename T>
-  void shareField(const T* ptr, std::shared_ptr<Field<T>> field) {
-    assert(sharedFieldOf(ptr) == nullptr);
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    sharedFields_[key] = field;
-  }
-
-  template <typename T>
-  std::shared_ptr<Field<T>> sharedFieldOf(const T* ptr) const {
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    auto it = sharedFields_.find(key);
-    return it != sharedFields_.end()
-        ? std::dynamic_pointer_cast<Field<T>>(it->second)
-        : nullptr;
-  }
-
-  template <typename T>
-  void registerLayoutPosition(const T* ptr, LayoutPosition pos) {
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    assert(!positions_.contains(key));
-    positions_[key] = pos;
-  }
-
-  template <typename T>
-  const LayoutPosition* layoutPositionOf(const T* ptr) const {
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    auto it = positions_.find(key);
-    return it == positions_.end() ? nullptr : &it->second;
-  }
-
  private:
   bool resized_;
   size_t cursor_;
-  std::unordered_map<uintptr_t, std::shared_ptr<FieldBase>> sharedFields_;
-  std::unordered_map<uintptr_t, LayoutPosition> positions_;
+  size_t pass_ = 0;
 };
 
 /**
@@ -814,8 +990,6 @@ class LayoutTypeMismatchException : public std::logic_error {
  * management is defined by a child class of FreezeRoot.
  */
 class FreezeRoot {
-  std::unordered_map<uintptr_t, FreezePosition> positions_;
-
  protected:
   template <class T>
   Layout<T>::View doFreeze(const Layout<T>& layout, const T& root) {
@@ -848,24 +1022,6 @@ class FreezeRoot {
       const Field<std::optional<T>, Layout>& field,
       ::dwarfs::thrift_lite::optional_field_ref<const T&, BitRef> ref) {
     freezeField(self, field, ref ? std::make_optional(*ref) : std::nullopt);
-  }
-
-  /**
-   * Helpers to freeze reference nodes. Note the difference between unique_ptr
-   * and shared_ptr, see the comments of shouldLayout() in LayoutRoot class
-   */
-  template <typename T>
-  const FreezePosition* freezePositionOf(const T* ptr) const {
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    auto it = positions_.find(key);
-    return it == positions_.end() ? nullptr : &it->second;
-  }
-
-  template <typename T>
-  void registerFreezePosition(const T* ptr, FreezePosition pos) {
-    auto key = reinterpret_cast<uintptr_t>(ptr);
-    assert(!positions_.contains(key));
-    positions_[key] = pos;
   }
 
   /**
@@ -921,14 +1077,6 @@ class ByteRangeFreezer final : public FreezeRoot {
   std::span<uint8_t>& write_;
 };
 
-/**
- * The root that manage the referred fields at load time
- */
-class LoadRoot : public FieldCycleHolder {
- public:
-  LoadRoot() = default;
-};
-
 template <typename T, typename SchemaInfo = schema::SchemaInfo>
 void saveRoot(const Layout<T>& layout, typename SchemaInfo::Schema& schema) {
   typename SchemaInfo::Helper helper(schema);
@@ -939,8 +1087,35 @@ void saveRoot(const Layout<T>& layout, typename SchemaInfo::Schema& schema) {
 
 template <typename T, typename SchemaInfo = schema::SchemaInfo>
 void loadRoot(Layout<T>& layout, const typename SchemaInfo::Schema& schema) {
+  schema.validate();
+  layout.clear();
   LoadRoot root;
+  layout.schemaLayoutId = schema.getRootLayoutId();
   layout.template load<SchemaInfo>(schema, schema.getRootLayout(), root);
+  layout.validate(root);
+  root.finish();
+}
+
+template <typename T>
+DataInspectionResult inspectFrozenData(
+    const Layout<T>& layout,
+    std::span<const byte> data,
+    DataInspectionOptions options = {}) {
+  DataInspectionContext context(data, layout.type_name(), options);
+  const auto rootBytes = layout.size != 0
+      ? layout.size
+      : (layout.bits / 8 + static_cast<size_t>(layout.bits % 8 != 0));
+  context.registerRegion(
+      DataRegion{
+          .layout = &layout,
+          .kind = DataRegionKind::RootObject,
+          .objectPosition = {},
+          .offset = 0,
+          .size = rootBytes,
+      },
+      "root object");
+  layout.inspectData(context, {});
+  return std::move(context).takeResult();
 }
 
 struct Holder {
@@ -1051,17 +1226,6 @@ void thawField(
   } else {
     f.layout.thaw(self(f.pos), ref.ensure());
   }
-}
-
-/**
- * Helper for thawing a ref field into an shared_ptr field
- */
-template <class T>
-void thawField(
-    ViewPosition self,
-    const Field<std::shared_ptr<T>>& f,
-    std::shared_ptr<T>& out) {
-  f.layout.thaw(self(f.pos), out);
 }
 
 /**

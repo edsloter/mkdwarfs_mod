@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 
 #include <dwarfs/checksum.h>
+#include <dwarfs/container/small_vector.h>
 #include <dwarfs/os_access.h>
 #include <dwarfs/util.h>
 
@@ -61,6 +62,11 @@ fs::path entry_handle_base<Mut>::fs_path() const {
 }
 
 template <mutability Mut>
+fs::path entry_handle_base<Mut>::logical_fs_path() const {
+  return storage_->get_logical_fs_path(self_id_);
+}
+
+template <mutability Mut>
 std::string entry_handle_base<Mut>::path_as_string() const {
   return path_to_utf8_string_sanitized(fs_path());
 }
@@ -68,6 +74,11 @@ std::string entry_handle_base<Mut>::path_as_string() const {
 template <mutability Mut>
 std::string entry_handle_base<Mut>::unix_dpath() const {
   return storage_->get_unix_dpath(self_id_);
+}
+
+template <mutability Mut>
+std::string entry_handle_base<Mut>::logical_path() const {
+  return storage_->get_logical_path(self_id_);
 }
 
 template <mutability Mut>
@@ -106,8 +117,8 @@ void entry_handle_base<Mut>::update(internal::global_entry_data& data) const {
 }
 
 template <mutability Mut>
-unique_inode_id entry_handle_base<Mut>::get_unique_inode_id() const {
-  return storage_->get_unique_inode_id(self_id_);
+inode_identity entry_handle_base<Mut>::get_inode_identity() const {
+  return storage_->get_inode_identity(self_id_);
 }
 
 template <mutability Mut>
@@ -174,25 +185,6 @@ void entry_handle_base<Mut>::scan(os_access const& os, internal::progress& prog)
 }
 
 template <mutability Mut>
-void entry_handle_base<Mut>::set_empty()
-  requires is_mutable
-{
-  this->storage().set_entry_empty(self_id_);
-}
-
-template <mutability Mut>
-void entry_handle_base<Mut>::set_entry_index(std::size_t index)
-  requires is_mutable
-{
-  storage_->set_entry_index(self_id_, index);
-}
-
-template <mutability Mut>
-std::optional<std::size_t> entry_handle_base<Mut>::entry_index() const {
-  return storage_->get_entry_index(self_id_);
-}
-
-template <mutability Mut>
 void entry_handle_base<Mut>::set_inode_num(std::uint64_t ino)
   requires is_mutable
 {
@@ -227,8 +219,13 @@ template class entry_handle_base<mutability::mutable_>;
 // ---------- file_handle ----------
 
 template <detail::mutability Mut>
-std::string_view basic_file_handle<Mut>::hash() const {
-  return this->storage().get_file_hash(this->id());
+std::span<std::byte const> basic_file_handle<Mut>::digest() const {
+  return this->storage().get_file_digest(this->id());
+}
+
+template <detail::mutability Mut>
+std::optional<std::size_t> basic_file_handle<Mut>::digest_index() const {
+  return this->storage().get_file_digest_index(this->id());
 }
 
 template <detail::mutability Mut>
@@ -240,14 +237,17 @@ void basic_file_handle<Mut>::create_data()
 
 template <detail::mutability Mut>
 void basic_file_handle<Mut>::scan(file_view const& mm, internal::progress& prog,
-                                  std::optional<std::string> const& hash_alg)
+                                  bool hash_files)
   requires is_mutable
 {
   auto const s = this->size();
 
-  if (hash_alg) {
+  if (hash_files) {
     progress::scan_updater supd(prog.hash, s);
-    checksum cs(*hash_alg);
+    // Reuse the same checksum object to avoid reallocation.
+    thread_local checksum cs(checksum::blake3_256);
+
+    cs.reset();
 
     if (s > 0) {
       std::shared_ptr<scanner_progress> pctx;
@@ -274,10 +274,11 @@ void basic_file_handle<Mut>::scan(file_view const& mm, internal::progress& prog,
       }
     }
 
-    auto buffer =
-        this->storage().get_file_hash_buffer(this->id(), cs.digest_size());
+    container::small_vector<std::byte, 64> buffer(cs.digest_size());
 
     DWARFS_CHECK(cs.finalize(buffer.data()), "checksum computation failed");
+
+    this->storage().set_file_digest(this->id(), buffer);
   }
 }
 
@@ -338,6 +339,18 @@ uint32_t basic_file_handle<Mut>::unique_file_id() const {
 // ---------- dir_handle -----------
 
 template <detail::mutability Mut>
+void basic_dir_handle<Mut>::set_entry_index(std::size_t index)
+  requires is_mutable
+{
+  this->storage().set_entry_index(this->id(), index);
+}
+
+template <detail::mutability Mut>
+std::optional<std::size_t> basic_dir_handle<Mut>::entry_index() const {
+  return this->storage().get_entry_index(this->id());
+}
+
+template <detail::mutability Mut>
 entry_handle basic_dir_handle<Mut>::find(fs::path const& path)
   requires is_mutable
 {
@@ -368,7 +381,9 @@ void basic_dir_handle<Mut>::pack(
   d.self_entry() = *se;
   mv2.directories()->push_back(d);
   this->for_each_child([&](entry_handle e) {
-    e.set_entry_index(mv2.dir_entries()->size());
+    if (auto dir = e.as_dir()) {
+      dir.set_entry_index(mv2.dir_entries()->size());
+    }
     auto&& de = mv2.dir_entries()->emplace_back();
     de.name_index() = e.path_component_index();
     de.inode_num() = DWARFS_NOTHROW(e.inode_num().value());
@@ -401,14 +416,14 @@ void basic_dir_handle<Mut>::for_each_child(
 // ---------- link_handle ----------
 
 template <detail::mutability Mut>
-std::string basic_link_handle<Mut>::linkname() const {
+std::string_view basic_link_handle<Mut>::linkname() const {
   return this->storage().get_link_target(this->id());
 }
 
 // --------- device_handle ----------
 
 template <detail::mutability Mut>
-std::uint64_t basic_device_handle<Mut>::posix_device_id() const {
+device_number basic_device_handle<Mut>::represented_device() const {
   return this->storage().get_represented_device(this->id());
 }
 

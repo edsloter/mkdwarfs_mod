@@ -41,10 +41,10 @@
 #include <range/v3/view/chunk.hpp>
 
 #include <dwarfs/compiler.h>
-#include <dwarfs/endian.h>
+#include <dwarfs/container/endian.h>
+#include <dwarfs/container/sorted_array_map.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
-#include <dwarfs/sorted_array_map.h>
 #include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/compression_metadata_requirements.h>
 
@@ -69,7 +69,7 @@ constexpr std::string_view const IMAGE_CATEGORY{"fits/image"};
 constexpr file_size_t const FITS_SIZE_GRANULARITY{2880};
 
 std::optional<std::endian> parse_endian(std::string_view e) {
-  static constexpr sorted_array_map lookup{
+  static constexpr container::sorted_array_map lookup{
       std::pair{"big"sv, std::endian::big},
       std::pair{"little"sv, std::endian::little},
   };
@@ -139,8 +139,10 @@ uint16_t merge_sample_bits<uint16_t>(std::span<uint8_t const> imagedata) {
     imagedata = imagedata.subspan(preamble_size);
   }
 
-  auto p = std::assume_aligned<kAlignment>(
-      reinterpret_cast<uint64_t const*>(imagedata.data()));
+  // NOLINTBEGIN(bugprone-casting-through-void)
+  auto p = std::assume_aligned<kAlignment>(reinterpret_cast<uint64_t const*>(
+      static_cast<void const*>(imagedata.data())));
+  // NOLINTEND(bugprone-casting-through-void)
   size_t size = imagedata.size_bytes() / kAlignment;
 
   alignas(kAlignment) std::array<uint64_t, kAlignment / sizeof(uint64_t)> b512;
@@ -160,7 +162,7 @@ uint16_t merge_sample_bits<uint16_t>(std::span<uint8_t const> imagedata) {
   b16 |= fold_left_bit_or<uint16_t>(imagedata.subspan(
       size * kAlignment, imagedata.size_bytes() % kAlignment));
 
-  return convert<std::endian::big>(b16);
+  return container::convert<std::endian::big>(b16);
 }
 
 template <>
@@ -525,7 +527,7 @@ class fits_categorizer_factory : public categorizer_factory {
   create(logger& lgr, po::variables_map const& /*vm*/,
          std::shared_ptr<file_access const> const& /*fa*/) const override {
     return make_unique_logging_object<categorizer, fits_categorizer_,
-                                      logger_policies>(lgr);
+                                      default_logger_policy>(lgr);
   }
 
  private:

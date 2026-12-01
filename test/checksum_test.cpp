@@ -74,7 +74,17 @@ std::unordered_map<std::string, std::string> ref_digests_str{
     {"sm3", "7ED26CBF0BEE4CA7D55C1E64714C4AA7D1F163089EF5CEB603CD102C81FBCBC5"},
     {"xxh3-128", "9553D72C8403DB7750DD474484F21D53"},
     {"xxh3-64", "AA0266615F5D4160"},
+    {"blake3-256",
+     "288A86A79F20A3D6DCCDCA7713BEAED178798296BDFA7913FA2A62D9727BF8F8"},
 };
+
+std::vector<uint8_t> digest_of(std::string const& alg, std::string_view data) {
+  checksum cs(alg);
+  cs.update(data.data(), data.size());
+  std::vector<uint8_t> digest(cs.digest_size());
+  EXPECT_TRUE(cs.finalize(digest.data()));
+  return digest;
+}
 
 } // namespace
 
@@ -118,6 +128,93 @@ TEST_P(checksum_test_str, end_to_end) {
   if (auto it = ref_digests_str.find(alg); it != ref_digests_str.end()) {
     EXPECT_EQ(it->second, hexdigest_upper) << alg;
   }
+
+  checksum::digest_data dd;
+
+  {
+    checksum cs(alg);
+    cs.update(payload.data(), payload.size());
+    dd = cs.finalize();
+  }
+
+  auto const binary = dd.span();
+  auto const bdata = reinterpret_cast<uint8_t const*>(binary.data());
+  EXPECT_EQ(std::vector<uint8_t>(bdata, bdata + binary.size()), digest);
+  EXPECT_EQ(std::string_view(reinterpret_cast<char const*>(digest.data()),
+                             digest.size()),
+            dd.view());
+  EXPECT_EQ(hexdigest_lower, dd.hex());
+}
+
+TEST_P(checksum_test_str, reuse_after_reset) {
+  auto alg = GetParam();
+  auto const reference = digest_of(alg, payload);
+
+  checksum cs(alg);
+  std::vector<uint8_t> digest(cs.digest_size());
+
+  for (int round = 0; round < 3; ++round) {
+    cs.update(payload.data(), payload.size());
+    ASSERT_TRUE(cs.finalize(digest.data()));
+    EXPECT_EQ(reference, digest) << alg << ", round " << round;
+
+    std::vector<uint8_t> tmp(digest.size());
+    EXPECT_FALSE(cs.finalize(tmp.data()));
+
+    cs.reset();
+  }
+
+  // an incremental digest after reset must match the single-shot one
+  cs.update(payload.data(), 5);
+  cs.update(payload.data() + 5, payload.size() - 5);
+  ASSERT_TRUE(cs.finalize(digest.data()));
+  EXPECT_EQ(reference, digest) << alg;
+}
+
+TEST_P(checksum_test_str, reset_discards_pending_data) {
+  auto alg = GetParam();
+  auto const reference = digest_of(alg, payload);
+
+  // reset() in the middle of an unfinished digest must drop what came before
+  checksum cs(alg);
+  cs.update("this should be discarded", 24);
+  cs.reset();
+  cs.update(payload.data(), payload.size());
+
+  std::vector<uint8_t> digest(cs.digest_size());
+  ASSERT_TRUE(cs.finalize(digest.data()));
+  EXPECT_EQ(reference, digest) << alg;
+}
+
+TEST_P(checksum_test_str, reset_after_hexdigest) {
+  auto alg = GetParam();
+
+  checksum cs(alg);
+  cs.update(payload.data(), payload.size());
+  auto const first = cs.hexdigest();
+
+  cs.reset();
+  cs.update(payload.data(), payload.size());
+
+  EXPECT_EQ(first, cs.hexdigest()) << alg;
+}
+
+TEST_P(checksum_test_str, instances_are_independent) {
+  auto alg = GetParam();
+  auto const reference = digest_of(alg, payload);
+
+  // two live instances of the same algorithm must not share any state
+  checksum a(alg);
+  checksum b(alg);
+
+  a.update(payload.data(), 5);
+  b.update("interleaved", 11);
+  a.update(payload.data() + 5, payload.size() - 5);
+  b.update("interleaved", 11);
+
+  std::vector<uint8_t> digest(a.digest_size());
+  ASSERT_TRUE(a.finalize(digest.data()));
+  EXPECT_EQ(reference, digest) << alg;
 }
 
 INSTANTIATE_TEST_SUITE_P(checksum_test, checksum_test_str,
@@ -166,4 +263,45 @@ TEST(checksum_test, sha2_512_256) {
 
   EXPECT_EQ("0686F0A605973DC1BF035D1E2B9BAD1985A0BFF712DDD88ABD8D2593E5F99030",
             hexdigest);
+}
+
+TEST(checksum_test, blake3_256) {
+  std::vector<uint8_t> digest;
+
+  {
+    checksum cs(checksum::blake3_256);
+    cs.update(payload.data(), payload.size());
+    digest.resize(cs.digest_size());
+    ASSERT_TRUE(cs.finalize(digest.data()));
+    std::vector<uint8_t> tmp(digest.size());
+    EXPECT_FALSE(cs.finalize(tmp.data()));
+  }
+
+  std::string hexdigest;
+  boost::algorithm::hex(digest.begin(), digest.end(),
+                        std::back_inserter(hexdigest));
+
+  EXPECT_TRUE(checksum::verify(checksum::blake3_256, payload.data(),
+                               payload.size(), digest.data(), digest.size()));
+
+  EXPECT_EQ("288A86A79F20A3D6DCCDCA7713BEAED178798296BDFA7913FA2A62D9727BF8F8",
+            hexdigest);
+}
+
+TEST(checksum_test, tagged_reset) {
+  auto check = [](auto tag, std::string_view expected) {
+    checksum cs(tag);
+    cs.update(payload.data(), payload.size());
+    EXPECT_EQ(expected, cs.hexdigest());
+
+    cs.reset();
+    cs.update(payload.data(), payload.size());
+    EXPECT_EQ(expected, cs.hexdigest());
+  };
+
+  check(checksum::xxh3_64, "aa0266615f5d4160");
+  check(checksum::sha2_512_256,
+        "0686f0a605973dc1bf035d1e2b9bad1985a0bff712ddd88abd8d2593e5f99030");
+  check(checksum::blake3_256,
+        "288a86a79f20a3d6dccdca7713beaed178798296bdfa7913fa2a62d9727bf8f8");
 }

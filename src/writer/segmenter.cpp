@@ -40,10 +40,10 @@
 
 #include <dwarfs/compiler.h>
 #include <dwarfs/compression_constraints.h>
+#include <dwarfs/container/small_vector.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/malloc_byte_buffer.h>
-#include <dwarfs/small_vector.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/segmenter.h>
 #include <dwarfs/writer/writer_progress.h>
@@ -99,6 +99,8 @@ struct segmenter_stats {
   uint64_t bloom_lookups{0};
   uint64_t bloom_hits{0};
   uint64_t bloom_true_positives{0};
+  uint64_t total_appends{0};
+  uint64_t total_appends_with_cached_hash{0};
   value_stream_quantile_estimator l2_collision_vec_size{0.5, 0.75, 0.9, 0.95,
                                                         0.99};
 };
@@ -106,7 +108,7 @@ struct segmenter_stats {
 template <typename KeyT, typename ValT, size_t MaxCollInline = 2>
 class fast_multimap {
  private:
-  using collision_vector = small_vector<ValT, MaxCollInline>;
+  using collision_vector = container::small_vector<ValT, MaxCollInline>;
   using blockhash_t = phmap::flat_hash_map<KeyT, ValT>;
   using collision_t = phmap::flat_hash_map<KeyT, collision_vector>;
 
@@ -222,20 +224,19 @@ class alignas(64) bloom_filter {
     }
   }
 
-  DWARFS_FORCE_INLINE void add(size_t ix) {
+  DWARFS_FORCE_INLINE void add(size_t const ix) {
     assert(bits_);
     auto bits = bits_;
     BOOST_ALIGN_ASSUME_ALIGNED(bits, sizeof(bits_type));
-    bits[(ix >> index_shift) & index_mask_] |= static_cast<bits_type>(1)
-                                               << (ix & value_mask);
+    bits[(ix >> index_shift) & index_mask_] |= mask(ix);
   }
 
-  DWARFS_FORCE_INLINE bool test(size_t ix) const {
+  DWARFS_FORCE_INLINE bool test(size_t const ix) const {
     assert(bits_);
     auto bits = bits_;
     BOOST_ALIGN_ASSUME_ALIGNED(bits, sizeof(bits_type));
-    return bits[(ix >> index_shift) & index_mask_] &
-           (static_cast<bits_type>(1) << (ix & value_mask));
+    auto const m = mask(ix);
+    return (bits[(ix >> index_shift) & index_mask_] & m) == m;
   }
 
   // size in bits
@@ -259,6 +260,33 @@ class alignas(64) bloom_filter {
   uint64_t memory_usage() const { return size_ / 8; }
 
  private:
+  DWARFS_FORCE_INLINE static constexpr bits_type mask(size_t const ix) {
+    if constexpr (sizeof(bits_type) >= 8) {
+      //
+      // Make this a blocked bloom filter with k=2. This significantly
+      // increases the rejection rate and stat-sig improves performance
+      // of the segmenter:
+      //
+      //   ------------------------------------------------------------
+      //   block size | lookback | rejection rate | true positive rate
+      //              |          | k=1   | k=2    | k=1   | k=2
+      //   ------------------------------------------------------------
+      //     64 MiB   |     1    | 96.6% | 99.1%  | 0.48% | 1.89%
+      //     16 MiB   |     1    | 96.4% | 99.0%  | 0.35% | 1.26%
+      //     64 MiB   |     8    | 94.5% | 98.5%  | 1.05% | 3.88%
+      //   ------------------------------------------------------------
+      //
+      //   64 MiB, lookback=1:
+      //     k=1 -> 15.976s ± 0.021s
+      //     k=2 -> 15.277s ± 0.017s
+      //
+      return (static_cast<bits_type>(1) << (ix & value_mask)) |
+             (static_cast<bits_type>(1) << ((ix >> 26) & value_mask));
+    } else {
+      return static_cast<bits_type>(1) << (ix & value_mask);
+    }
+  }
+
   DWARFS_FORCE_INLINE bits_type const* cbegin() const { return bits_; }
   DWARFS_FORCE_INLINE bits_type const* cend() const {
     return bits_ + (size_ >> index_shift);
@@ -301,17 +329,8 @@ class alignas(64) bloom_filter {
  * down to much more efficient code as it avoids a lot of run-time checks.
  */
 
-class GranularityPolicyBase {
- public:
-  static std::string chunkable_size_fail_message(auto size, auto granularity) {
-    return fmt::format(
-        "unexpected size {} for given granularity {} (modulus: {})", size,
-        granularity, size % granularity);
-  }
-};
-
 template <size_t N>
-class ConstantGranularityPolicy : private GranularityPolicyBase {
+class ConstantGranularityPolicy {
  public:
   static constexpr size_t const kGranularity{N};
 
@@ -329,21 +348,6 @@ class ConstantGranularityPolicy : private GranularityPolicyBase {
   static DWARFS_FORCE_INLINE void
   add_match(T& matches, U const* block, uint32_t off) {
     matches.emplace_back(block, off);
-  }
-
-  static DWARFS_FORCE_INLINE bool is_valid_granularity_size(auto size) {
-    if constexpr (kGranularity > 1) {
-      return size % kGranularity == 0;
-    } else {
-      return true;
-    }
-  }
-
-  static DWARFS_FORCE_INLINE void check_chunkable_size(auto size) {
-    if constexpr (kGranularity > 1) {
-      DWARFS_CHECK(is_valid_granularity_size(size),
-                   chunkable_size_fail_message(size, kGranularity));
-    }
   }
 
   static DWARFS_FORCE_INLINE size_t constrained_block_size(size_t size) {
@@ -378,10 +382,16 @@ class ConstantGranularityPolicy : private GranularityPolicyBase {
     return kGranularity;
   }
 
-  static DWARFS_FORCE_INLINE bool compile_time_granularity() { return true; }
+  static constexpr DWARFS_FORCE_INLINE bool compile_time_granularity() {
+    return true;
+  }
+
+  static constexpr DWARFS_FORCE_INLINE bool can_use_sparse_extents() {
+    return kGranularity == 1;
+  }
 };
 
-class VariableGranularityPolicy : private GranularityPolicyBase {
+class VariableGranularityPolicy {
  public:
   explicit DWARFS_FORCE_INLINE
   VariableGranularityPolicy(uint32_t granularity) noexcept
@@ -401,17 +411,6 @@ class VariableGranularityPolicy : private GranularityPolicyBase {
   DWARFS_FORCE_INLINE void
   add_match(T& matches, U const* block, uint32_t off) const {
     matches.emplace_back(block, off, granularity_);
-  }
-
-  DWARFS_FORCE_INLINE bool is_valid_granularity_size(auto size) const {
-    return size % granularity_ == 0;
-  }
-
-  DWARFS_FORCE_INLINE void check_chunkable_size(auto size) const {
-    if (granularity_ > 1) {
-      DWARFS_CHECK(is_valid_granularity_size(size),
-                   chunkable_size_fail_message(size, granularity_));
-    }
   }
 
   DWARFS_FORCE_INLINE size_t constrained_block_size(size_t size) const {
@@ -446,7 +445,13 @@ class VariableGranularityPolicy : private GranularityPolicyBase {
     return granularity_;
   }
 
-  static DWARFS_FORCE_INLINE bool compile_time_granularity() { return false; }
+  static constexpr DWARFS_FORCE_INLINE bool compile_time_granularity() {
+    return false;
+  }
+
+  static constexpr DWARFS_FORCE_INLINE bool can_use_sparse_extents() {
+    return false;
+  }
 
  private:
   uint_fast32_t const granularity_;
@@ -458,7 +463,13 @@ class segment_queue {
    public:
     explicit queue_data(file_segments_iterable segments)
         : segments_{std::move(segments)}
-        , seg_it_{segments_.begin()} {}
+        , seg_it_{segments_.begin()} {
+      if (seg_it_ != segments_.end()) {
+        offset_ = seg_it_->offset();
+      }
+    }
+
+    file_off_t offset() const noexcept { return offset_; }
 
     struct queued_segment {
       explicit queued_segment(file_segment seg)
@@ -539,6 +550,7 @@ class segment_queue {
     std::deque<queued_segment> queue_;
     file_segments_iterable segments_;
     file_segments_iterable::iterator seg_it_;
+    file_off_t offset_{0};
     size_t queue_version_{0};
   };
 
@@ -685,36 +697,36 @@ class segment_queue {
       : data_{std::make_unique<queue_data>(std::move(segments))} {}
 
   byte_range_iterable byte_range(file_range range) {
-    return byte_range_iterable{data_.get(), range};
+    return byte_range_iterable{
+        data_.get(), {data_->offset() + range.offset(), range.size()}};
   }
 
   span_range_iterable span_range(file_range range) {
-    return span_range_iterable{data_.get(), range};
+    return span_range_iterable{
+        data_.get(), {data_->offset() + range.offset(), range.size()}};
   }
 
-  void release_until(file_off_t offset) { data_->release_until(offset); }
+  void release_until(file_off_t offset) {
+    data_->release_until(data_->offset() + offset);
+  }
 
  private:
   std::unique_ptr<queue_data> data_;
 };
 
-template <typename GranularityPolicy, bool UseSegmentQueue>
-class granular_extent_adapter;
-
-template <typename GranularityPolicy>
-class granular_extent_adapter<GranularityPolicy, false>
-    : private GranularityPolicy {
+template <typename GranularityPolicy, typename Source>
+class granular_span_adapter : private GranularityPolicy {
  public:
   static constexpr bool kUseSegmentQueue{false};
 
   using value_type = uint8_t;
 
   template <typename... PolicyArgs>
-  DWARFS_FORCE_INLINE
-  granular_extent_adapter(file_extent const& extent, PolicyArgs&&... args)
+  DWARFS_FORCE_INLINE explicit granular_span_adapter(Source const& source,
+                                                     PolicyArgs&&... args)
       : GranularityPolicy(std::forward<PolicyArgs>(args)...)
-      , raw_bytes_{get_raw_bytes(extent)}
-      , ext_{extent} {}
+      , source_{source}
+      , raw_bytes_{get_raw_bytes(source)} {}
 
   DWARFS_FORCE_INLINE file_size_t size() const {
     return this->bytes_to_frames(raw_bytes_.size());
@@ -747,24 +759,25 @@ class granular_extent_adapter<GranularityPolicy, false>
   DWARFS_FORCE_INLINE int
   compare(file_off_t offset, std::span<value_type const> rhs) const {
     auto const offset_in_bytes = this->frames_to_bytes(offset);
-    assert(std::cmp_less_equal(offset_in_bytes + rhs.size(), ext_.size()));
+    assert(
+        std::cmp_less_equal(offset_in_bytes + rhs.size(), raw_bytes_.size()));
     return std::memcmp(raw_bytes_.data() + offset_in_bytes, rhs.data(),
                        rhs.size());
   }
 
   DWARFS_FORCE_INLINE size_t
   match_backward(file_off_t offset, std::span<value_type const> rhs) const {
-    return this->match_impl<false>(offset, rhs);
+    return this->template match_impl<false>(offset, rhs);
   }
 
   DWARFS_FORCE_INLINE size_t
   match_forward(file_off_t offset, std::span<value_type const> rhs) const {
-    return this->match_impl<true>(offset, rhs);
+    return this->template match_impl<true>(offset, rhs);
   }
 
   void release_until(file_off_t offset_in_bytes) {
     std::error_code ec;
-    ext_.release_until(offset_in_bytes, ec);
+    source_.release_until(offset_in_bytes, ec);
   }
 
  private:
@@ -772,7 +785,8 @@ class granular_extent_adapter<GranularityPolicy, false>
   DWARFS_FORCE_INLINE size_t match_impl(file_off_t offset,
                                         std::span<value_type const> rhs) const {
     auto const offset_in_bytes = this->frames_to_bytes(offset);
-    assert(std::cmp_less_equal(offset_in_bytes + rhs.size(), ext_.size()));
+    assert(
+        std::cmp_less_equal(offset_in_bytes + rhs.size(), raw_bytes_.size()));
 
     std::span<value_type const> lhs{raw_bytes_.data() + offset_in_bytes,
                                     rhs.size()};
@@ -797,19 +811,18 @@ class granular_extent_adapter<GranularityPolicy, false>
     return this->bytes_to_frames(match_length);
   }
 
-  static std::span<value_type const> get_raw_bytes(file_extent const& ext) {
-    assert(ext.supports_raw_bytes());
-    auto const span = ext.raw_bytes();
+  static std::span<value_type const> get_raw_bytes(Source const& source) {
+    assert(source.supports_raw_bytes());
+    auto const span = source.raw_bytes();
     return {reinterpret_cast<value_type const*>(span.data()), span.size()};
   }
 
+  Source const& source_;
   std::span<value_type const> raw_bytes_;
-  file_extent const& ext_;
 };
 
 template <typename GranularityPolicy>
-class granular_extent_adapter<GranularityPolicy, true>
-    : private GranularityPolicy {
+class granular_segments_adapter : private GranularityPolicy {
  public:
   static constexpr bool kUseSegmentQueue{true};
 
@@ -817,20 +830,21 @@ class granular_extent_adapter<GranularityPolicy, true>
 
   template <typename... PolicyArgs>
   DWARFS_FORCE_INLINE
-  granular_extent_adapter(file_extent const& extent, PolicyArgs&&... args)
+  granular_segments_adapter(file_segments_iterable segments, file_size_t size,
+                            PolicyArgs&&... args)
       : GranularityPolicy(std::forward<PolicyArgs>(args)...)
-      , ext_{extent}
-      , queue_{ext_.segments()} {}
+      , size_{size}
+      , queue_{std::move(segments)} {}
 
   DWARFS_FORCE_INLINE file_size_t size() const {
-    return this->bytes_to_frames(ext_.size());
+    return this->bytes_to_frames(size_);
   }
 
-  DWARFS_FORCE_INLINE file_size_t size_in_bytes() const { return ext_.size(); }
+  DWARFS_FORCE_INLINE file_size_t size_in_bytes() const { return size_; }
 
   segment_queue::byte_range_iterable byte_range(file_off_t offset) const {
     offset = this->frames_to_bytes(offset);
-    return queue_.byte_range({ext_.offset() + offset, ext_.size() - offset});
+    return queue_.byte_range({offset, size_ - offset});
   }
 
   template <typename H, typename It>
@@ -872,19 +886,18 @@ class granular_extent_adapter<GranularityPolicy, true>
     return 0;
   }
 
-  DWARFS_FORCE_INLINE
-  size_t
+  DWARFS_FORCE_INLINE size_t
   match_backward(file_off_t offset, std::span<value_type const> rhs) const {
-    return this->match_impl<false>(offset, rhs);
+    return this->template match_impl<false>(offset, rhs);
   }
 
   DWARFS_FORCE_INLINE size_t
   match_forward(file_off_t offset, std::span<value_type const> rhs) const {
-    return this->match_impl<true>(offset, rhs);
+    return this->template match_impl<true>(offset, rhs);
   }
 
   void release_until(file_off_t offset_in_bytes) {
-    queue_.release_until(ext_.offset() + offset_in_bytes);
+    queue_.release_until(offset_in_bytes);
   }
 
  private:
@@ -927,7 +940,7 @@ class granular_extent_adapter<GranularityPolicy, true>
 
   DWARFS_FORCE_INLINE auto
   collect_spans(file_off_t offset_in_bytes, file_size_t size_in_bytes) const {
-    small_vector<std::span<value_type const>, 8> spans;
+    container::small_vector<std::span<value_type const>, 8> spans;
 
     for (auto const& span : get_span_range(offset_in_bytes, size_in_bytes)) {
       spans.emplace_back(reinterpret_cast<value_type const*>(span.data()),
@@ -939,12 +952,11 @@ class granular_extent_adapter<GranularityPolicy, true>
 
   DWARFS_FORCE_INLINE auto
   get_span_range(file_off_t offset_in_bytes, file_size_t size_in_bytes) const {
-    assert(offset_in_bytes + size_in_bytes <= ext_.size());
-
-    return queue_.span_range({ext_.offset() + offset_in_bytes, size_in_bytes});
+    assert(offset_in_bytes + size_in_bytes <= size_);
+    return queue_.span_range({offset_in_bytes, size_in_bytes});
   }
 
-  file_extent const& ext_;
+  file_size_t const size_;
   segment_queue mutable queue_;
 };
 
@@ -1024,7 +1036,7 @@ class BasicSegmentationPolicy : public GranularityPolicy {
   using GranularityPolicyT = GranularityPolicy;
 
   template <typename... PolicyArgs>
-  DWARFS_FORCE_INLINE BasicSegmentationPolicy(PolicyArgs&&... args)
+  DWARFS_FORCE_INLINE explicit BasicSegmentationPolicy(PolicyArgs&&... args)
       : GranularityPolicy(std::forward<PolicyArgs>(args)...) {}
 
   static DWARFS_FORCE_INLINE constexpr bool is_segmentation_enabled() {
@@ -1056,8 +1068,8 @@ class basic_granular_container_adapter : private GranularityPolicy {
                 "value_type must be a byte type (for now)");
 
   template <typename... PolicyArgs>
-  DWARFS_FORCE_INLINE
-  basic_granular_container_adapter(T& v, PolicyArgs&&... args)
+  DWARFS_FORCE_INLINE explicit basic_granular_container_adapter(
+      T& v, PolicyArgs&&... args)
       : GranularityPolicy(std::forward<PolicyArgs>(args)...)
       , v_{v} {}
 
@@ -1065,11 +1077,10 @@ class basic_granular_container_adapter : private GranularityPolicy {
     return this->bytes_to_frames(v_.size());
   }
 
-  template <bool UseSegmentQueue>
+  template <typename Data>
   DWARFS_FORCE_INLINE void
-  append(granular_extent_adapter<GranularityPolicy, UseSegmentQueue> const& ext,
-         file_off_t offset, file_size_t size) {
-    ext.append_to(v_, offset, size);
+  append(Data const& data, file_off_t offset, file_size_t size) {
+    data.append_to(v_, offset, size);
   }
 
   DWARFS_FORCE_INLINE std::span<value_type const>
@@ -1158,10 +1169,12 @@ class active_block : private GranularityPolicy {
 
   DWARFS_FORCE_INLINE mutable_byte_buffer data() const { return data_; }
 
-  template <bool UseSegmentQueue>
-  DWARFS_FORCE_INLINE void append_bytes(
-      granular_extent_adapter<GranularityPolicy, UseSegmentQueue>& data,
-      file_off_t offset, file_size_t size, bloom_filter& global_filter);
+  // returns true if cached_hashval was used to avoid recomputation
+  template <typename Data>
+  DWARFS_FORCE_INLINE bool
+  append_bytes(Data& data, file_off_t offset, file_size_t size,
+               bloom_filter& global_filter,
+               std::optional<rsync_hash::value_type> cached_hashval);
 
   DWARFS_FORCE_INLINE size_t next_hash_distance_in_frames() const {
     return window_step_mask_ + 1 - (size_in_frames() & window_step_mask_);
@@ -1209,7 +1222,7 @@ class active_block : private GranularityPolicy {
 
 class segmenter_progress : public progress::context {
  public:
-  using status = progress::context::status;
+  using progress::context::status;
 
   segmenter_progress(std::string context, uint64_t total_size)
       : context_{std::move(context)}
@@ -1223,8 +1236,8 @@ class segmenter_progress : public progress::context {
     if (f) {
       st.path.emplace(f.path_as_string());
     }
-    st.bytes_processed.emplace(bytes_processed.load());
-    st.bytes_total.emplace(bytes_total_);
+    st.processed.emplace(bytes_processed.load());
+    st.total.emplace(bytes_total_);
     return st;
   }
 
@@ -1261,9 +1274,6 @@ class segmenter_ final : public segmenter::impl, private SegmentingPolicy {
   using GranularityPolicyT::granularity_bytes;
   using SegmentingPolicy::is_multi_block_mode;
   using SegmentingPolicy::is_segmentation_enabled;
-  template <bool UseSegmentQueue>
-  using extent_adapter_t =
-      granular_extent_adapter<GranularityPolicyT, UseSegmentQueue>;
 
  public:
   template <typename... PolicyArgs>
@@ -1313,18 +1323,19 @@ class segmenter_ final : public segmenter::impl, private SegmentingPolicy {
 
   DWARFS_FORCE_INLINE void block_ready();
   void finish_chunk(chunkable& chkable);
-  template <bool UseSegmentQueue>
+  template <typename Data>
   DWARFS_FORCE_INLINE void
-  append_to_block(chunkable& chkable, extent_adapter_t<UseSegmentQueue>& data,
-                  file_off_t offset_in_frames, file_size_t size_in_frames);
-  template <bool UseSegmentQueue>
-  void add_data(chunkable& chkable, extent_adapter_t<UseSegmentQueue>& data,
-                file_off_t offset_in_frames, file_size_t size_in_frames);
-  template <bool UseSegmentQueue>
-  DWARFS_FORCE_INLINE void
-  segment_and_add_data(chunkable& chkable,
-                       extent_adapter_t<UseSegmentQueue>& data,
-                       file_size_t size_in_frames);
+  append_to_block(chunkable& chkable, Data& data, file_off_t offset_in_frames,
+                  file_size_t size_in_frames,
+                  std::optional<rsync_hash::value_type> cached_hashval);
+  template <typename Data>
+  void
+  add_data(chunkable& chkable, Data& data, file_off_t offset_in_frames,
+           file_size_t size_in_frames,
+           std::optional<rsync_hash::value_type> cached_hashval = std::nullopt);
+  template <typename Data>
+  DWARFS_FORCE_INLINE void segment_and_add_data(chunkable& chkable, Data& data,
+                                                file_size_t size_in_frames);
 
   DWARFS_FORCE_INLINE size_t
   bloom_filter_size(segmenter::config const& cfg) const {
@@ -1387,10 +1398,9 @@ class segment_match : private GranularityPolicy {
       , block_{blk}
       , offset_{off} {}
 
-  template <bool UseSegmentQueue>
-  void verify_and_extend(
-      granular_extent_adapter<GranularityPolicy, UseSegmentQueue> const& data,
-      size_t pos, size_t len, size_t begin, size_t end);
+  template <typename Data>
+  void verify_and_extend(Data const& data, size_t pos, size_t len, size_t begin,
+                         size_t end);
 
   DWARFS_FORCE_INLINE friend bool
   operator<(segment_match const& a, segment_match const& b) {
@@ -1457,12 +1467,12 @@ active_block<LoggerPolicy, GranularityPolicy>::is_existing_repeating_sequence(
 }
 
 template <typename LoggerPolicy, typename GranularityPolicy>
-template <bool UseSegmentQueue>
-DWARFS_FORCE_INLINE void
+template <typename Data>
+DWARFS_FORCE_INLINE bool
 active_block<LoggerPolicy, GranularityPolicy>::append_bytes(
-    granular_extent_adapter<GranularityPolicy, UseSegmentQueue>& data,
-    file_off_t data_offset, file_size_t data_size,
-    bloom_filter& global_filter) {
+    Data& data, file_off_t data_offset, file_size_t data_size,
+    bloom_filter& global_filter,
+    std::optional<rsync_hash::value_type> cached_hashval) {
   auto v = this->template create<granular_buffer_adapter<GranularityPolicy>>(
       data_.raw_buffer());
 
@@ -1470,15 +1480,62 @@ active_block<LoggerPolicy, GranularityPolicy>::append_bytes(
   // auto v = this->template create<
   //     granular_byte_buffer_adapter<GranularityPolicy>>(data_);
 
+  auto const data_frames = bytes_to_frames(data_size);
   auto offset = v.size();
 
-  DWARFS_CHECK(offset + bytes_to_frames(data_size) <= capacity_in_frames_,
+  DWARFS_CHECK(offset + data_frames <= capacity_in_frames_,
                fmt::format("block capacity exceeded: {} + {} > {}", offset,
                            data_size, frames_to_bytes(capacity_in_frames_)));
 
   v.append(data, data_offset, data_size);
 
+  auto insert_hashval = [&](size_t offset) {
+    auto const hashval = hasher_();
+    if (!is_existing_repeating_sequence(hashval, offset - window_size_))
+        [[likely]] {
+      offsets_.insert(hashval, offset - window_size_);
+      if (filter_.size() > 0) {
+        filter_.add(hashval);
+      }
+      global_filter.add(hashval);
+    }
+  };
+
   if (window_size_ > 0) {
+    /*
+     * If a cached hash value is provided *and* we are already at least
+     * window_size_ frames into the block, we can skip the cyclic hash
+     * computation and reuse the cached hash value. `segment_and_add_data`
+     * guarantees that it will only set a cached hash value for a segment
+     * with `window_step` frames and aligned to a `window_step` offset.
+     * However, `add_data` could still split that segment if it would
+     * cross a block boundary, which is why we need additional checks.
+     *
+     * For a granularity that is a power of two, these checks can never
+     * fail, since the block size is always a multiple of the step size
+     * in bytes.
+     */
+
+    auto is_complete_segment = [&] {
+      if constexpr (GranularityPolicy::compile_time_granularity()) {
+        if constexpr (std::has_single_bit(GranularityPolicy::kGranularity)) {
+          assert(std::cmp_equal(data_frames, window_step_mask_ + 1) &&
+                 (offset & window_step_mask_) == 0);
+          return true;
+        }
+      }
+      return std::cmp_equal(data_frames, window_step_mask_ + 1) &&
+             (offset & window_step_mask_) == 0;
+    };
+
+    if (cached_hashval.has_value() && offset >= window_size_ &&
+        is_complete_segment()) {
+      offset += data_frames;
+      hasher_.set(*cached_hashval);
+      insert_hashval(offset);
+      return true;
+    }
+
     while (offset < v.size()) {
       if (offset < window_size_) [[unlikely]] {
         v.update_hash(hasher_, offset);
@@ -1487,26 +1544,19 @@ active_block<LoggerPolicy, GranularityPolicy>::append_bytes(
       }
       if (++offset >= window_size_) [[likely]] {
         if ((offset & window_step_mask_) == 0) [[unlikely]] {
-          auto hashval = hasher_();
-          if (!is_existing_repeating_sequence(hashval, offset - window_size_))
-              [[likely]] {
-            offsets_.insert(hashval, offset - window_size_);
-            if (filter_.size() > 0) {
-              filter_.add(hashval);
-            }
-            global_filter.add(hashval);
-          }
+          insert_hashval(offset);
         }
       }
     }
   }
+
+  return false;
 }
 
 template <typename LoggerPolicy, typename GranularityPolicy>
-template <bool UseSegmentQueue>
+template <typename Data>
 void segment_match<LoggerPolicy, GranularityPolicy>::verify_and_extend(
-    granular_extent_adapter<GranularityPolicy, UseSegmentQueue> const& data,
-    size_t pos, size_t len, size_t begin, size_t end) {
+    Data const& data, size_t pos, size_t len, size_t begin, size_t end) {
   auto v = this->template create<granular_buffer_adapter<GranularityPolicy>>(
       block_->data().raw_buffer());
 
@@ -1545,7 +1595,7 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::add_chunkable(
 
     pctx_->current_file.store(chkable.get_file());
 
-    auto process_extent = [&](auto& data) {
+    auto process_data = [&](auto& data) {
       auto const size_in_frames = data.size();
 
       if (!is_segmentation_enabled() or
@@ -1561,17 +1611,36 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::add_chunkable(
       }
     };
 
-    for (auto const& ext : chkable.extents()) {
-      if (cfg_.enable_sparse_files && ext.kind() == extent_kind::hole) {
-        chkable.add_hole(ext.size());
-      } else if (ext.supports_raw_bytes()) {
-        auto data = this->template create<extent_adapter_t<false>>(ext);
-        process_extent(data);
+    auto process_source = [&](auto const& source) {
+      if (source.supports_raw_bytes()) {
+        using source_type = std::remove_cvref_t<decltype(source)>;
+        auto data = this->template create<
+            granular_span_adapter<GranularityPolicyT, source_type>>(source);
+        process_data(data);
       } else {
-        auto data = this->template create<extent_adapter_t<true>>(ext);
-        process_extent(data);
+        auto data = this->template create<
+            granular_segments_adapter<GranularityPolicyT>>(source.segments(),
+                                                           source.size());
+        process_data(data);
+      }
+    };
+
+    if constexpr (GranularityPolicyT::can_use_sparse_extents()) {
+      if (cfg_.enable_sparse_files) {
+        for (auto const& ext : chkable.extents()) {
+          if (ext.kind() == extent_kind::hole) {
+            auto const size_in_bytes = ext.size();
+            chkable.add_hole(size_in_bytes);
+            pctx_->bytes_processed += size_in_bytes;
+          } else {
+            process_source(ext);
+          }
+        }
+        return;
       }
     }
+
+    process_source(chkable);
   }
 }
 
@@ -1630,6 +1699,15 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::finish() {
                        "avoided {} collisions in 0x{:02x}-byte sequences", v,
                        k);
   }
+
+  if (stats_.total_appends > 0) {
+    LOG_VERBOSE << cfg_.context
+                << fmt::format("appends using cached hashes: {}/{} ({:.3f}%)",
+                               stats_.total_appends_with_cached_hash,
+                               stats_.total_appends,
+                               100.0 * stats_.total_appends_with_cached_hash /
+                                   stats_.total_appends);
+  }
 }
 
 template <typename LoggerPolicy, typename SegmentingPolicy>
@@ -1642,11 +1720,12 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::block_ready() {
 }
 
 template <typename LoggerPolicy, typename SegmentingPolicy>
-template <bool UseSegmentQueue>
+template <typename Data>
 DWARFS_FORCE_INLINE void
 segmenter_<LoggerPolicy, SegmentingPolicy>::append_to_block(
-    chunkable& chkable, extent_adapter_t<UseSegmentQueue>& data,
-    file_off_t offset_in_frames, file_size_t size_in_frames) {
+    chunkable& chkable, Data& data, file_off_t offset_in_frames,
+    file_size_t size_in_frames,
+    std::optional<rsync_hash::value_type> cached_hashval) {
   if (blocks_.empty() or blocks_.back().full()) [[unlikely]] {
     if (blocks_.size() >= std::max<size_t>(1, cfg_.max_active_blocks)) {
       blocks_.pop_front();
@@ -1677,7 +1756,13 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::append_to_block(
             << frames_to_bytes(block.size_in_frames())
             << " from chunkable offset " << offset_in_bytes;
 
-  block.append_bytes(data, offset_in_bytes, size_in_bytes, global_filter_);
+  ++stats_.total_appends;
+
+  if (block.append_bytes(data, offset_in_bytes, size_in_bytes, global_filter_,
+                         cached_hashval)) {
+    ++stats_.total_appends_with_cached_hash;
+  }
+
   chunk_.size_in_frames += size_in_frames;
 
   prog_.filesystem_size += size_in_bytes;
@@ -1690,10 +1775,11 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::append_to_block(
 }
 
 template <typename LoggerPolicy, typename SegmentingPolicy>
-template <bool UseSegmentQueue>
+template <typename Data>
 void segmenter_<LoggerPolicy, SegmentingPolicy>::add_data(
-    chunkable& chkable, extent_adapter_t<UseSegmentQueue>& data,
-    file_off_t offset_in_frames, file_size_t size_in_frames) {
+    chunkable& chkable, Data& data, file_off_t offset_in_frames,
+    file_size_t size_in_frames,
+    std::optional<rsync_hash::value_type> cached_hashval) {
   while (size_in_frames > 0) {
     file_off_t block_offset_in_frames = 0;
 
@@ -1704,10 +1790,13 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::add_data(
     auto const chunk_size_in_frames = std::min<file_size_t>(
         size_in_frames, block_size_in_frames_ - block_offset_in_frames);
 
-    append_to_block(chkable, data, offset_in_frames, chunk_size_in_frames);
+    append_to_block(chkable, data, offset_in_frames, chunk_size_in_frames,
+                    cached_hashval);
 
     offset_in_frames += chunk_size_in_frames;
     size_in_frames -= chunk_size_in_frames;
+
+    cached_hashval.reset(); // only use for first append
   }
 }
 
@@ -1725,11 +1814,10 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::finish_chunk(
 }
 
 template <typename LoggerPolicy, typename SegmentingPolicy>
-template <bool UseSegmentQueue>
+template <typename Data>
 DWARFS_FORCE_INLINE void
 segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
-    chunkable& chkable, extent_adapter_t<UseSegmentQueue>& data,
-    file_size_t size_in_frames) {
+    chunkable& chkable, Data& data, file_size_t size_in_frames) {
   rsync_hash hasher;
   file_off_t offset_in_frames = 0;
   file_size_t frames_written = 0;
@@ -1738,15 +1826,29 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
       lookback_size_in_frames +
       (blocks_.empty() ? window_step_
                        : blocks_.back().next_hash_distance_in_frames());
+  /*
+   * The lagging hashvals vector is used to store the hash values every
+   * window_step_ frames that reach back up to lookback_size_in_frames.
+   * In most cases, the oldest of these lagging hash values can be used
+   * to avoid recomputing the cyclic hash when copying data to the current
+   * block.
+   */
+  std::vector<rsync_hash::value_type> lagging_hashvals(lookback_size_in_frames /
+                                                       window_step_);
+  size_t lagging_hashvals_index = 0;
+  size_t lagging_hashvals_count = 0;
+
+  assert(lookback_size_in_frames % window_step_ == 0);
 
   DWARFS_CHECK(std::cmp_greater_equal(size_in_frames, window_size_),
                "unexpected call to segment_and_add_data");
 
-  hash_window<UseSegmentQueue> hashwin(window_size_);
+  hash_window<Data::kUseSegmentQueue> hashwin(window_size_);
 
   offset_in_frames = hashwin.seek(hasher, data, 0);
 
-  small_vector<segment_match<LoggerPolicy, GranularityPolicyT>, 1> matches;
+  container::small_vector<segment_match<LoggerPolicy, GranularityPolicyT>, 1>
+      matches;
 
   // // TODO: we have multiple segmenter threads, so this doesn't fly anymore
   // auto total_bytes_read_before = prog_.total_bytes_read.load();
@@ -1765,21 +1867,29 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
     last_offset = offset;
   };
 
+  auto add_frames = [&](file_size_t num,
+                        std::optional<rsync_hash::value_type> cached_hv =
+                            std::nullopt) {
+    add_data(chkable, data, frames_written, num, cached_hv);
+  };
+
   while (offset_in_frames < size_in_frames) {
     ++stats_.bloom_lookups;
 
-    if (global_filter_.test(hasher())) [[unlikely]] {
+    auto const hashval = hasher();
+
+    if (global_filter_.test(hashval)) [[unlikely]] {
       ++stats_.bloom_hits;
 
       if constexpr (is_multi_block_mode()) {
         for (auto const& block : blocks_) {
-          block.for_each_offset_filter(hasher(), [&, this](auto off) {
+          block.for_each_offset_filter(hashval, [&, this](auto off) {
             this->add_match(matches, &block, off);
           });
         }
       } else {
         auto& block = blocks_.front();
-        block.for_each_offset(hasher(), [&, this](auto off) {
+        block.for_each_offset(hashval, [&, this](auto off) {
           this->add_match(matches, &block, off);
         });
       }
@@ -1792,7 +1902,7 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
                   << frames_to_bytes(blocks_.back().size_in_frames())
                   << ", chunkable @ " << frames_to_bytes(offset_in_frames)
                   << "] found " << matches.size()
-                  << " matches (hash=" << fmt::format("{:08x}", hasher())
+                  << " matches (hash=" << fmt::format("{:08x}", hashval)
                   << ", window size=" << window_size_ << ")";
 
         for (auto& m : matches) {
@@ -1824,7 +1934,7 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
           auto num_to_write = best->pos() - frames_written;
 
           // best->block can be invalidated by this call to add_data()!
-          add_data(chkable, data, frames_written, num_to_write);
+          add_frames(num_to_write);
           frames_written += num_to_write;
           finish_chunk(chkable);
 
@@ -1851,6 +1961,9 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
           next_hash_offset_in_frames =
               frames_written + lookback_size_in_frames +
               blocks_.back().next_hash_distance_in_frames();
+
+          // must reset lagging hashvals after a successful match
+          lagging_hashvals_count = 0;
         }
 
         matches.clear();
@@ -1868,11 +1981,26 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
         [[unlikely]] {
       auto num_to_write =
           offset_in_frames - lookback_size_in_frames - frames_written;
-      add_data(chkable, data, frames_written, num_to_write);
+      std::optional<rsync_hash::value_type> cached_hv;
+
+      // only if we have enough lagging hash values to cover the lookback size
+      // can we use the oldest one as a cached value
+      if (lagging_hashvals_count >= lagging_hashvals.size()) {
+        cached_hv = lagging_hashvals[lagging_hashvals_index];
+      }
+
+      add_frames(num_to_write, cached_hv);
       frames_written += num_to_write;
       next_hash_offset_in_frames += window_step_;
 
       update_progress(offset_in_frames);
+
+      lagging_hashvals[lagging_hashvals_index] = hashval;
+      ++lagging_hashvals_count;
+
+      if (++lagging_hashvals_index == lagging_hashvals.size()) {
+        lagging_hashvals_index = 0;
+      }
     }
 
     offset_in_frames = hashwin.slide(hasher, data, offset_in_frames);
@@ -1880,7 +2008,7 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
 
   update_progress(size_in_frames);
 
-  add_data(chkable, data, frames_written, size_in_frames - frames_written);
+  add_frames(size_in_frames - frames_written);
   finish_chunk(chkable);
 }
 
@@ -1907,13 +2035,13 @@ create_segmenter2(logger& lgr, progress& prog,
                   segmenter::block_ready_cb block_ready) {
   uint32_t granularity = cc.granularity ? cc.granularity.value() : 1;
 
-  auto make_const_granularity_segmenter = [&]<uint32_t Granularity>() {
+  auto make_const_granularity_segmenter = [&]<uint32_t Granularity> {
     return make_unique_logging_object<
         segmenter::impl,
         constant_granularity_segmenter_<SegmentingPolicy,
                                         Granularity>::template type,
-        logger_policies>(lgr, prog, std::move(blkmgr), cfg, total_size,
-                         std::move(block_ready));
+        hot_path_logger_policy>(lgr, prog, std::move(blkmgr), cfg, total_size,
+                                std::move(block_ready));
   };
 
   switch (granularity) {
@@ -1934,8 +2062,8 @@ create_segmenter2(logger& lgr, progress& prog,
   return make_unique_logging_object<
       segmenter::impl,
       variable_granularity_segmenter_<SegmentingPolicy>::template type,
-      logger_policies>(lgr, prog, std::move(blkmgr), cfg, total_size,
-                       std::move(block_ready), cc.granularity.value());
+      hot_path_logger_policy>(lgr, prog, std::move(blkmgr), cfg, total_size,
+                              std::move(block_ready), cc.granularity.value());
 }
 
 std::unique_ptr<segmenter::impl>

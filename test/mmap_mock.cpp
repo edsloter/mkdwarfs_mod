@@ -71,7 +71,10 @@ class mmap_mock final : public detail::file_view_impl,
             mock_file_view_options const& opts)
       : data_{std::move(data)}
       , path_{path}
-      , extents_{extents_from_data(std::get<test_file_data>(data_))}
+      , extents_{opts.extents == file_extent_mode::discover
+                     ? extents_from_data(std::get<test_file_data>(data_))
+                     : default_extent({},
+                                      std::get<test_file_data>(data_).size())}
       , opts_{opts}
       , supports_raw_bytes_{false} {
     DWARFS_CHECK(check_data(std::get<test_file_data>(data_)), "invalid data");
@@ -109,8 +112,8 @@ class mmap_mock final : public detail::file_view_impl,
 
   void release_until(file_off_t, std::error_code&) const override {}
 
-  std::error_code advise(io_advice, file_range) const {
-    return std::error_code();
+  void advise(io_advice, file_range, std::error_code& ec) const override {
+    ec.clear();
   }
 
   std::error_code lock(file_range) const { return std::error_code(); }
@@ -230,7 +233,7 @@ class mmap_mock_file_segment final : public detail::file_segment_impl {
   }
 
   void advise(io_advice adv, std::error_code& ec) const override {
-    ec = mm_->advise(adv, range_);
+    mm_->advise(adv, range_, ec);
   }
 
   void lock(std::error_code& ec) const override { ec = mm_->lock(range_); }

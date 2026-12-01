@@ -78,6 +78,7 @@ class filesystem_parser_ final : public filesystem_parser::impl {
   filesystem_version const& fs_version() const override { return fs_version_; }
 
   file_off_t image_offset() const override { return image_offset_; }
+  file_size_t image_size() const override { return image_size_; }
 
   bool has_checksums() const override { return header_version_ >= 2; }
 
@@ -101,7 +102,7 @@ class filesystem_parser_ final : public filesystem_parser::impl {
   LOG_PROXY_DECL(LoggerPolicy);
   file_view mm_;
   file_off_t const image_offset_{0};
-  file_off_t const image_size_{0};
+  file_size_t const image_size_{0};
   file_off_t offset_{0};
   int header_version_{0};
   filesystem_version fs_version_{};
@@ -277,6 +278,10 @@ template <typename LoggerPolicy>
 file_off_t
 filesystem_parser_<LoggerPolicy>::find_image_offset(file_off_t image_offset) {
   if (image_offset != filesystem_options::IMAGE_OFFSET_AUTO) {
+    if (image_offset < 0 || image_offset > mm_.size()) {
+      DWARFS_THROW(runtime_error, "filesystem image offset out of range");
+    }
+
     return image_offset;
   }
 
@@ -386,11 +391,10 @@ void filesystem_parser_<LoggerPolicy>::find_index() {
   }
 
   index_pos &= section_offset_mask;
-  index_pos += image_offset_;
-
-  if (std::cmp_greater_equal(index_pos, image_offset_ + image_size_)) {
+  if (std::cmp_greater_equal(index_pos, image_size_)) {
     return;
   }
+  index_pos += image_offset_;
 
   auto section = fs_section(mm_, index_pos, image_end(), header_version_);
 
@@ -403,6 +407,10 @@ void filesystem_parser_<LoggerPolicy>::find_index() {
   }
 
   if (section.length() % sizeof(uint64_t) != 0) {
+    return;
+  }
+
+  if (section.end() != image_end()) {
     return;
   }
 
@@ -428,16 +436,27 @@ void filesystem_parser_<LoggerPolicy>::find_index() {
   std::ranges::transform(tmp, index_.begin(),
                          [](auto const& v) { return v.load(); });
 
-  // index entries must be sorted by offset
-  if (!std::ranges::is_sorted(index_, [](auto const a, auto const b) {
-        return (a & section_offset_mask) < (b & section_offset_mask);
-      })) {
-    // remove the index again if it is not sorted
+  constexpr uint64_t kMinSectionBytes{sizeof(section_header_v2)};
+
+  auto const section_offset = [](uint64_t v) {
+    return v & section_offset_mask;
+  };
+
+  // Section offsets must be strictly increasing, and each section must be
+  // large enough to hold at least its header. Checking the gap subsumes strict
+  // ordering: equal offsets give a gap of zero.
+  if (std::ranges::adjacent_find(index_, [&](uint64_t a, uint64_t b) {
+        auto const oa = section_offset(a);
+        auto const ob = section_offset(b);
+        return ob < oa || ob - oa < kMinSectionBytes;
+      }) != index_.end()) {
+    // remove the index again if it fails this check
     index_.clear();
     return;
   }
 
-  if ((index_.at(0) & section_offset_mask) != 0) {
+  // The first section must start at the beginning of the filesystem image.
+  if (section_offset(index_.at(0)) != 0) {
     index_.clear();
     return;
   }
@@ -448,8 +467,8 @@ void filesystem_parser_<LoggerPolicy>::find_index() {
 filesystem_parser::filesystem_parser(logger& lgr, file_view const& mm,
                                      file_off_t image_offset,
                                      file_off_t image_size)
-    : impl_{
-          make_unique_logging_object<impl, filesystem_parser_, logger_policies>(
-              lgr, mm, image_offset, image_size)} {}
+    : impl_{make_unique_logging_object<impl, filesystem_parser_,
+                                       default_logger_policy>(
+          lgr, mm, image_offset, image_size)} {}
 
 } // namespace dwarfs::reader::internal

@@ -28,8 +28,10 @@
 
 #include <array>
 #include <condition_variable>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -57,12 +59,12 @@
 #include <dwarfs/os_access.h>
 #include <dwarfs/reader/detail/file_reader.h>
 #include <dwarfs/reader/filesystem_v2.h>
-#include <dwarfs/scope_exit.h>
 #include <dwarfs/util.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 #include <dwarfs/utility/filesystem_extractor_archive_format.h>
 #include <dwarfs/vfs_stat.h>
 
+#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/internal/thread_util.h>
 #include <dwarfs/internal/worker_group.h>
 
@@ -139,6 +141,58 @@ la_ssize_t write_range_data(sparse_file_mode mode, struct archive* a,
   return ::archive_write_data(a, data, size);
 }
 
+#ifdef _WIN32
+// Windows has different symbolic link types for files and directories.
+// When extracting to disk, we try to resolve the link target within the
+// image to determine the correct type.
+int symlink_type_in_image(reader::filesystem_v2_lite const& fs,
+                          std::string_view link_path,
+                          std::string_view link_target) {
+  auto to_path = [](std::string_view s) {
+    return std::filesystem::path(string_to_u8string(std::string(s)));
+  };
+
+  auto parent = to_path(link_path).parent_path();
+  auto target = to_path(link_target);
+
+  for (int hops = 0; hops < 100; ++hops) {
+    if (target.is_absolute() || target.has_root_name()) {
+      break;
+    }
+
+    auto path = (parent / target).lexically_normal();
+    auto resolved = u8string_to_string(path.generic_u8string());
+    if (resolved == ".." || resolved.starts_with("../")) {
+      break;
+    }
+
+    auto entry = fs.find(resolved);
+    if (!entry) {
+      break;
+    }
+
+    auto inode = entry->inode();
+    if (inode.is_directory()) {
+      return AE_SYMLINK_TYPE_DIRECTORY;
+    }
+    if (!inode.is_symlink()) {
+      return AE_SYMLINK_TYPE_FILE;
+    }
+
+    std::error_code ec;
+    auto next_target = fs.readlink(inode, reader::readlink_mode::posix, ec);
+    if (ec) {
+      break;
+    }
+
+    parent = path.parent_path();
+    target = to_path(next_target);
+  }
+
+  return AE_SYMLINK_TYPE_UNDEFINED;
+}
+#endif
+
 } // namespace
 
 template <typename LoggerPolicy>
@@ -147,10 +201,10 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   using archive_ptr = std::shared_ptr<struct ::archive>;
 
   explicit filesystem_extractor_(logger& lgr, os_access const& os,
-                                 std::shared_ptr<file_access const> fa)
+                                 std::shared_ptr<file_access const> const& fa)
       : LOG_PROXY_INIT(lgr)
       , os_{os}
-      , fa_{std::move(fa)} {}
+      , fa_{fa} {}
 
   ~filesystem_extractor_() override {
     try {
@@ -245,32 +299,77 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   }
 
   void close() override {
-    if (!a_reg_.empty()) {
-      for (auto& ar : a_reg_) {
-        LOG_DEBUG << "closing regular file disk archive";
-        check_result(ar, ::archive_write_close(ar.get()));
+    // Defer errors until all resources have been released.
+    std::exception_ptr first_error;
+
+    auto save_error = [&] {
+      if (!first_error) {
+        first_error = std::current_exception();
       }
-      LOG_TRACE << "freeing regular file disk archives";
-      a_reg_.clear();
+    };
+
+    auto close_archive = [&](archive_ptr& ar) {
+      if (!ar) {
+        return;
+      }
+
+      auto* a = ar.get();
+      bool const fatal = fatal_archives_.lock()->erase(a) != 0;
+
+      if (fatal) {
+        // Since libarchive 3.8.10, archive_write_close() rejects archives
+        // in ARCHIVE_STATE_FATAL.
+        LOG_DEBUG << "skipping close of failed libarchive writer";
+      } else {
+        try {
+          check_result(ar, ::archive_write_close(a), "archive_write_close");
+        } catch (...) {
+          save_error();
+        }
+
+        // check_result() may have recorded a new ARCHIVE_FATAL above.
+        fatal_archives_.lock()->erase(a);
+      }
+
+      ar.reset();
+    };
+
+    for (auto& ar : a_reg_) {
+      LOG_DEBUG << "closing regular file disk archive";
+      close_archive(ar);
     }
+
+    LOG_TRACE << "freeing regular file disk archives";
+    a_reg_.clear();
 
     if (a_) {
       LOG_DEBUG << "closing archive";
-      check_result(a_, ::archive_write_close(a_.get()));
-      LOG_TRACE << "freeing archive";
-      a_.reset();
+      close_archive(a_);
     }
 
-    if (iot_) {
-      LOG_TRACE << "closing pipe[1]";
-      closefd(pipefd_[1]);
+    auto close_pipe = [&](int& fd) {
+      try {
+        closefd(fd);
+      } catch (...) {
+        save_error();
+      }
+    };
 
+    // The pipe's write end must be closed to let pump() observe EOF.
+    LOG_TRACE << "closing pipe[1]";
+    close_pipe(pipefd_[1]);
+
+    if (iot_) {
       LOG_TRACE << "joining I/O thread";
       iot_->join();
       iot_.reset();
+    }
 
-      LOG_TRACE << "closing pipe[0]";
-      closefd(pipefd_[0]);
+    LOG_TRACE << "closing pipe[0]";
+    close_pipe(pipefd_[0]);
+
+    if (first_error) {
+      std::rethrow_exception(first_error);
     }
   }
 
@@ -383,24 +482,49 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
     }
   }
 
-  void check_result(struct archive* a, int res) {
+  void check_result(struct archive* a, int res,
+                    std::optional<std::string_view> operation = std::nullopt,
+                    ::archive_entry* entry = nullptr) {
+    if (res == ARCHIVE_OK || res == ARCHIVE_EOF) {
+      return;
+    }
+    auto const* error = ::archive_error_string(a);
+    auto const* message = error ? error : "unknown libarchive error";
     switch (res) {
     case ARCHIVE_OK:
     case ARCHIVE_EOF:
     default:
       break;
     case ARCHIVE_WARN:
-      LOG_WARN << std::string(::archive_error_string(a));
+      LOG_WARN << message;
       break;
+    case ARCHIVE_FATAL: {
+      // Remember which writers must not be closed. Also, explicitly call
+      // archive_write_fail() to ensure that the archive is marked as failed.
+      ::archive_write_fail(a);
+      fatal_archives_.lock()->insert(a);
+      [[fallthrough]];
+    }
     case ARCHIVE_RETRY:
     case ARCHIVE_FAILED:
-    case ARCHIVE_FATAL:
-      throw archive_error(std::string(::archive_error_string(a)));
+      if (operation.has_value()) {
+        auto const* format = ::archive_format_name(a);
+        auto const* entry_path =
+            entry ? ::archive_entry_pathname(entry) : nullptr;
+        LOG_ERROR << fmt::format(
+            "libarchive {}{} returned {} (format {}, errno {}): {}",
+            operation.value(),
+            entry_path ? fmt::format(" [{}]", entry_path) : "", res,
+            format ? format : "unknown", ::archive_errno(a), message);
+      }
+      throw archive_error(message);
     }
   }
 
-  void check_result(archive_ptr const& a, int res) {
-    check_result(a.get(), res);
+  void check_result(archive_ptr const& a, int res,
+                    std::optional<std::string_view> operation = std::nullopt,
+                    ::archive_entry* entry = nullptr) {
+    check_result(a.get(), res, operation, entry);
   }
 
   LOG_PROXY_DECL(debug_logger_policy);
@@ -411,6 +535,7 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   std::unique_ptr<output_stream> out_;
   std::array<int, 2> pipefd_{-1, -1};
   std::unique_ptr<std::thread> iot_;
+  synchronized<std::unordered_set<::archive*>> fatal_archives_;
   sparse_file_mode sparse_mode_{sparse_file_mode::auto_detect};
   std::atomic<uint64_t> bytes_written_{0};
   std::mutex mutable bytes_total_mx_;
@@ -424,22 +549,31 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   DWARFS_CHECK(a_, "filesystem not opened");
 
   auto sparse_mode = sparse_mode_;
-  bool supports_hardlinks{true};
+  bool supports_hardlinks{!opts.disable_hardlinks};
+  auto const format = ::archive_format(a_.get());
 
-  auto lr = ::archive_entry_linkresolver_new();
-
-  scope_exit free_resolver{[&] { ::archive_entry_linkresolver_free(lr); }};
-
-  if (auto fmt = ::archive_format(a_.get())) {
-    LOG_DEBUG << "setting link resolver strategy for format " << fmt;
-
-    ::archive_entry_linkresolver_set_strategy(lr, fmt);
-
-    if (sparse_mode == sparse_file_mode::auto_detect) {
-      sparse_mode = get_sparse_file_mode_for_format(fmt);
+  if (format) {
+    if (!format_supports_hardlinks(format)) {
+      supports_hardlinks = false;
     }
 
-    supports_hardlinks = format_supports_hardlinks(fmt);
+    if (sparse_mode == sparse_file_mode::auto_detect) {
+      sparse_mode = get_sparse_file_mode_for_format(format);
+    }
+  }
+
+  std::unique_ptr<::archive_entry_linkresolver,
+                  decltype(&::archive_entry_linkresolver_free)>
+      lr{nullptr, &::archive_entry_linkresolver_free};
+
+  if (supports_hardlinks) {
+    lr.reset(::archive_entry_linkresolver_new());
+
+    if (format) {
+      LOG_DEBUG << "setting link resolver strategy for format "
+                << archive_format_name(a_.get());
+      ::archive_entry_linkresolver_set_strategy(lr.get(), format);
+    }
   }
 
   ::archive_entry* spare = nullptr;
@@ -447,13 +581,25 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   LOG_DEBUG << "extractor semaphore size: " << opts.max_queued_bytes
             << " bytes";
 
+  if (opts.max_queued_bytes == 0 ||
+      std::cmp_greater(opts.max_queued_bytes,
+                       std::numeric_limits<int64_t>::max())) {
+    DWARFS_THROW(runtime_error, "invalid extraction queue byte limit");
+  }
+
   counting_semaphore sem;
   sem.post(opts.max_queued_bytes);
 
+  // these must outlive any worker threads
+  std::atomic<size_t> hard_error{0};
+  std::atomic<size_t> soft_error{0};
+
+  static constexpr std::size_t kMaxRegQueueLen = 1024;
   using worker_ptr = std::shared_ptr<basic_worker_group<archive*>>;
 
   worker_ptr archiver = std::make_shared<basic_worker_group<archive*>>(
-      LOG_GET_LOGGER, os_, "archiver", a_.get());
+      LOG_GET_LOGGER, os_, "archiver",
+      worker_group_options{.max_queue_len = kMaxRegQueueLen}, a_.get());
   worker_ptr reg_archiver;
 
   if (a_reg_.empty()) {
@@ -461,12 +607,10 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   } else {
     reg_archiver = std::make_shared<basic_worker_group<archive*>>(
         LOG_GET_LOGGER, os_, "arch-reg",
-        worker_group_options{.num_workers = a_reg_.size()},
+        worker_group_options{.num_workers = a_reg_.size(),
+                             .max_queue_len = kMaxRegQueueLen},
         [this](size_t idx) { return a_reg_[idx].get(); });
   }
-
-  std::atomic<size_t> hard_error{0};
-  std::atomic<size_t> soft_error{0};
 
   auto do_archive = [&](worker_ptr const& aptr,
                         std::shared_ptr<::archive_entry> ae,
@@ -522,7 +666,8 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
                 }
               }
 
-              check_result(a, ::archive_write_header(a, ae.get()));
+              check_result(a, ::archive_write_header(a, ae.get()),
+                           "archive_write_header", ae.get());
 
               if (sparse_mode == sparse_file_mode::sparse_disk) {
                 extents.erase(std::remove_if(extents.begin(), extents.end(),
@@ -545,7 +690,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
                 auto const rv = write_range_data(sparse_mode, a, r.data(),
                                                  r.size(), ext.range.offset());
 
-                check_result(a, rv);
+                check_result(a, rv, "archive_write_data", ae.get());
 
                 if (std::cmp_not_equal(rv, static_cast<la_ssize_t>(r.size()))) {
                   throw archive_error(
@@ -568,6 +713,9 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
               }
 
               assert(extents.empty());
+
+              check_result(a, ::archive_write_finish_entry(a),
+                           "archive_write_finish_entry", ae.get());
             } catch (archive_error const& e) {
               LOG_ERROR << exception_str(e);
               ++hard_error;
@@ -584,7 +732,10 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     } else {
       aptr->add_job([this, ae = std::move(ae), &hard_error](struct archive* a) {
         try {
-          check_result(a, ::archive_write_header(a, ae.get()));
+          check_result(a, ::archive_write_header(a, ae.get()),
+                       "archive_write_header", ae.get());
+          check_result(a, ::archive_write_finish_entry(a),
+                       "archive_write_finish_entry", ae.get());
         } catch (...) {
           LOG_ERROR << exception_str(std::current_exception());
           ++hard_error;
@@ -649,14 +800,14 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     vfs_stat vfs;
     fs.statvfs(&vfs);
 
-    uint64_t data_size;
+    uint64_t data_size = sparse_mode == sparse_file_mode::sparse_disk
+                             ? vfs.total_allocated_fs_size
+                             : vfs.total_fs_size;
 
-    if (sparse_mode == sparse_file_mode::sparse_disk) {
-      data_size = vfs.total_allocated_fs_size;
-    } else if (supports_hardlinks) {
-      data_size = vfs.total_fs_size;
-    } else {
-      data_size = vfs.total_fs_size + vfs.total_hardlink_size;
+    if (!supports_hardlinks) {
+      data_size += sparse_mode == sparse_file_mode::sparse_disk
+                       ? vfs.total_allocated_hardlink_size
+                       : vfs.total_hardlink_size;
     }
 
     std::lock_guard lock(bytes_total_mx_);
@@ -740,9 +891,13 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     ::archive_entry_set_dev(ae, stat.dev_unchecked());
     ::archive_entry_set_gid(ae, stat.gid_unchecked());
     ::archive_entry_set_uid(ae, stat.uid_unchecked());
-    ::archive_entry_set_ino(ae, stat.ino_unchecked());
-    ::archive_entry_set_nlink(ae, stat.nlink_unchecked());
-    ::archive_entry_set_rdev(ae, stat.rdev_unchecked());
+    if (supports_hardlinks) {
+      ::archive_entry_set_ino(ae, stat.ino_unchecked());
+      ::archive_entry_set_nlink(ae, stat.nlink_unchecked());
+    }
+    auto const rdev = stat.rdev_device_unchecked();
+    ::archive_entry_set_rdevmajor(ae, rdev.major_id());
+    ::archive_entry_set_rdevminor(ae, rdev.minor_id());
     ::archive_entry_set_size(ae, stat.size_unchecked());
     ::archive_entry_set_mode(ae, stat.mode_unchecked());
 
@@ -757,6 +912,12 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
         LOG_TRACE << "progress: " << bytes_written_.load() << " bytes written";
       }
 #ifdef _WIN32
+      if (sparse_mode == sparse_file_mode::sparse_disk) {
+        ::archive_entry_set_symlink_type(
+            ae, symlink_type_in_image(
+                    fs, entry.unix_path(),
+                    fs.readlink(inode, reader::readlink_mode::posix)));
+      }
       std::filesystem::path linkpath(string_to_u8string(link));
       ::archive_entry_copy_symlink_w(ae, linkpath.c_str());
 #else
@@ -764,10 +925,13 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 #endif
     }
 
-    ::archive_entry_linkify(lr, &ae, &spare);
+    if (supports_hardlinks) {
+      ::archive_entry_linkify(lr.get(), &ae, &spare);
+    }
 
     if (ae) {
-      do_archive(inode.is_regular_file() && stat.nlink_unchecked() == 1
+      do_archive(inode.is_regular_file() &&
+                         (!supports_hardlinks || stat.nlink_unchecked() == 1)
                      ? reg_archiver
                      : archiver,
                  shared_entry_ptr(ae), inode);
@@ -812,9 +976,9 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   }
 
   // process any deferred hard link entries
-  {
+  if (supports_hardlinks) {
     ::archive_entry* ae = nullptr;
-    ::archive_entry_linkify(lr, &ae, &spare);
+    ::archive_entry_linkify(lr.get(), &ae, &spare);
 
     if (ae) {
       do {
@@ -828,20 +992,28 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
         do_archive(archiver, shared_entry_ptr(ae), *ev);
 
         ae = nullptr;
-        ::archive_entry_linkify(lr, &ae, &spare);
+        ::archive_entry_linkify(lr.get(), &ae, &spare);
       } while (ae);
 
       archiver->wait();
     }
   }
 
-  if (opts.enable_progress) {
-    DWARFS_CHECK(bytes_written_.load() == bytes_total_.value(),
-                 fmt::format("progress mismatch: {} (written) != {} (total)",
-                             bytes_written_.load(), bytes_total_.value()));
+  if (hard_error) {
+    DWARFS_THROW(runtime_error, "extraction aborted");
+  }
 
+  if (opts.enable_progress) {
     LOG_DEBUG << "progress: " << bytes_written_.load() << "/"
               << bytes_total_.value() << " bytes written";
+
+    if (bytes_written_.load() != bytes_total_.value()) {
+      LOG_ERROR << "progress mismatch: " << bytes_written_.load()
+                << " (written) != " << bytes_total_.value() << " (total)";
+      // We *absolutely* want to catch this in debug builds,
+      // but keep it non-fatal in release builds.
+      assert(false);
+    }
   }
 
   if (soft_error > 0) {
@@ -857,11 +1029,11 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 } // namespace internal
 
 filesystem_extractor::filesystem_extractor(
-    logger& lgr, os_access const& os, std::shared_ptr<file_access const> fa)
+    logger& lgr, os_access const& os,
+    std::shared_ptr<file_access const> const& fa)
     : impl_(make_unique_logging_object<filesystem_extractor::impl,
                                        internal::filesystem_extractor_,
-                                       logger_policies>(lgr, os,
-                                                        std::move(fa))) {}
+                                       default_logger_policy>(lgr, os, fa)) {}
 
 void filesystem_extractor::add_library_dependencies(
     library_dependencies& deps) {

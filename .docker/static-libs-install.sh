@@ -5,15 +5,17 @@
 
 set -ex
 
+source "$(dirname "$0")/static-libs-versions.sh"
+
 ARCH="$(uname -m)"
 
+LLVM_MAJOR=${LLVM_VERSION%%.*}
+
 GCC="gcc"
-CLANG="clang-22"
+CLANG="clang-$LLVM_MAJOR"
 PKGS="$1"
 TARGET_ARCH="$2"
 COMPILER="$3"
-
-source "$(dirname "$0")/static-libs-versions.sh"
 
 echo "Using $GCC and $CLANG"
 
@@ -21,7 +23,16 @@ if [[ "$PKGS" == ":none" ]]; then
     echo "No libraries to build"
     exit 0
 elif [[ "$PKGS" == ":all" ]]; then
-    PKGS="benchmark,boost,brotli,cpptrace,flac,fmt,fuse,fuse3,jemalloc,libarchive,libdwarf,libucontext,libunwind,libressl,lz4,mimalloc,nlohmann,openssl,parallel-hashmap,range-v3,utfcpp,xxhash,xz,zstd"
+    PKGS="benchmark,boost,brotli,cpptrace,file,flac,fmt,fuse,fuse3,hhdate,jemalloc,libarchive,libdwarf,libucontext,libunwind,libressl,lz4,mimalloc,nlohmann,openssl,parallel-hashmap,range-v3,utfcpp,xxhash,xz,zstd"
+    if [[ "$COMPILER" == clang* ]] && [[ "$TARGET_ARCH" != "arm" ]]; then
+      # add llvm to PKGS
+      PKGS="llvm${PKGS:+,$PKGS}"
+    fi
+fi
+
+TARGET_EMULATOR=""
+if [[ "$TARGET_ARCH" != "$ARCH" ]]; then
+    TARGET_EMULATOR="qemu-$TARGET_ARCH"
 fi
 
 export COMMON_CFLAGS="-ffunction-sections -fdata-sections -fmerge-all-constants"
@@ -88,7 +99,7 @@ opt_size() {
     export CFLAGS="$SIZE_CFLAGS"
     export CXXFLAGS="$SIZE_CXXFLAGS"
     export CPPFLAGS="$TARGET_FLAGS"
-    # export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=MinSizeRel"
+    export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=MinSizeRel"
     export CMAKE_ARGS="-GNinja"
     if [[ "$CARCH" != "$ARCH" ]]; then
         export CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$CARCH"
@@ -100,7 +111,7 @@ opt_perf() {
     export CFLAGS="$PERF_CFLAGS"
     export CXXFLAGS="$PERF_CXXFLAGS"
     export CPPFLAGS="$TARGET_FLAGS"
-    # export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"
+    export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"
     export CMAKE_ARGS="-GNinja"
     if [[ "$CARCH" != "$ARCH" ]]; then
         export CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$CARCH"
@@ -142,6 +153,9 @@ case "$CARCH" in
     *)           MAX_LG_PAGE_SIZE=16 ;;
 esac
 
+LIBCXX_RUNTIMES="libcxx;libcxxabi"
+LIBCXX_UNWIND_ARGS="-DLIBCXXABI_USE_LLVM_UNWINDER=OFF"
+
 export TARGET="${CARCH}-alpine-linux-musl"
 
 case "$CARCH" in
@@ -154,7 +168,7 @@ export LIBUCONTEXT_MAKE_ARGS="ARCH=$CARCH"
 
 endian="little"
 case "$CARCH" in
-    s390x|powerpc|powerpc64)
+    s390x|ppc|ppc64)
         endian="big"
         ;;
 esac
@@ -178,6 +192,10 @@ export PERF_CXXFLAGS="$TARGET_FLAGS $COMMON_CXXFLAGS -isystem $INSTALL_DIR/inclu
 export COMP_LDFLAGS="$TARGET_FLAGS $COMMON_LDFLAGS -L$INSTALL_DIR/lib"
 
 case "$CARCH" in
+    ppc64)
+        # https://github.com/rui314/mold/issues/1699
+        export COMP_LDFLAGS="-fuse-ld=lld $COMP_LDFLAGS"
+        ;;
     *)
         export COMP_LDFLAGS="-fuse-ld=mold $COMP_LDFLAGS"
         ;;
@@ -200,17 +218,26 @@ esac
 
 case "-$COMPILER-" in
     *-minsize-*)
+        export PERF_CFLAGS="$PERF_CFLAGS -O2"
+        export PERF_CXXFLAGS="$PERF_CXXFLAGS -O2"
         export SIZE_CFLAGS="$SIZE_CFLAGS -Os"
         export SIZE_CXXFLAGS="$SIZE_CXXFLAGS -Os"
+        ;;
+    *)
+        export PERF_CFLAGS="$PERF_CFLAGS -O3"
+        export PERF_CXXFLAGS="$PERF_CXXFLAGS -O3"
+        export SIZE_CFLAGS="$SIZE_CFLAGS -O2"
+        export SIZE_CXXFLAGS="$SIZE_CXXFLAGS -O2"
         ;;
 esac
 
 case "$COMPILER" in
     *-lto)
-        export SIZE_CFLAGS="$SIZE_CFLAGS -flto"
-        export SIZE_CXXFLAGS="$SIZE_CXXFLAGS -flto"
-        export PERF_CFLAGS="$PERF_CFLAGS -flto"
-        export PERF_CXXFLAGS="$PERF_CXXFLAGS -flto"
+        COMMON_DEBUG_FLAGS="-g1 -gno-column-info -gz=zstd"
+        export SIZE_CFLAGS="$SIZE_CFLAGS -flto $COMMON_DEBUG_FLAGS"
+        export SIZE_CXXFLAGS="$SIZE_CXXFLAGS -flto $COMMON_DEBUG_FLAGS"
+        export PERF_CFLAGS="$PERF_CFLAGS -flto $COMMON_DEBUG_FLAGS"
+        export PERF_CXXFLAGS="$PERF_CXXFLAGS -flto $COMMON_DEBUG_FLAGS"
         export COMP_LDFLAGS="$COMP_LDFLAGS -flto"
         ;;
     gcc*)
@@ -244,6 +271,34 @@ NINJA_PARALLEL="ninja -j$CORES -l$CORES"
 
 cd "$WORKROOT"
 mkdir -p "$WORKSUBDIR"
+
+if use_lib llvm; then
+    opt_size
+    cd "$WORKDIR"
+    tar xf ${WORKROOT}/${LLVM_TARBALL}
+    cd llvm-project-${LLVM_VERSION}.src/runtimes
+    mkdir build
+    cd build
+    cmake .. -DLLVM_ENABLE_RUNTIMES="$LIBCXX_RUNTIMES" \
+             $LIBCXX_UNWIND_ARGS \
+             -DLIBCXX_ENABLE_SHARED=OFF \
+             -DLIBCXXABI_ENABLE_SHARED=OFF \
+             -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON \
+             -DLIBCXX_HARDENING_MODE=none \
+             -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
+             -DLIBCXX_INCLUDE_TESTS=OFF \
+             -DLIBCXX_HAS_MUSL_LIBC=ON \
+             -DCMAKE_AR=/usr/bin/llvm${LLVM_MAJOR}-ar \
+             -DCMAKE_RANLIB=/usr/bin/llvm${LLVM_MAJOR}-ranlib \
+             -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" ${CMAKE_ARGS}
+    $NINJA_PARALLEL
+    ninja install
+
+    # These affect the remaining libraries
+    LIBCXX_CXXFLAGS="-stdlib=libc++ -nostdinc++ -isystem $INSTALL_DIR/include/c++/v1"
+    export SIZE_CXXFLAGS="$SIZE_CXXFLAGS $LIBCXX_CXXFLAGS"
+    export PERF_CXXFLAGS="$PERF_CXXFLAGS $LIBCXX_CXXFLAGS"
+fi
 
 if use_lib libucontext; then
     opt_size
@@ -285,6 +340,20 @@ if use_lib utfcpp; then
     ninja install
 fi
 
+if use_lib hhdate; then
+    opt_size
+    cd "$WORKDIR"
+    tar xf ${WORKROOT}/${DATE_TARBALL}
+    cd date-${DATE_VERSION}
+    mkdir build
+    cd build
+    cmake .. -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
+             -DBUILD_TZ_LIB=OFF -DENABLE_DATE_TESTING=OFF \
+             ${CMAKE_ARGS}
+    $NINJA_PARALLEL
+    ninja install
+fi
+
 if use_lib boost; then
     opt_size
     cd "$WORKDIR"
@@ -308,7 +377,7 @@ if use_lib jemalloc; then
     cd jemalloc-${JEMALLOC_VERSION}
     # fetch.sh https://gitlab.alpinelinux.org/alpine/aports/-/raw/abc0b4170e42e2a7d835e4490ecbae49e6f3d137/main/jemalloc/musl-exception-specification-errors.patch - | patch -p1
     # fetch.sh https://gitlab.alpinelinux.org/alpine/aports/-/raw/abc0b4170e42e2a7d835e4490ecbae49e6f3d137/main/jemalloc/pkgconf.patch - | patch -p1
-    fetch.sh https://github.com/jemalloc/jemalloc/commit/1a15fe33a48c52bfe26ea83e49f0d317a47da3ea.diff - | patch -p1
+    # fetch.sh https://github.com/jemalloc/jemalloc/commit/1a15fe33a48c52bfe26ea83e49f0d317a47da3ea.diff - | patch -p1
     ./autogen.sh ${TRIPLETS}
     mkdir build-minimal
     cd build-minimal
@@ -380,7 +449,7 @@ if use_lib fuse3; then
 fi
 
 if use_lib benchmark; then
-    opt_size
+    opt_perf
     cd "$WORKDIR"
     tar xf ${WORKROOT}/${BENCHMARK_TARBALL}
     cd benchmark-${BENCHMARK_VERSION}
@@ -440,40 +509,31 @@ if use_lib xz; then
 fi
 
 if use_lib zstd; then
+    # Do NOT use `opt_perf` here without benchmarking. While this has shown to
+    # improve *compression* performance, it did also degrade *decompression*
+    # performance.
     opt_size
     cd "$WORKDIR"
     tar xf ${WORKROOT}/${ZSTD_TARBALL}
     cd zstd-${ZSTD_VERSION}
-    patch -p1 <<'PATCH'
---- a/lib/compress/zstd_compress.c
-+++ b/lib/compress/zstd_compress.c
-@@ -1755,15 +1755,20 @@ size_t ZSTD_estimateCCtxSize_usingCCtxParams(const ZSTD_CCtx_params* params)
- {
-     ZSTD_compressionParameters const cParams =
-                 ZSTD_getCParamsFromCCtxParams(params, ZSTD_CONTENTSIZE_UNKNOWN, 0, ZSTD_cpm_noAttachDict);
-+    ldmParams_t ldmParams = params->ldmParams;
-     ZSTD_ParamSwitch_e const useRowMatchFinder = ZSTD_resolveRowMatchFinderMode(params->useRowMatchFinder,
-                                                                                &cParams);
- 
-     RETURN_ERROR_IF(params->nbWorkers > 0, GENERIC, "Estimate CCtx size is supported for single-threaded compression only.");
-+    if (ldmParams.enableLdm == ZSTD_ps_enable) {
-+        /* Adjust long distance matching parameters */
-+        ZSTD_ldm_adjustParameters(&ldmParams, &cParams);
-+    }
-     /* estimateCCtxSize is for one-shot compression. So no buffers should
-      * be needed. However, we still allocate two 0-sized buffers, which can
-      * take space under ASAN. */
-     return ZSTD_estimateCCtxSize_usingCCtxParams_internal(
--        &cParams, &params->ldmParams, 1, useRowMatchFinder, 0, 0, ZSTD_CONTENTSIZE_UNKNOWN, ZSTD_hasExtSeqProd(params), params->maxBlockSize);
-+        &cParams, &ldmParams, 1, useRowMatchFinder, 0, 0, ZSTD_CONTENTSIZE_UNKNOWN, ZSTD_hasExtSeqProd(params), params->maxBlockSize);
- }
- 
- size_t ZSTD_estimateCCtxSize_usingCParams(ZSTD_compressionParameters cParams)
-PATCH
+
+    # https://github.com/meta/zstd/issues/4590
+    fetch.sh https://github.com/meta/zstd/commit/81cf153bce7c0ab41aeef574a70e32eaea7a8ba7.diff - | patch -p1
+    # Fix unintended high memory usage (https://github.com/meta/zstd/commit/cef5a5611a3792cf9eaab5826f48e92c7c287f0a)
+    fetch.sh https://github.com/meta/zstd/commit/cef5a5611a3792cf9eaab5826f48e92c7c287f0a.diff - | patch -p1
+    # Fix potential out-of-bounds access in decompression dictionary hash set
+    # https://github.com/meta/zstd/commit/c6f91a41
+    fetch.sh https://github.com/meta/zstd/commit/c6f91a41.diff - | patch -p1
+
     mkdir meson-build
     cd meson-build
     meson setup ../build/meson --default-library=static --prefix="$INSTALL_DIR" $MESON_CROSS_FILE
-    meson configure -D bin_programs=false -D bin_contrib=false -D zlib=disabled -D lzma=disabled -D lz4=disabled
+    meson configure -D bin_programs=false \
+                    -D bin_contrib=false \
+                    -D zlib=disabled \
+                    -D lzma=disabled \
+                    -D lz4=disabled \
+                    -D multi_thread=disabled
     meson setup --reconfigure ../build/meson
     $NINJA_PARALLEL
     ninja install
@@ -538,6 +598,26 @@ if use_lib libarchive; then
         rm -rf libarchive-${LIBARCHIVE_VERSION}
         tar xf ${WORKROOT}/${LIBARCHIVE_TARBALL}
         cd libarchive-${LIBARCHIVE_VERSION}
+
+        # Disable per-entry umask query. We never change this during extraction,
+        # and this causes a *massive* 50% performance regression when extracting
+        # to disk.
+        patch -p1 <<'PATCH'
+diff --git a/libarchive/archive_write_disk_posix.c b/libarchive/archive_write_disk_posix.c
+index e62da665..e4ff57be 100644
+--- a/libarchive/archive_write_disk_posix.c
++++ b/libarchive/archive_write_disk_posix.c
+@@ -648,7 +648,7 @@ _archive_write_disk_header(struct archive *_a, struct archive_entry *entry)
+ 	 * user edits their umask during the extraction for some
+ 	 * reason.
+ 	 */
+-	a->user_umask = __archive_get_umask();
++	// a->user_umask = __archive_get_umask();
+ 
+ 	/* Figure out what we need to do for this entry. */
+ 	a->todo = TODO_MODE_BASE;
+PATCH
+
         # TODO: once DwarFS supports ACLs / xattrs, we need to update this
         ./configure ${TRIPLETS} --prefix="$prefix" \
                     --without-iconv --without-xml2 --without-expat \
@@ -555,8 +635,10 @@ if use_lib file; then
     cd "$WORKDIR"
     tar xf ${WORKROOT}/${FILE_TARBALL}
     cd file-${FILE_VERSION}
-    ./configure ${TRIPLETS} --prefix="$INSTALL_DIR" --enable-static=yes --enable-shared=no
-    $MAKE_PARALLEL
+    ./configure ${TRIPLETS} --prefix="$INSTALL_DIR" --enable-static=yes --enable-shared=no \
+                LDFLAGS="-fuse-ld=lld -static -static-libgcc"
+    $MAKE_PARALLEL FILE_COMPILE="${TARGET_EMULATOR} $WORKDIR/file-${FILE_VERSION}/src/file" \
+                   LDFLAGS="-fuse-ld=lld -all-static -static-libgcc"
     make install
 fi
 

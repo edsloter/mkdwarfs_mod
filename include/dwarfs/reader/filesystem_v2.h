@@ -44,11 +44,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include <dwarfs/device_number.h>
 #include <dwarfs/file_extents_iterable.h>
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_view.h>
+#include <dwarfs/filesystem_digests.h>
 #include <dwarfs/fstypes.h>
 #include <dwarfs/reader/block_range.h>
+#include <dwarfs/reader/duplication_info.h>
 #include <dwarfs/reader/fsinfo_features.h>
 #include <dwarfs/reader/metadata_types.h>
 #include <dwarfs/types.h>
@@ -76,6 +79,36 @@ struct getattr_options;
 struct iovec_read_buf;
 
 enum class filesystem_check_level { CHECKSUM, INTEGRITY, FULL };
+
+struct filesystem_check_result {
+  enum class result_type {
+    unknown,
+    passed,
+    checksum_failed,
+    integrity_failed,
+    decompression_failed,
+    duplicate_section,
+    metadata_consistency_failed,
+    unexpected_error,
+  };
+
+  friend std::string to_string(result_type value);
+
+  struct section_info {
+    std::uint64_t offset{0};
+    std::uint64_t length{0};
+    std::optional<std::uint32_t> number{};
+    section_type type{};
+    compression_type compression{};
+    result_type check_result{result_type::unknown};
+  };
+
+  bool passed() const;
+
+  std::vector<section_info> section_results;
+  std::vector<result_type> failure_types;
+  int error_count{0};
+};
 
 namespace internal {
 
@@ -151,6 +184,19 @@ class filesystem_v2_lite {
 
   file_stat getattr(inode_view entry, getattr_options const& opts) const {
     return lite_->getattr(std::move(entry), opts);
+  }
+
+  duplication_info
+  get_duplication_info(inode_view iv, std::error_code& ec) const {
+    return lite_->get_duplication_info(std::move(iv), ec);
+  }
+
+  duplication_info get_duplication_info(inode_view iv) const {
+    return lite_->get_duplication_info(std::move(iv));
+  }
+
+  device_number get_device(inode_view iv, std::error_code& ec) const {
+    return lite_->get_device(std::move(iv), ec);
   }
 
   bool access(inode_view entry, int mode, file_stat::uid_type uid,
@@ -321,6 +367,9 @@ class filesystem_v2_lite {
 
   size_t block_size() const { return lite_->block_size(); }
 
+  file_off_t image_offset() const { return lite_->image_offset(); }
+  file_size_t image_size() const { return lite_->image_size(); }
+
   bool has_symlinks() const { return lite_->has_symlinks(); }
 
   bool has_sparse_files() const { return lite_->has_sparse_files(); }
@@ -387,6 +436,11 @@ class filesystem_v2_lite {
     virtual file_stat getattr(inode_view entry) const = 0;
     virtual file_stat
     getattr(inode_view entry, getattr_options const& opts) const = 0;
+    virtual duplication_info
+    get_duplication_info(inode_view iv, std::error_code& ec) const = 0;
+    virtual duplication_info get_duplication_info(inode_view iv) const = 0;
+    virtual device_number
+    get_device(inode_view entry, std::error_code& ec) const = 0;
     virtual bool access(inode_view entry, int mode, file_stat::uid_type uid,
                         file_stat::gid_type gid) const = 0;
     virtual void access(inode_view entry, int mode, file_stat::uid_type uid,
@@ -449,6 +503,8 @@ class filesystem_v2_lite {
     virtual void set_cache_tidy_config(cache_tidy_config const& cfg) = 0;
     virtual size_t num_blocks() const = 0;
     virtual size_t block_size() const = 0;
+    virtual file_off_t image_offset() const = 0;
+    virtual file_size_t image_size() const = 0;
     virtual bool has_symlinks() const = 0;
     virtual bool has_sparse_files() const = 0;
     virtual nlohmann::json get_inode_info(inode_view entry) const = 0;
@@ -510,7 +566,8 @@ class filesystem_v2 final : public filesystem_v2_lite {
   static std::optional<file_extents_iterable>
   header(logger& lgr, file_view const& mm, file_off_t image_offset);
 
-  int check(filesystem_check_level level, size_t num_threads = 0) const;
+  filesystem_check_result
+  check(filesystem_check_level level, size_t num_threads = 0) const;
 
   void dump(std::ostream& os, fsinfo_options const& opts) const;
   std::string dump(fsinfo_options const& opts) const;
@@ -531,9 +588,15 @@ class filesystem_v2 final : public filesystem_v2_lite {
   std::future<block_range>
   read_raw_block_data(size_t block_no, size_t offset, size_t size) const;
 
+  bool has_superblock() const;
+  std::uint64_t image_size_alignment() const;
+  filesystem_digests digests() const;
+  std::string filesystem_label() const;
+  std::optional<std::string> filesystem_uuid() const;
+
   class impl : public impl_lite {
    public:
-    virtual int
+    virtual filesystem_check_result
     check(filesystem_check_level level, size_t num_threads) const = 0;
     virtual void dump(std::ostream& os, fsinfo_options const& opts) const = 0;
     virtual std::string dump(fsinfo_options const& opts) const = 0;
@@ -551,6 +614,11 @@ class filesystem_v2 final : public filesystem_v2_lite {
     thawed_fs_options() const = 0;
     virtual std::future<block_range>
     read_raw_block_data(size_t block, size_t offset, size_t size) const = 0;
+    virtual bool has_superblock() const = 0;
+    virtual std::uint64_t image_size_alignment() const = 0;
+    virtual filesystem_digests digests() const = 0;
+    virtual std::string filesystem_label() const = 0;
+    virtual std::optional<std::string> filesystem_uuid() const = 0;
   };
 
  private:

@@ -29,10 +29,12 @@ add_library(
 
   src/byte_buffer.cpp
   src/checksum.cpp
+  src/compression.cpp
   src/compression_registry.cpp
   src/conv.cpp
   src/detail/file_extent_info.cpp
   src/detail/scoped_env.cpp
+  src/device_number.cpp
   src/error.cpp
   src/extent_kind.cpp
   src/file_access_generic.cpp
@@ -42,6 +44,7 @@ add_library(
   src/file_segments_iterable.cpp
   src/file_stat.cpp
   src/file_util.cpp
+  src/fs_source_os.cpp
   src/fstypes.cpp
   src/glob_matcher.cpp
   src/history.cpp
@@ -50,10 +53,13 @@ add_library(
   src/malloc_byte_buffer.cpp
   src/mapped_byte_buffer.cpp
   src/option_map.cpp
+  src/os_access.cpp
   src/os_access_generic.cpp
   src/pcm_sample_transformer.cpp
   $<IF:$<BOOL:${ENABLE_PERFMON}>,src/performance_monitor.cpp,>
   src/scoped_output_capture.cpp
+  src/semver.cpp
+  src/superblock_editor.cpp
   src/terminal_ansi.cpp
   src/thread_pool.cpp
   src/util.cpp
@@ -61,6 +67,7 @@ add_library(
   src/xattr.cpp
 
   src/internal/activity_barrier.cpp
+  src/internal/directory_walker.cpp
   $<$<BOOL:${ENABLE_STACKTRACE}>:src/internal/event_tracer.cpp>
   src/internal/features.cpp
   src/internal/file_status_conv.cpp
@@ -75,8 +82,10 @@ add_library(
   src/internal/metadata_utils.cpp
   src/internal/mmap_file_view.cpp
   src/internal/option_parser.cpp
+  src/internal/ordered_preparation_queue.cpp
   src/internal/os_access_generic_data.cpp
   src/internal/read_file_view.cpp
+  src/internal/sparse_chunk_codec.cpp
   src/internal/string_table.cpp
   src/internal/thread_util.cpp
   src/internal/unicode_case_folding.cpp
@@ -118,6 +127,8 @@ add_library(
 
   src/reader/block_cache_options.cpp
   src/reader/block_range.cpp
+  src/reader/compute_file_hashes.cpp
+  src/reader/compute_fs_digests.cpp
   src/reader/detail/file_reader.cpp
   src/reader/filesystem_options.cpp
   src/reader/filesystem_v2.cpp
@@ -137,6 +148,37 @@ add_library(
   src/reader/internal/time_resolution_handler.cpp
 )
 
+if(EMBED_MAGIC_MGC)
+  find_program(_PYTHON_EXE NAMES python3 python)
+
+  if(NOT _PYTHON_EXE)
+    find_package(Python3 REQUIRED)
+    set(_PYTHON_EXE "${Python3_EXECUTABLE}")
+  endif()
+
+  set(_magic_database_cpp "${CMAKE_CURRENT_BINARY_DIR}/magic_database.cpp")
+
+  add_custom_command(
+    OUTPUT "${_magic_database_cpp}"
+
+    COMMAND
+      "${CMAKE_COMMAND}"
+        "-DXZ_EXECUTABLE=${XZ_EXECUTABLE}"
+        "-DPYTHON_EXECUTABLE=${_PYTHON_EXE}"
+        "-DDWARFS_MAGIC_MGC=${DWARFS_MAGIC_MGC}"
+        "-DEMBED_BLOB=${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_blob.py"
+        "-DOUTPUT_FILE=${_magic_database_cpp}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_magic_database.cmake"
+
+    DEPENDS
+      "${DWARFS_MAGIC_MGC}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_blob.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_magic_database.cmake"
+
+    VERBATIM
+  )
+endif()
+
 add_library(
   dwarfs_writer
 
@@ -153,6 +195,7 @@ add_library(
   src/writer/inode_fragments.cpp
   src/writer/metadata_options.cpp
   src/writer/rule_based_entry_filter.cpp
+  src/writer/input_entry_reader.cpp
   src/writer/scanner.cpp
   src/writer/segmenter.cpp
   src/writer/segmenter_factory.cpp
@@ -182,6 +225,7 @@ add_library(
   src/writer/internal/similarity.cpp
   src/writer/internal/similarity_ordering.cpp
   src/writer/internal/single_inode_fragment_view.cpp
+  src/writer/internal/sort_index.cpp
   src/writer/internal/time_resolution_converter.cpp
   src/writer/internal/unique_inode_id.cpp
 
@@ -191,7 +235,8 @@ add_library(
   src/writer/categorizer/incompressible_categorizer.cpp
   src/writer/categorizer/pcmaudio_categorizer.cpp
 
-  # $<$<BOOL:${LIBMAGIC_FOUND}>:src/writer/categorizer/libmagic_categorizer.cpp>
+  $<$<BOOL:${LIBMAGIC_FOUND}>:src/writer/categorizer/libmagic_categorizer.cpp>
+  $<$<BOOL:${EMBED_MAGIC_MGC}>:${CMAKE_CURRENT_BINARY_DIR}/magic_database.cpp>
 )
 
 add_library(
@@ -281,6 +326,9 @@ target_link_libraries(dwarfs_writer PRIVATE zstd::preferred PkgConfig::XXHASH)
 target_link_libraries(dwarfs_extractor PUBLIC dwarfs_reader)
 target_link_libraries(dwarfs_rewrite PUBLIC dwarfs_reader dwarfs_writer)
 
+target_link_libraries(dwarfs_common PRIVATE dwarfs_blake3)
+target_sources(dwarfs_common PRIVATE ${DWARFS_BLAKE3_OBJECTS})
+
 if(ZSTD_SUPPORTS_ESTIMATE_SIZE_BY_CCTX_PARAMS)
   set_source_files_properties(
     src/compression/zstd.cpp
@@ -297,6 +345,14 @@ target_compile_definitions(
   DWARFS_SYSTEM_ID="${CMAKE_SYSTEM_NAME} [${CMAKE_SYSTEM_PROCESSOR}]"
   DWARFS_COMPILER_ID="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
 )
+
+if(EMBED_MAGIC_MGC)
+  target_compile_definitions(dwarfs_writer PRIVATE DWARFS_HAS_MAGIC_DATABASE=1)
+endif()
+
+if(WITH_FUZZ)
+  target_compile_definitions(dwarfs_common PRIVATE DWARFS_WITH_FUZZ)
+endif()
 
 if(ENABLE_RICEPP)
   target_link_libraries(dwarfs_common PRIVATE ${RICEPP_OBJECT_TARGETS})
@@ -320,6 +376,10 @@ endif()
 
 if(LIBBROTLIDEC_FOUND AND LIBBROTLIENC_FOUND)
   target_link_libraries(dwarfs_common PRIVATE PkgConfig::LIBBROTLIDEC PkgConfig::LIBBROTLIENC)
+endif()
+
+if(LIBMAGIC_FOUND)
+  target_link_libraries(dwarfs_writer PRIVATE PkgConfig::LIBMAGIC)
 endif()
 
 if(ENABLE_STACKTRACE)
@@ -409,6 +469,7 @@ if(NOT STATIC_BUILD_DO_NOT_USE)
   set(LIBDWARFS_INSTALL_TARGETS ${LIBDWARFS_TARGETS})
   if(NOT BUILD_SHARED_LIBS)
     list(APPEND LIBDWARFS_INSTALL_TARGETS
+      dwarfs_blake3
       dwarfs_internal
       ${LIBDWARFS_OBJECT_TARGETS}
       ${RICEPP_OBJECT_TARGETS})

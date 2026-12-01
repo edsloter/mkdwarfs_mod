@@ -39,13 +39,7 @@
 
 namespace dwarfs::writer {
 
-// Checkpoint/resume configuration. When `dir` is set, Phase 1 scan results
-// are journaled there so an interrupted build can resume without re-reading
-// file data. Additionally, for global de-duplication, Phase 2 periodically
-// records a durable checkpoint (block map, writer state, dedup index offset)
-// so an interrupted build can resume without recompressing already-written
-// blocks. `inputs_hash`/`config_hash` identify the job; state is only reused
-// when both match.
+// Checkpoint/resume configuration...
 struct checkpoint_options {
   std::filesystem::path dir;
   bool resume{false};
@@ -53,22 +47,26 @@ struct checkpoint_options {
   uint64_t inputs_hash{0};
   uint64_t config_hash{0};
   uint64_t legacy_config_hash{0}; // includes argv[0], for older journals
-  // Enable periodic Phase 2 (block building) checkpoints. Requires global
-  // de-duplication so that category streams are processed sequentially.
   bool phase2{false};
-  // Number of input bytes between Phase 2 checkpoints.
   uint64_t phase2_interval_bytes{2ULL << 30};
 };
 
+enum class dereference_mode { none, symlinks, external_symlinks };
+
 struct scanner_options {
-  std::optional<std::string> file_hash_algorithm{"xxh3-128"};
+  dereference_mode dereference{dereference_mode::none};
+  bool hash_files{true};
   bool remove_empty_dirs{false};
   bool with_devices{false};
   bool with_specials{false};
   inode_options inode;
   std::optional<std::function<void(bool, entry_interface const&)>>
       debug_filter_function;
+  size_t num_walk_workers{1};
   size_t num_segmenter_workers{1};
+  // Zero workers prepares files synchronously.
+  size_t num_file_prep_workers{2};
+  size_t file_prep_queue_size{64};
   bool enable_history{true};
   std::optional<std::vector<std::string>> command_line_arguments;
   history_config history;

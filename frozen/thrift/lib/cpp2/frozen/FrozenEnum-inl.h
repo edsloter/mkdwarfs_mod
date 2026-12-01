@@ -20,7 +20,8 @@ template <
         std::enable_if_t<std::is_enum_v<T>, std::underlying_type_t<T>>>
 struct EnumLayout : public PackedIntegerLayout<Underlying> {
   using Base = PackedIntegerLayout<Underlying>;
-  EnumLayout() : Base(typeid(T)) {}
+
+  EnumLayout() = default;
 
   FieldPosition maximize() { return Base::maximize(); }
 
@@ -38,9 +39,16 @@ struct EnumLayout : public PackedIntegerLayout<Underlying> {
     out = T(x);
   }
 
-  void print(std::ostream& os, int level) const override {
-    Base::print(os, level);
-    os << " as enum " << dwarfs::thrift_lite::demangle(this->type.name());
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    Base::print(os, options, level);
+    os << " as enum " << dwarfs::thrift_lite::type_name<T>;
   }
 
   using View = T;
@@ -57,5 +65,7 @@ struct EnumLayout : public PackedIntegerLayout<Underlying> {
 
 template <class T>
 struct Layout<T, std::enable_if_t<std::is_enum_v<T>>>
-    : public apache::thrift::frozen::detail::EnumLayout<T> {};
+    : public apache::thrift::frozen::detail::EnumLayout<T> {
+  static constexpr bool kCanReuseItemLayoutAfterFirstPass = true;
+};
 } // namespace apache::thrift::frozen

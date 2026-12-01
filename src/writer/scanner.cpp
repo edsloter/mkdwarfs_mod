@@ -25,31 +25,37 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <dwarfs/portability/jthread.h>
 #include <dwarfs/portability/unistd.h>
 
 #include <fmt/format.h>
 
 #include <range/v3/view/enumerate.hpp>
 
+#include <dwarfs/binary_literals.h>
 #include <dwarfs/compiler.h>
+#include <dwarfs/device_number.h>
 #include <dwarfs/error.h>
 #include <dwarfs/file_access.h>
 #include <dwarfs/history.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/match.h>
 #include <dwarfs/os_access.h>
+#include <dwarfs/scope_exit.h>
 #include <dwarfs/thread_pool.h>
 #include <dwarfs/util.h>
 #include <dwarfs/version.h>
@@ -62,9 +68,11 @@
 #include <dwarfs/writer/segmenter_factory.h>
 #include <dwarfs/writer/writer_progress.h>
 
-#include <dwarfs/writer/inode_fragments.h>
-
+#include <dwarfs/internal/directory_walker.h>
+#include <dwarfs/internal/ordered_preparation_queue.h>
+#include <dwarfs/internal/thread_util.h>
 #include <dwarfs/internal/worker_group.h>
+#include <dwarfs/writer/inode_fragments.h>
 #include <dwarfs/writer/internal/block_manager.h>
 #include <dwarfs/writer/internal/checkpoint_journal.h>
 #include <dwarfs/writer/internal/file_scanner.h>
@@ -75,6 +83,7 @@
 #include <dwarfs/writer/internal/inode_manager.h>
 #include <dwarfs/writer/internal/metadata_builder.h>
 #include <dwarfs/writer/internal/metadata_freezer.h>
+#include <dwarfs/writer/internal/physical_mapping.h>
 #include <dwarfs/writer/internal/progress.h>
 #include <dwarfs/writer/internal/provisional_entry.h>
 
@@ -83,9 +92,144 @@ namespace dwarfs::writer {
 namespace internal {
 
 using namespace dwarfs::internal;
+using namespace dwarfs::binary_literals;
 using namespace std::chrono_literals;
 
 namespace {
+
+// Similar to rsync's --copy-unsafe-links lexical classification.
+// The boundary is the current imported physical directory.
+bool unsafe_symlink(std::filesystem::path const& target,
+                    std::filesystem::path const& link_parent,
+                    std::filesystem::path const& boundary) {
+  if (target.empty() || target.has_root_path()) {
+    return true;
+  }
+
+  auto const relative = link_parent.lexically_relative(boundary);
+
+  if (relative.empty() || relative.is_absolute()) {
+    return true;
+  }
+
+  std::size_t depth = 0;
+
+  for (auto const& part : relative) {
+    if (part == "..") {
+      return true;
+    }
+    if (part != "." && !part.empty()) {
+      ++depth;
+    }
+  }
+
+  bool seen_non_parent = false;
+
+  for (auto const& part : target) {
+    if (part == "..") {
+      if (seen_non_parent || depth == 0) {
+        return true;
+      }
+      --depth;
+    } else if (part != "." && !part.empty()) {
+      seen_non_parent = true;
+      ++depth;
+    }
+  }
+
+  return false;
+}
+
+struct directory_ancestry {
+  directory_ancestry(file_stat::dev_type dev, file_stat::ino_type ino,
+                     std::shared_ptr<directory_ancestry const> parent)
+      : dev{dev}
+      , ino{ino}
+      , parent{std::move(parent)} {}
+
+  file_stat::dev_type dev;
+  file_stat::ino_type ino;
+  std::shared_ptr<directory_ancestry const> parent;
+};
+
+bool is_ancestor(file_stat const& st,
+                 std::shared_ptr<directory_ancestry const> ancestor) {
+  for (; ancestor; ancestor = ancestor->parent) {
+    if (ancestor->dev == st.dev() && ancestor->ino == st.ino()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct scan_context {
+  entry_id parent;
+  std::size_t physical_mapping;
+  // The boundary is inherited by ordinary descendants, only dereferenced
+  // directory symlinks establish a new boundary.
+  std::shared_ptr<std::filesystem::path const> boundary;
+  std::shared_ptr<directory_ancestry const> ancestors;
+};
+
+class cancellable_latch {
+ public:
+  explicit cancellable_latch(std::ptrdiff_t n)
+      : count_{n} {}
+
+  void count_down() {
+    std::lock_guard lock(mx_);
+    if (--count_ == 0) {
+      cv_.notify_all();
+    }
+  }
+
+  bool wait() {
+    std::unique_lock lock(mx_);
+    cv_.wait(lock, [this] { return count_ == 0 || cancelled_; });
+    return count_ == 0;
+  }
+
+  void cancel() {
+    {
+      std::lock_guard lock(mx_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mx_;
+  std::condition_variable cv_;
+  std::ptrdiff_t count_;
+  bool cancelled_{false};
+};
+
+constexpr file_size_t kFilePrepPrefetchBytes = 64_MiB;
+
+void prefetch_fragments(file_view const& mm, inode_handle ino,
+                        fragment_category category) {
+  if (!mm.supports_raw_bytes()) {
+    return;
+  }
+
+  file_size_t remaining = kFilePrepPrefetchBytes;
+  file_off_t offset = 0;
+
+  for (auto const frag : ino.fragments_view()) {
+    if (remaining == 0) {
+      break;
+    }
+
+    if (frag.category() == category) {
+      auto const length = std::min(frag.size(), remaining);
+      std::error_code ec;
+      mm.advise(io_advice::willneed, {offset, length}, ec);
+      remaining -= length;
+    }
+
+    offset += frag.size();
+  }
+}
 
 constexpr std::string_view kEnvVarDumpFilesRaw{"DWARFS_DUMP_FILES_RAW"};
 constexpr std::string_view kEnvVarDumpFilesFinal{"DWARFS_DUMP_FILES_FINAL"};
@@ -140,6 +284,52 @@ class visitor_base : public entry_handle_visitor {
   void visit(other_handle) override {}
 };
 
+class hardlink_handler {
+ public:
+  explicit hardlink_handler(uint32_t& inode_num)
+      : inode_num_{inode_num} {}
+
+  uint32_t get_inode_num(entry_handle p, bool* is_new = nullptr) {
+    if (is_new) {
+      *is_new = true;
+    }
+
+    if (p.num_hard_links() <= 1) {
+      return inode_num_++;
+    }
+
+    return p.get_inode_identity() |
+           match{
+               [this, is_new](unique_inode_id const& id) {
+                 return get_inode_num(hardlink_map_, id, is_new);
+               },
+               [this, is_new](scoped_inode_id const& id) {
+                 return get_inode_num(scoped_hardlink_map_, id, is_new);
+               },
+               [this](std::monostate) { return inode_num_++; },
+           };
+  }
+
+ private:
+  template <typename Map, typename Key>
+  uint32_t get_inode_num(Map& map, Key const& id, bool* is_new) {
+    if (auto it = map.find(id); it != map.end()) {
+      if (is_new) {
+        *is_new = false;
+      }
+      return it->second;
+    }
+
+    auto const inode_num = inode_num_++;
+    map.emplace(id, inode_num);
+    return inode_num;
+  }
+
+  uint32_t& inode_num_;
+  std::unordered_map<unique_inode_id, uint32_t> hardlink_map_;
+  std::unordered_map<scoped_inode_id, uint32_t> scoped_hardlink_map_;
+};
+
 class dir_set_inode_visitor : public visitor_base {
  public:
   explicit dir_set_inode_visitor(uint32_t& inode_num)
@@ -154,45 +344,48 @@ class dir_set_inode_visitor : public visitor_base {
 class link_set_inode_visitor : public visitor_base {
  public:
   explicit link_set_inode_visitor(uint32_t& inode_num)
-      : inode_num_(inode_num) {}
+      : hh_{inode_num} {}
 
-  void visit(link_handle p) override { p.set_inode_num(inode_num_++); }
+  void visit(link_handle p) override { p.set_inode_num(hh_.get_inode_num(p)); }
 
  private:
-  uint32_t& inode_num_;
+  hardlink_handler hh_;
 };
 
 class device_set_inode_visitor : public visitor_base {
  public:
   explicit device_set_inode_visitor(uint32_t& inode_num)
-      : inode_num_(inode_num) {}
+      : hh_{inode_num} {}
 
   void visit(device_handle p) override {
-    p.set_inode_num(inode_num_++);
-    dev_ids_.push_back(p.posix_device_id());
+    bool is_new{false};
+    p.set_inode_num(hh_.get_inode_num(p, &is_new));
+    if (is_new) {
+      dev_ids_.push_back(p.represented_device());
+    }
   }
 
-  std::vector<uint64_t>& device_ids() { return dev_ids_; }
+  std::vector<device_number>& device_ids() { return dev_ids_; }
 
  private:
-  std::vector<uint64_t> dev_ids_;
-  uint32_t& inode_num_;
+  std::vector<device_number> dev_ids_;
+  hardlink_handler hh_;
 };
 
 class pipe_set_inode_visitor : public visitor_base {
  public:
   explicit pipe_set_inode_visitor(uint32_t& inode_num)
-      : inode_num_(inode_num) {}
+      : hh_{inode_num} {}
 
-  void visit(other_handle p) override { p.set_inode_num(inode_num_++); }
+  void visit(other_handle p) override { p.set_inode_num(hh_.get_inode_num(p)); }
 
  private:
-  uint32_t& inode_num_;
+  hardlink_handler hh_;
 };
 
-class names_and_symlinks_visitor : public visitor_base {
+class save_symlinks_visitor : public visitor_base {
  public:
-  explicit names_and_symlinks_visitor(global_entry_data& data)
+  explicit save_symlinks_visitor(global_entry_data& data)
       : data_(data) {}
 
   void visit(link_handle p) override { data_.add_link(p.linkname()); }
@@ -232,6 +425,8 @@ class save_shared_files_visitor : public visitor_base {
                  "inconsistent file count");
     shared_files_.resize(inode_end - begin_shared_);
   }
+
+  bool has_any_shared_files() const { return !shared_files_.empty(); }
 
   void visit(file_handle p) override {
     if (auto ino = p.inode_num().value(); ino >= begin_shared_) {
@@ -275,6 +470,99 @@ std::string status_string(progress const& p, size_t width) {
   return label + path;
 }
 
+struct no_mutex {
+  void lock() {}
+  void unlock() {}
+};
+
+file_stat synthetic_root_stat() {
+  file_stat st;
+  st.set_dev(0);
+  st.set_ino(0);
+  st.set_nlink(1);
+  st.set_mode(posix_file_type::directory | 0755);
+#ifndef _WIN32
+  st.set_uid(::geteuid());
+  st.set_gid(::getegid());
+#else
+  st.set_uid(0);
+  st.set_gid(0);
+#endif
+  st.set_rdev(0);
+  st.set_size(0);
+  st.set_blksize(0);
+  st.set_blocks(0);
+  st.set_allocated_size(0);
+  st.set_atime(0);
+  st.set_mtime(0);
+  st.set_ctime(0);
+  return st;
+}
+
+std::optional<std::filesystem::path>
+inferred_root_metadata_path(std::span<scan_source const> sources) {
+  auto const& first = sources.front();
+
+  if (first.mode == scan_source_mode::contents) {
+    return first.path;
+  }
+
+  auto source_parent = [](std::filesystem::path const& path) {
+    auto const parent = path.lexically_normal().parent_path();
+    return parent.empty() ? std::filesystem::path{"."} : parent;
+  };
+
+  auto const parent = source_parent(first.path);
+  if (std::ranges::all_of(sources, [&](scan_source const& source) {
+        return source.mode == scan_source_mode::entry &&
+               source_parent(source.path) == parent;
+      })) {
+    return parent;
+  }
+
+  return std::nullopt;
+}
+
+file_stat make_synthetic_entry_stat(std::optional<file_stat::time_type> time) {
+  auto st = synthetic_root_stat();
+
+  if (time) {
+    st.set_atime(*time);
+    st.set_mtime(*time);
+    st.set_ctime(*time);
+  }
+
+  return st;
+}
+
+void apply_entry_attributes(file_stat& st,
+                            input_entry_attributes const& attributes) {
+  if (attributes.permissions) {
+    st.set_mode((st.mode() & ~07777) | *attributes.permissions);
+  }
+  if (attributes.uid) {
+    st.set_uid(*attributes.uid);
+  }
+  if (attributes.gid) {
+    st.set_gid(*attributes.gid);
+  }
+  if (attributes.atime) {
+    st.set_atimespec(*attributes.atime);
+  }
+  if (attributes.mtime) {
+    st.set_mtimespec(*attributes.mtime);
+  }
+  if (attributes.ctime) {
+    st.set_ctimespec(*attributes.ctime);
+  }
+}
+
+bool valid_list_path(std::filesystem::path const& path) {
+  return !path.empty() && !path.is_absolute() &&
+         std::ranges::none_of(path,
+                              [](auto const& part) { return part == ".."; });
+}
+
 } // namespace
 
 template <typename LoggerPolicy>
@@ -285,29 +573,152 @@ class scanner_ final : public scanner::impl {
 
   void add_filter(std::unique_ptr<entry_filter>&& filter) override;
 
-  void
-  scan(filesystem_writer& fs_writer, std::filesystem::path const& path,
-       writer_progress& wprog,
-       std::optional<std::span<std::filesystem::path const>> list,
-       std::shared_ptr<file_access const> fa,
-       std::function<void(library_dependencies&)> const& extra_deps) override;
+  void scan(filesystem_writer& fs_writer, scan_request const& request,
+            writer_progress& wprog) override;
 
  private:
-  entry_handle scan_tree(entry_storage& tree, std::filesystem::path const& path,
-                         progress& prog, file_scanner& fs);
+  struct inspected_entry {
+    file_stat stat;
+    std::optional<std::filesystem::path> physical_path;
+
+    internal::physical_mapping_type mapping(std::size_t inherited) const {
+      if (physical_path) {
+        return *physical_path;
+      }
+      return inherited;
+    }
+  };
+
+  inspected_entry
+  inspect(std::filesystem::path const& path, file_stat const* metadata,
+          std::filesystem::path const& boundary,
+          bool force_dereference = false) const;
+
+  void scan_tree(entry_storage& tree, std::filesystem::path const& path,
+                 dir_handle parent, std::size_t physical_mapping,
+                 std::filesystem::path const& boundary, bool check_collisions,
+                 progress& prog, file_scanner& fs);
+
+  dir_handle
+  scan_list(entry_storage& tree, scan_source const& source,
+            scan_request const& request, progress& prog, file_scanner& fs);
+
+  struct list_scan_state {
+    dir_handle root;
+    std::filesystem::path root_path;
+    std::unordered_map<std::string, dir_handle> directories;
+    std::unordered_map<std::string, std::filesystem::path> boundaries;
+    std::uint64_t next_inode{1};
+    std::uint32_t next_file_order{0};
+  };
+
+  struct list_entry_data {
+    file_stat stat;
+    internal::physical_mapping_type mapping;
+    std::optional<std::filesystem::path> physical_path{};
+    std::optional<std::string_view> symlink_target{};
+    bool synthetic{false};
+  };
+
+  dir_handle list_parent(list_scan_state& state,
+                         std::filesystem::path const& path, progress& prog);
+  list_entry_data
+  materialize_list_entry(entry_storage& tree, list_scan_state& state,
+                         input_entry const& entry, dir_handle parent,
+                         scan_source const& source);
+  void scan_list_hardlink(entry_storage& tree, list_scan_state& state,
+                          std::filesystem::path const& path, file_handle source,
+                          progress& prog, file_scanner& fs);
+  void scan_list_entry(entry_storage& tree, list_scan_state& state,
+                       input_entry const& entry, scan_source const& source,
+                       progress& prog, file_scanner& fs);
+
+  dir_handle create_root(entry_storage& tree, std::filesystem::path const& path,
+                         file_stat stat, scan_request const& request);
+
+  // Entry creation is independent of a physical file, if any.
+  // This is the function that mutates the entry_storage tree.
+  template <typename Lockable>
+  std::pair<entry_handle, bool>
+  create_entry(Lockable& mx_walk, entry_storage& tree,
+               std::filesystem::path const& path, dir_handle parent,
+               progress& prog, bool debug_filter = false,
+               file_stat const* metadata = nullptr,
+               internal::physical_mapping_type mapping = std::size_t{0},
+               bool check_collisions = false);
+
+  template <typename Lockable>
+  void process_entry(Lockable& mx_walk, entry_storage& tree, entry_handle pe,
+                     std::filesystem::path const& path, progress& prog,
+                     file_scanner& fs, bool debug_filter,
+                     std::optional<std::string_view> symlink_target = {},
+                     bool synthetic = false, bool track_hardlinks = false);
+
+  template <typename Lockable>
+  entry_handle
+  add_entry(Lockable& mx_walk, entry_storage& tree,
+            std::filesystem::path const& path, dir_handle parent,
+            progress& prog, file_scanner& fs, bool debug_filter = false,
+            file_stat const* metadata = nullptr,
+            internal::physical_mapping_type mapping = std::size_t{0},
+            bool check_collisions = false) {
+    auto [pe, created] =
+        create_entry(mx_walk, tree, path, parent, prog, debug_filter, metadata,
+                     std::move(mapping), check_collisions);
+
+    if (created) {
+      try {
+        process_entry(mx_walk, tree, pe, path, prog, fs, debug_filter);
+      } catch (std::system_error const& e) {
+        LOG_ERROR << fmt::format("error reading entry (path={}): {}",
+                                 path_to_utf8_string_sanitized(path),
+                                 exception_str(e));
+        ++prog.errors;
+        return {};
+      }
+    }
+
+    return pe;
+  }
 
   entry_handle
-  scan_list(entry_storage& tree, std::filesystem::path const& rootpath,
-            std::span<std::filesystem::path const> list, progress& prog,
-            file_scanner& fs);
-
-  entry_handle add_entry(entry_storage& tree, std::filesystem::path const& path,
-                         dir_handle parent, progress& prog, file_scanner& fs,
-                         bool debug_filter = false);
+  add_entry(entry_storage& tree, std::filesystem::path const& path,
+            dir_handle parent, progress& prog, file_scanner& fs,
+            bool debug_filter = false, std::size_t physical_mapping = 0) {
+    no_mutex mx;
+    return add_entry(mx, tree, path, parent, prog, fs, debug_filter, nullptr,
+                     physical_mapping);
+  }
 
   void dump_state(std::string_view env_var, std::string_view what,
                   std::shared_ptr<file_access const> const& fa,
                   std::function<void(std::ostream&)> const& dumper) const;
+
+  file_view
+  prepare_inode_for_category(inode_handle ino, fragment_category category,
+                             progress& prog) const;
+
+  file_stat get_root_stat(scan_request const& request) const;
+
+  std::filesystem::path
+  canonical_if_dereference(std::filesystem::path const& path) const {
+    return options_.dereference == dereference_mode::none ? path
+                                                          : os_.canonical(path);
+  }
+
+  static std::size_t
+  get_physical_mapping(entry_storage& tree, entry_handle const& pe,
+                       std::filesystem::path const& physical_path) {
+    // If the existing logical entry (pe) already maps to the same physical
+    // path, we can reuse its mapping. Otherwise, we create a new mapping
+    // without modifying pe.
+
+    if (pe.fs_path().lexically_normal() == physical_path.lexically_normal()) {
+      return tree.physical_mapping_id(pe.id());
+    }
+
+    return tree.add_physical_path_mapping(physical_path, pe.id());
+  }
 
   LOG_PROXY_DECL(LoggerPolicy);
   worker_group& wg_;
@@ -479,13 +890,19 @@ DWARFS_PUSH_WARNING
 DWARFS_GCC14_DISABLE_WARNING("-Wnrvo")
 
 template <typename LoggerPolicy>
-entry_handle
-scanner_<LoggerPolicy>::add_entry(entry_storage& tree,
-                                  std::filesystem::path const& path,
-                                  dir_handle parent, progress& prog,
-                                  file_scanner& fs, bool debug_filter) {
+template <typename Lockable>
+std::pair<entry_handle, bool>
+scanner_<LoggerPolicy>::create_entry(Lockable& mx_walk, entry_storage& tree,
+                                     std::filesystem::path const& path,
+                                     dir_handle parent, progress& prog,
+                                     bool debug_filter,
+                                     file_stat const* metadata,
+                                     internal::physical_mapping_type mapping,
+                                     bool check_collisions) {
   try {
-    auto ent = internal::provisional_entry(os_, path, parent);
+    internal::provisional_entry ent(
+        path, metadata ? *metadata : os_.symlink_info(path), parent,
+        std::move(mapping));
 
     if constexpr (!std::is_same_v<std::filesystem::path::value_type, char>) {
       try {
@@ -498,11 +915,13 @@ scanner_<LoggerPolicy>::add_entry(entry_storage& tree,
 
         prog.errors++;
 
+        std::unique_lock lock(mx_walk);
         if (!invalid_filenames_.emplace(path_to_utf8_string_sanitized(path))
                  .second) {
+          lock.unlock();
           LOG_ERROR << fmt::format(
               "cannot store \"{}\" as the name already exists", ent.name());
-          return {};
+          return {{}, false};
         }
       }
     }
@@ -511,7 +930,19 @@ scanner_<LoggerPolicy>::add_entry(entry_storage& tree,
       return f->filter(ent) == filter_action::remove;
     });
 
-    if (debug_filter) {
+    // A collision is determined by the image path. Colliding directories
+    // are merged, keeping the first directory's metadata. Look this up
+    // before reporting to the debug filter: an entry that collides is
+    // either dropped or merged into an entry that has already been
+    // reported, so it must not show up as a separate included entry.
+    entry_handle existing;
+
+    if (check_collisions && !exclude) {
+      existing = parent.find(path.filename());
+    }
+
+    if (debug_filter && !existing) {
+      std::lock_guard lock(mx_walk);
       (*options_.debug_filter_function)(exclude, ent);
     }
 
@@ -520,19 +951,19 @@ scanner_<LoggerPolicy>::add_entry(entry_storage& tree,
         LOG_DEBUG << "excluding " << ent.unix_dpath();
       }
 
-      return {};
+      return {{}, false};
     }
 
     switch (ent.type()) {
     case entry_type::E_DEVICE:
       if (!options_.with_devices) {
-        return {};
+        return {{}, false};
       }
       break;
 
     case entry_type::E_OTHER:
       if (!options_.with_specials) {
-        return {};
+        return {{}, false};
       }
       break;
 
@@ -540,77 +971,149 @@ scanner_<LoggerPolicy>::add_entry(entry_storage& tree,
       break;
     }
 
-    auto const size = ent.size();
-    auto pe = ent.commit(tree);
-
-    switch (pe.type()) {
-    case entry_type::E_DIR:
-      // prog.current.store(pe.get());
-      prog.dirs_found++;
-      if (!debug_filter) {
-        pe.scan(os_, prog);
-      }
-      break;
-
-    case entry_type::E_FILE:
-      assert(path == pe.fs_path());
-      assert(size == pe.size());
-
-      if (!debug_filter && size > 0 && os_.access(path, R_OK)) {
-        LOG_ERROR << "cannot access " << path_to_utf8_string_sanitized(path)
-                  << ", creating empty file";
-        pe.set_empty();
-        prog.errors++;
+    if (existing) {
+      if (existing.is_dir() && ent.is_directory()) {
+        LOG_WARN << "merging directory '" << ent.logical_path() << "' from '"
+                 << path_to_utf8_string_sanitized(path) << "' with '"
+                 << path_to_utf8_string_sanitized(existing.fs_path())
+                 << "' (keeping first directory metadata)";
+        return {existing, false};
       }
 
-      prog.files_found++;
-
-      if (!debug_filter) {
-        if (resume_) {
-          // Restoring from a Phase 1 checkpoint journal: allocate the packed
-          // file data without reading or hashing the file contents.
-          pe.as_file().create_data();
-        } else {
-          fs.scan(pe.as_file());
-        }
-      }
-      break;
-
-    case entry_type::E_LINK:
-      prog.symlinks_found++;
-      if (!debug_filter) {
-        pe.scan(os_, prog);
-      }
-      prog.symlinks_scanned++;
-      break;
-
-    case entry_type::E_DEVICE:
-    case entry_type::E_OTHER:
-      prog.specials_found++;
-      if (!debug_filter) {
-        pe.scan(os_, prog);
-      }
-      break;
-
-    default:
-      LOG_ERROR << "unsupported entry type: " << static_cast<int>(pe.type())
-                << " (" << path_to_utf8_string_sanitized(path) << ")";
-      prog.errors++;
-      break;
+      LOG_WARN << "duplicate entry '" << ent.logical_path() << "' from '"
+               << path_to_utf8_string_sanitized(path) << "' conflicts with '"
+               << path_to_utf8_string_sanitized(existing.fs_path())
+               << "' (keeping first entry)";
+      return {{}, false};
     }
 
-    return pe;
+    return {ent.commit(tree), true};
   } catch (std::system_error const& e) {
     LOG_ERROR << fmt::format("error reading entry (path={}): {}",
                              path_to_utf8_string_sanitized(path),
                              exception_str(e));
-    prog.errors++;
+    ++prog.errors;
   }
+  return {{}, false};
+}
 
-  return {};
+template <typename LoggerPolicy>
+template <typename Lockable>
+void scanner_<LoggerPolicy>::process_entry(
+    Lockable& mx_walk, entry_storage& tree, entry_handle pe,
+    std::filesystem::path const& path, progress& prog, file_scanner& fs,
+    bool debug_filter, std::optional<std::string_view> symlink_target,
+    bool synthetic, bool track_hardlinks) {
+  switch (pe.type()) {
+  case entry_type::E_DIR:
+    ++prog.dirs_found;
+    if (!debug_filter) {
+      if (synthetic) {
+        ++prog.dirs_scanned;
+      } else {
+        pe.scan(os_, prog);
+      }
+    }
+    break;
+
+  case entry_type::E_FILE:
+    ++prog.files_found;
+    if (!debug_filter) {
+      std::lock_guard lock(mx_walk);
+      if (resume_) {
+        pe.as_file().create_data();
+      } else {
+        fs.scan(pe.as_file(), track_hardlinks);
+      }
+    }
+    break;
+
+  case entry_type::E_LINK:
+    ++prog.symlinks_found;
+    if (!debug_filter) {
+      if (symlink_target) {
+        tree.set_link_target(pe.as_link().id(), std::string(*symlink_target),
+                             prog);
+      } else {
+        pe.scan(os_, prog);
+      }
+    }
+    ++prog.symlinks_scanned;
+    break;
+
+  case entry_type::E_DEVICE:
+  case entry_type::E_OTHER:
+    ++prog.specials_found;
+    if (!debug_filter && !synthetic) {
+      pe.scan(os_, prog);
+    }
+    break;
+
+  default:
+    LOG_ERROR << "unsupported entry type: " << static_cast<int>(pe.type())
+              << " (" << path_to_utf8_string_sanitized(path) << ")";
+    ++prog.errors;
+    break;
+  }
 }
 
 DWARFS_POP_WARNING
+
+template <typename LoggerPolicy>
+auto scanner_<LoggerPolicy>::inspect(std::filesystem::path const& path,
+                                     file_stat const* metadata,
+                                     std::filesystem::path const& boundary,
+                                     bool force_dereference) const
+    -> inspected_entry {
+  auto st = metadata ? *metadata : os_.symlink_info(path);
+
+  if (auto ec = st.error()) {
+    throw std::system_error(ec, path.string());
+  }
+
+  if (st.type() != posix_file_type::symlink ||
+      (options_.dereference == dereference_mode::none && !force_dereference)) {
+    return {std::move(st), std::nullopt};
+  }
+
+  // Resolve the parent independently of the logical tree: it may itself be
+  // a directory symlink, or a merged directory from a different source.
+  if (!force_dereference &&
+      options_.dereference == dereference_mode::external_symlinks &&
+      !unsafe_symlink(os_.read_symlink(path), os_.canonical(path.parent_path()),
+                      boundary)) {
+    return {std::move(st), std::nullopt};
+  }
+
+  std::error_code resolve_ec;
+  auto physical_path = os_.strict_canonical(path, resolve_ec);
+
+  if (resolve_ec) {
+    throw std::system_error(resolve_ec,
+                            fmt::format("cannot resolve symbolic link '{}'",
+                                        path_to_utf8_string_sanitized(path)));
+  }
+
+  auto referent = os_.symlink_info(physical_path);
+
+  if (auto ec = referent.error()) {
+    throw std::system_error(ec, physical_path.string());
+  }
+
+  // A fully resolved path can never be a symlink.
+  if (referent.type() == posix_file_type::symlink) {
+    throw std::system_error(
+        std::make_error_code(std::errc::resource_unavailable_try_again),
+        fmt::format("referent of symbolic link '{}' changed while scanning",
+                    path_to_utf8_string_sanitized(path)));
+  }
+
+  // Dereferencing must not synthesize hardlinks just because two symlinks
+  // happen to refer to the same source inode.
+  referent.set_nlink(1);
+
+  return {std::move(referent), std::move(physical_path)};
+}
 
 template <typename LoggerPolicy>
 void scanner_<LoggerPolicy>::dump_state(
@@ -638,182 +1141,532 @@ void scanner_<LoggerPolicy>::dump_state(
 }
 
 template <typename LoggerPolicy>
-entry_handle
-scanner_<LoggerPolicy>::scan_tree(entry_storage& tree,
-                                  std::filesystem::path const& path,
-                                  progress& prog, file_scanner& fs) {
-  auto root = internal::provisional_entry(os_, path).commit(tree);
-  bool const debug_filter = options_.debug_filter_function.has_value();
+file_view
+scanner_<LoggerPolicy>::prepare_inode_for_category(inode_handle ino,
+                                                   fragment_category category,
+                                                   progress& prog) const {
+  auto f = ino.any();
 
-  std::vector<entry_id> stack({root.id()});
-  std::filesystem::path name;
-  std::vector<entry_id> subdirs;
-  prog.dirs_found++;
+  if (options_.hollow_filesystem || f.size() == 0 || f.is_invalid()) {
+    return {};
+  }
 
-  while (!stack.empty()) {
-    auto parent = tree.handle(stack.back()).as_dir();
+  auto [mm, _, errors] = ino.mmap_any(os_);
 
-    DWARFS_CHECK(parent, "expected directory");
+  if (mm) {
+    prefetch_fragments(mm, ino, category);
+  } else {
+    for (auto const& [fp, e] : errors) {
+      LOG_ERROR << "failed to map file " << fp.path_as_string() << ": "
+                << exception_str(e) << ", creating empty inode";
+      ++prog.errors;
+    }
 
-    stack.pop_back();
-    auto ppath = parent.fs_path();
-
-    try {
-      auto d = os_.opendir(ppath);
-
-      while (d->read(name)) {
-        if (auto pe = add_entry(tree, name, parent, prog, fs, debug_filter)) {
-          if (pe.is_dir()) {
-            subdirs.push_back(pe.id());
-          }
-        }
+    for (auto const frag : ino.fragments_view()) {
+      if (frag.category() == category) {
+        --prog.fragments_found;
       }
-
-      stack.insert(stack.end(), subdirs.rbegin(), subdirs.rend());
-
-      subdirs.clear();
-
-      prog.dirs_scanned++;
-    } catch (std::system_error const& e) {
-      LOG_ERROR << "cannot read directory '"
-                << path_to_utf8_string_sanitized(ppath)
-                << "': " << exception_str(e);
-      prog.errors++;
     }
   }
 
-  return root;
+  return mm;
 }
 
 template <typename LoggerPolicy>
-entry_handle
-scanner_<LoggerPolicy>::scan_list(entry_storage& tree,
-                                  std::filesystem::path const& rootpath,
-                                  std::span<std::filesystem::path const> list,
-                                  progress& prog, file_scanner& fs) {
+void scanner_<LoggerPolicy>::scan_tree(
+    entry_storage& tree, std::filesystem::path const& path, dir_handle parent,
+    std::size_t physical_mapping, std::filesystem::path const& boundary,
+    bool check_collisions, progress& prog, file_scanner& fs) {
+  bool const debug_filter = options_.debug_filter_function.has_value();
+
+  directory_walker walker(os_, {.num_workers = options_.num_walk_workers,
+                                .max_pending_entries = 4096,
+                                .batch_size = 64,
+                                .collect_metadata = true});
+
+  std::shared_ptr<directory_ancestry const> root_ancestors;
+
+  if (options_.dereference != dereference_mode::none) {
+    auto const root_stat = os_.symlink_info(os_.canonical(path));
+
+    if (auto ec = root_stat.error()) {
+      throw std::system_error(ec, path.string());
+    }
+
+    root_ancestors = std::make_shared<directory_ancestry>(
+        root_stat.dev(), root_stat.ino(), nullptr);
+  }
+
+  no_mutex mx_scanner;
+  walker.run(
+      path,
+      scan_context{parent.id(), physical_mapping,
+                   std::make_shared<std::filesystem::path const>(boundary),
+                   std::move(root_ancestors)},
+      [&](walk_entry const& entry,
+          scan_context const& ctx) -> std::optional<scan_context> {
+        if (entry.metadata && !entry.metadata->has_value()) {
+          LOG_ERROR << fmt::format("error reading entry (path={}): {}",
+                                   path_to_utf8_string_sanitized(entry.path),
+                                   entry.metadata->error().message());
+          prog.errors++;
+          return std::nullopt;
+        }
+
+        try {
+          auto incoming = inspect(
+              entry.path, entry.metadata ? &entry.metadata->value() : nullptr,
+              *ctx.boundary);
+
+          if (options_.dereference != dereference_mode::none &&
+              incoming.stat.is_directory() &&
+              is_ancestor(incoming.stat, ctx.ancestors)) {
+            LOG_ERROR << "directory cycle at '"
+                      << path_to_utf8_string_sanitized(entry.path) << "'";
+            ++prog.errors;
+            return std::nullopt;
+          }
+
+          auto logical_parent = tree.handle(ctx.parent).as_dir();
+          auto pe = add_entry(mx_scanner, tree, entry.path, logical_parent,
+                              prog, fs, debug_filter, &incoming.stat,
+                              incoming.mapping(ctx.physical_mapping),
+                              check_collisions);
+
+          if (!pe || !pe.is_dir()) {
+            return std::nullopt;
+          }
+
+          auto mapping = ctx.physical_mapping;
+          auto boundary = ctx.boundary;
+
+          if (incoming.physical_path) {
+            // The incoming directory was reached through a dereferenced
+            // symlink, so the traversal needs a physical mapping for its
+            // children.
+            mapping = get_physical_mapping(tree, pe, *incoming.physical_path);
+            boundary = std::make_shared<std::filesystem::path const>(
+                std::move(*incoming.physical_path));
+          }
+
+          auto ancestors = ctx.ancestors;
+
+          if (options_.dereference != dereference_mode::none) {
+            ancestors = std::make_shared<directory_ancestry>(
+                incoming.stat.dev(), incoming.stat.ino(), ctx.ancestors);
+          }
+
+          return scan_context{pe.id(), mapping, std::move(boundary),
+                              std::move(ancestors)};
+        } catch (std::system_error const& e) {
+          LOG_ERROR << fmt::format("error following entry (path={}): {}",
+                                   path_to_utf8_string_sanitized(entry.path),
+                                   exception_str(e));
+          ++prog.errors;
+          return std::nullopt;
+        }
+      },
+      [&](std::filesystem::path const& dir, scan_context const&,
+          std::error_code error) {
+        if (error) {
+          LOG_ERROR << "cannot read directory '"
+                    << path_to_utf8_string_sanitized(dir)
+                    << "': " << error.message();
+          prog.errors++;
+        } else {
+          prog.dirs_scanned++;
+        }
+      });
+}
+
+template <typename LoggerPolicy>
+dir_handle
+scanner_<LoggerPolicy>::create_root(entry_storage& tree,
+                                    std::filesystem::path const& path,
+                                    file_stat stat,
+                                    scan_request const& request) {
+  if (request.root_metadata) {
+    stat = *request.root_metadata;
+  }
+
+  auto const& attrs = request.root_attributes;
+
+  if (attrs.mode) {
+    stat.set_mode((stat.mode() & ~07777) | *attrs.mode);
+  }
+
+  if (attrs.uid) {
+    stat.set_uid(*attrs.uid);
+  }
+
+  if (attrs.gid) {
+    stat.set_gid(*attrs.gid);
+  }
+
+  if (attrs.time) {
+    stat.set_atime(*attrs.time);
+    stat.set_mtime(*attrs.time);
+    stat.set_ctime(*attrs.time);
+  }
+
+  return internal::provisional_entry(path, stat).commit(tree).as_dir();
+}
+
+template <typename LoggerPolicy>
+dir_handle
+scanner_<LoggerPolicy>::list_parent(list_scan_state& state,
+                                    std::filesystem::path const& path,
+                                    progress& prog) {
+  auto const parent_path = path.parent_path();
+
+  if (parent_path.empty()) {
+    return state.root;
+  }
+
+  auto const key = parent_path.generic_string();
+
+  if (auto it = state.directories.find(key); it != state.directories.end()) {
+    return it->second;
+  }
+
+  auto parent = state.root;
+
+  for (auto const& component : parent_path) {
+    auto child = parent.find(component.string());
+
+    if (!child || !child.is_dir()) {
+      LOG_ERROR << "missing or non-directory parent of '"
+                << path_to_utf8_string_sanitized(path) << "'";
+      ++prog.errors;
+      return {};
+    }
+
+    parent = child.as_dir();
+  }
+
+  state.directories.emplace(key, parent);
+
+  return parent;
+}
+
+template <typename LoggerPolicy>
+auto scanner_<LoggerPolicy>::materialize_list_entry(entry_storage& tree,
+                                                    list_scan_state& state,
+                                                    input_entry const& entry,
+                                                    dir_handle parent,
+                                                    scan_source const& source)
+    -> list_entry_data {
+  auto const inherited = tree.physical_mapping_id(parent.id());
+  auto const boundary = [&] {
+    auto it = state.boundaries.find(parent.logical_path());
+    return it == state.boundaries.end() ? state.root_path : it->second;
+  }();
+
+  list_entry_data rv;
+
+  if (!entry.spec) {
+    if (!entry.source) {
+      DWARFS_THROW(runtime_error, "input entry has no source or specification");
+    }
+
+    auto esrc = inspect(*entry.source, nullptr, boundary);
+
+    rv.stat = std::move(esrc.stat);
+    rv.mapping = esrc.mapping(inherited);
+    rv.physical_path = std::move(esrc.physical_path);
+
+    return rv;
+  }
+
+  auto const& spec = *entry.spec;
+
+  if (auto const* file = std::get_if<input_entry_spec::file>(&spec.content)) {
+    auto fsrc = inspect(file->source, nullptr, boundary, true);
+
+    if (!fsrc.stat.is_regular_file()) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("source type mismatch for '{}'",
+                               path_to_utf8_string_sanitized(entry.path)));
+    }
+
+    auto& st = rv.stat;
+
+    st = std::move(fsrc.stat);
+    st.set_dev(0);
+    st.set_ino(state.next_inode++);
+    st.set_nlink(1);
+
+    apply_entry_attributes(st, spec.attributes);
+
+    auto const& physical = fsrc.physical_path.value_or(file->source);
+
+    rv.mapping = internal::hardlink_source_mapping{physical};
+
+    rv.physical_path = std::move(fsrc.physical_path);
+
+    return rv;
+  }
+
+  rv.stat = make_synthetic_entry_stat(source.synthetic_time);
+  rv.mapping = inherited;
+  rv.synthetic = true;
+
+  rv.stat.set_ino(state.next_inode++);
+
+  spec.content |
+      match{
+          [&rv](input_entry_spec::directory const&) {
+            rv.stat.set_mode(posix_file_type::directory | 0755);
+          },
+          [&rv](input_entry_spec::symlink const& link) {
+            rv.stat.set_mode(posix_file_type::symlink | 0777);
+            rv.stat.set_size(link.target.size());
+            rv.symlink_target = link.target;
+          },
+          [&rv](input_entry_spec::device const& device) {
+            rv.stat.set_mode(device.type | 0644);
+            rv.stat.set_rdev(device_number(device.major, device.minor));
+          },
+          [&rv](input_entry_spec::special const& special) {
+            rv.stat.set_mode(special.type | 0644);
+          },
+          [](input_entry_spec::file const&) {
+            DWARFS_THROW(runtime_error, "file cannot be synthetic");
+          },
+          [](input_entry_spec::hardlink const&) {
+            DWARFS_THROW(runtime_error,
+                         "hardlink cannot be materialized as a file");
+          },
+      };
+
+  apply_entry_attributes(rv.stat, spec.attributes);
+
+  return rv;
+}
+
+template <typename LoggerPolicy>
+void scanner_<LoggerPolicy>::scan_list_hardlink(
+    entry_storage& tree, list_scan_state& state,
+    std::filesystem::path const& path, file_handle source, progress& prog,
+    file_scanner& fs) {
+  if (!valid_list_path(path) || path == ".") {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("invalid hardlink path '{}'",
+                             path_to_utf8_string_sanitized(path)));
+  }
+
+  auto parent = list_parent(state, path, prog);
+
+  if (!parent) {
+    return;
+  }
+
+  if (parent.find(path.filename())) {
+    LOG_ERROR << "skipping duplicate entry '"
+              << path_to_utf8_string_sanitized(path) << "' in input list";
+    ++prog.errors;
+    return;
+  }
+
+  if (!fs.can_hardlink(source)) {
+    DWARFS_THROW(runtime_error, "hardlink target is not tracked for hardlinks");
+  }
+
+  auto const storage_path = state.root_path / path;
+  auto entry =
+      internal::provisional_entry(storage_path, parent, source).commit(tree);
+  no_mutex mx_scanner;
+
+  process_entry(mx_scanner, tree, entry, storage_path, prog, fs, false, {},
+                false, true);
+
+  entry.as_file().set_order_index(state.next_file_order++);
+}
+
+template <typename LoggerPolicy>
+void scanner_<LoggerPolicy>::scan_list_entry(entry_storage& tree,
+                                             list_scan_state& state,
+                                             input_entry const& entry,
+                                             scan_source const& source,
+                                             progress& prog, file_scanner& fs) {
+  auto const& path = entry.path;
+
+  try {
+    if (path == ".") {
+      LOG_ERROR << "root directory entry must precede all other entries";
+      ++prog.errors;
+      return;
+    }
+
+    if (!valid_list_path(path)) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("invalid input entry path '{}'",
+                               path_to_utf8_string_sanitized(path)));
+    }
+
+    if (entry.source && entry.spec) {
+      DWARFS_THROW(runtime_error,
+                   "input entry cannot have both source and specification");
+    }
+
+    if (entry.spec) {
+      if (auto const* hardlink =
+              std::get_if<input_entry_spec::hardlink>(&entry.spec->content)) {
+        auto target = tree.find_entry(state.root, hardlink->target);
+
+        if (!target || !target.is_file()) {
+          DWARFS_THROW(
+              runtime_error,
+              fmt::format("hardlink '{}' has no preceding file '{}'",
+                          path_to_utf8_string_sanitized(path),
+                          path_to_utf8_string_sanitized(hardlink->target)));
+        }
+
+        scan_list_hardlink(tree, state, path, target.as_file(), prog, fs);
+
+        return;
+      }
+    }
+
+    auto parent = list_parent(state, path, prog);
+
+    if (!parent) {
+      return;
+    }
+
+    if (parent.find(path.filename())) {
+      LOG_ERROR << "skipping duplicate entry '"
+                << path_to_utf8_string_sanitized(path) << "' in input list";
+      ++prog.errors;
+      return;
+    }
+
+    auto data = materialize_list_entry(tree, state, entry, parent, source);
+    auto const storage_path = state.root_path / path;
+    no_mutex mx_scanner;
+    auto [created, committed] =
+        create_entry(mx_scanner, tree, storage_path, parent, prog, false,
+                     &data.stat, std::move(data.mapping));
+
+    if (!committed) {
+      return;
+    }
+
+    auto const track_hardlinks =
+        entry.spec &&
+        std::holds_alternative<input_entry_spec::file>(entry.spec->content);
+
+    process_entry(mx_scanner, tree, created, storage_path, prog, fs, false,
+                  data.symlink_target, data.synthetic, track_hardlinks);
+
+    if (created.is_dir()) {
+      state.directories.emplace(path.generic_string(), created.as_dir());
+
+      if (entry.source) {
+        auto const it = state.boundaries.find(parent.logical_path());
+
+        state.boundaries.emplace(
+            created.logical_path(),
+            data.physical_path.value_or(
+                it == state.boundaries.end() ? state.root_path : it->second));
+
+        ++prog.dirs_scanned;
+      }
+    } else if (created.is_file()) {
+      created.as_file().set_order_index(state.next_file_order++);
+
+      if (entry.spec) {
+        if (auto const* file =
+                std::get_if<input_entry_spec::file>(&entry.spec->content)) {
+          for (auto const& alias : file->aliases) {
+            try {
+              scan_list_hardlink(tree, state, alias, created.as_file(), prog,
+                                 fs);
+            } catch (std::exception const& e) {
+              LOG_ERROR << "error processing hardlink '"
+                        << path_to_utf8_string_sanitized(alias)
+                        << "': " << exception_str(e);
+              ++prog.errors;
+            }
+          }
+        }
+      }
+    }
+  } catch (std::exception const& e) {
+    LOG_ERROR << "error processing input entry '"
+              << path_to_utf8_string_sanitized(path)
+              << "': " << exception_str(e);
+    ++prog.errors;
+  }
+}
+
+template <typename LoggerPolicy>
+dir_handle scanner_<LoggerPolicy>::scan_list(entry_storage& tree,
+                                             scan_source const& source,
+                                             scan_request const& request,
+                                             progress& prog, file_scanner& fs) {
   if (!filters_.empty()) {
     DWARFS_THROW(runtime_error, "cannot use filters with file lists");
   }
 
   auto ti = LOG_TIMED_INFO;
+  auto& reader = *source.input_entries;
+  auto error_updater = scope_exit{[&] { prog.errors += reader.error_count(); }};
+  auto first = reader.next();
+  bool const has_explicit_root = first && first->path == ".";
+  auto root_entry =
+      has_explicit_root ? std::move(first) : reader.implicit_root();
 
-  LOG_DEBUG << "creating root directory '"
-            << path_to_utf8_string_sanitized(rootpath) << "'";
+  if (has_explicit_root) {
+    first.reset();
+  }
 
-  auto root = internal::provisional_entry(os_, rootpath).commit(tree);
+  auto stat = make_synthetic_entry_stat(source.synthetic_time);
 
-  auto ensure_path = [this, &tree, &prog, &fs](
-                         std::filesystem::path const& path, entry_handle root) {
-    LOG_TRACE << "ensuring path '" << path_to_utf8_string_sanitized(path)
-              << "'";
+  if (root_entry) {
+    if (root_entry->spec &&
+        !std::holds_alternative<input_entry_spec::directory>(
+            root_entry->spec->content)) {
+      DWARFS_THROW(runtime_error, "input list root must be a directory");
+    }
 
-    for (auto const& component : path) {
-      LOG_TRACE << "checking '" << path_to_utf8_string_sanitized(component)
-                << "'";
-      if (auto d = root.as_dir()) {
-        if (auto e = d.find(component.string())) {
-          root = e;
-        } else {
-          LOG_DEBUG << "adding directory '"
-                    << path_to_utf8_string_sanitized(component) << "'";
-          root = add_entry(tree, d.fs_path() / component, d, prog, fs);
-          if (root && root.is_dir()) {
-            prog.dirs_scanned++;
-          } else {
-            DWARFS_THROW(runtime_error,
-                         fmt::format("invalid path '{}'",
-                                     path_to_utf8_string_sanitized(path)));
-          }
-        }
-      } else {
+    if (root_entry->source) {
+      auto const esrc = os_.canonical(*root_entry->source);
+      stat = os_.symlink_info(esrc);
+
+      if (auto ec = stat.error()) {
+        throw std::system_error(ec, esrc.string());
+      }
+
+      if (!stat.is_directory()) {
         DWARFS_THROW(runtime_error,
-                     fmt::format("invalid path '{}'",
-                                 path_to_utf8_string_sanitized(path)));
+                     "input list root source is not a directory");
       }
     }
 
-    return root;
-  };
-
-  std::unordered_map<std::string, dir_handle> dir_cache;
-  uint32_t file_order_index{0};
-
-  for (auto const& listpath : list) {
-    std::filesystem::path relpath;
-
-    if (listpath.has_root_directory()) {
-      if (!rootpath.has_root_directory()) {
-        std::string rootpath_str;
-        if (rootpath.empty()) {
-          rootpath_str = "empty";
-        } else {
-          rootpath_str = "'" + path_to_utf8_string_sanitized(rootpath) + "'";
-        }
-        DWARFS_THROW(runtime_error,
-                     fmt::format("absolute paths in input list require "
-                                 "absolute input path, but input path is {}",
-                                 rootpath_str));
-      }
-
-      auto mm = std::ranges::mismatch(listpath, rootpath);
-
-      if (mm.in2 == rootpath.end()) {
-        relpath = listpath.lexically_relative(rootpath);
-      } else {
-        LOG_ERROR << "ignoring path '"
-                  << path_to_utf8_string_sanitized(listpath)
-                  << "' not below input path '"
-                  << path_to_utf8_string_sanitized(rootpath) << "'";
-        continue;
-      }
-    } else {
-      relpath = listpath.lexically_normal();
+    if (root_entry->spec) {
+      apply_entry_attributes(stat, root_entry->spec->attributes);
     }
+  }
 
-    // Remove trailing slash(es) if present, fixes gh #370.
-    if (!relpath.has_filename()) {
-      relpath = relpath.parent_path();
-    }
+  auto const& rootpath = source.path;
+  auto root = create_root(tree, rootpath, std::move(stat), request);
 
-    auto parent = relpath.parent_path();
-    dir_handle pd{};
+  ++prog.dirs_found;
 
-    LOG_TRACE << "adding path '" << path_to_utf8_string_sanitized(relpath)
-              << "' (parent: " << parent
-              << ", root: " << path_to_utf8_string_sanitized(rootpath)
-              << ", orig: " << path_to_utf8_string_sanitized(listpath) << ")";
+  auto physical_root = canonical_if_dereference(rootpath);
 
-    if (auto it = dir_cache.find(parent.string()); it != dir_cache.end()) {
-      pd = it->second;
-    } else {
-      pd = ensure_path(parent, root).as_dir();
+  tree.add_physical_path_mapping(physical_root, root.id());
 
-      if (pd) {
-        dir_cache.emplace(parent.string(), pd);
-      } else {
-        DWARFS_THROW(runtime_error,
-                     fmt::format("invalid path '{}'",
-                                 path_to_utf8_string_sanitized(listpath)));
-      }
-    }
+  list_scan_state state{
+      .root = root, .root_path = rootpath, .directories = {}, .boundaries = {}};
+  state.boundaries.emplace(root.logical_path(), std::move(physical_root));
 
-    if (pd.find(relpath)) {
-      LOG_INFO << "skipping duplicate entry '"
-               << path_to_utf8_string_sanitized(relpath) << "' in input list";
-      continue;
-    }
+  auto entry = first ? std::move(first) : reader.next();
 
-    LOG_TRACE << "adding entry '"
-              << path_to_utf8_string_sanitized(rootpath / relpath) << "'";
-
-    if (auto pe = add_entry(tree, rootpath / relpath, pd, prog, fs)) {
-      if (pe.is_dir()) {
-        prog.dirs_scanned++;
-      } else if (pe.is_file()) {
-        auto fp = pe.as_file();
-        fp.set_order_index(file_order_index++);
-      }
-    }
+  while (entry) {
+    scan_list_entry(tree, state, *entry, source, prog, fs);
+    entry = reader.next();
   }
 
   ti << "scanned input list";
@@ -822,17 +1675,86 @@ scanner_<LoggerPolicy>::scan_list(entry_storage& tree,
 }
 
 template <typename LoggerPolicy>
-void scanner_<LoggerPolicy>::scan(
-    filesystem_writer& fs_writer, std::filesystem::path const& path,
-    writer_progress& wprog,
-    std::optional<std::span<std::filesystem::path const>> list,
-    std::shared_ptr<file_access const> fa,
-    std::function<void(library_dependencies&)> const& extra_deps) {
+file_stat
+scanner_<LoggerPolicy>::get_root_stat(scan_request const& request) const {
+  // Explicitly provided root metadata takes precedence.
+  if (request.root_metadata) {
+    return *request.root_metadata;
+  }
+
+  if (auto path = inferred_root_metadata_path(request.sources)) {
+    return os_.symlink_info(os_.canonical(*path));
+  }
+
+  auto st = synthetic_root_stat();
+
+  if (!request.root_attributes.time) {
+    std::optional<file_stat::timespec_type> latest;
+
+    for (auto const& source : request.sources) {
+      auto const source_stat = os_.symlink_info(source.path);
+
+      if (source_stat.error()) {
+        // Errors will be reported during scanning, just skip this here.
+        continue;
+      }
+
+      auto const mtime = source_stat.mtimespec();
+
+      if (!latest || mtime.sec > latest->sec ||
+          (mtime.sec == latest->sec && mtime.nsec > latest->nsec)) {
+        latest = mtime;
+      }
+    }
+
+    if (latest) {
+      st.set_atimespec(*latest);
+      st.set_mtimespec(*latest);
+      st.set_ctimespec(*latest);
+    }
+  }
+
+  return st;
+}
+
+template <typename LoggerPolicy>
+void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
+                                  scan_request const& request,
+                                  writer_progress& wprog) {
+  if (request.sources.empty()) {
+    DWARFS_THROW(runtime_error, "scanner requires at least one source");
+  }
+
+  bool const single_source = request.sources.size() == 1;
+  bool const list_mode =
+      static_cast<bool>(request.sources.front().input_entries);
+
+  if (!single_source && std::ranges::any_of(request.sources, [](auto const& s) {
+        return static_cast<bool>(s.input_entries);
+      })) {
+    DWARFS_THROW(runtime_error,
+                 "cannot combine input lists with multiple sources");
+  }
+
+  auto const& first = request.sources.front();
+
+  if (list_mode && first.mode != scan_source_mode::contents) {
+    DWARFS_THROW(runtime_error, "input lists require contents source mode");
+  }
+
+  auto const& path = first.path;
+  auto const& fa = request.fa;
+  auto const& extra_deps = request.extra_deps;
+
   auto& prog = wprog.get_internal();
   auto& fsw = fs_writer.get_internal();
 
   if (!options_.debug_filter_function) {
-    LOG_INFO << "scanning " << path;
+    if (single_source) {
+      LOG_INFO << "scanning " << path;
+    } else {
+      LOG_INFO << "scanning " << request.sources.size() << " sources";
+    }
   }
 
   prog.set_status_function(status_string);
@@ -897,37 +1819,135 @@ void scanner_<LoggerPolicy>::scan(
 
   auto tree = std::make_optional<entry_storage>(options_.metadata);
 
-  inode_manager im(LOG_GET_LOGGER, *tree, prog, path, options_.inode,
-                   list.has_value());
+  inode_manager im(LOG_GET_LOGGER, *tree, prog, options_.inode, list_mode);
   auto fs = std::make_optional<file_scanner>(
       LOG_GET_LOGGER, *tree, wg_, os_, im, prog,
       file_scanner::options{
-          .hash_algo = options_.file_hash_algorithm,
+          .hash_files = options_.hash_files,
           .debug_inode_create = os_.getenv(kEnvVarDumpFilesRaw) ||
                                 os_.getenv(kEnvVarDumpFilesFinal),
       });
 
-  auto root = list ? scan_list(*tree, path, *list, prog, *fs)
-                   : scan_tree(*tree, path, prog, *fs);
+  // Ensure that we wait for all background jobs even in case of exceptions
+  auto wait_for_scanning_jobs =
+      std::make_optional(scope_exit{[this] { wg_.wait(); }});
+
+  auto const first_root_path = [&] {
+    if (first.mode == scan_source_mode::contents) {
+      return first.path;
+    }
+    auto parent = first.path.parent_path();
+    return parent.empty() ? std::filesystem::path{"."} : parent;
+  }();
+
+  dir_handle root;
+
+  if (list_mode) {
+    root = scan_list(*tree, first, request, prog, *fs);
+  } else {
+    root = create_root(*tree, first_root_path, get_root_stat(request), request);
+    ++prog.dirs_found;
+
+    // A directory walker completes all entry callbacks for a source before
+    // returning, and all tree modifications relevant for traversal happen on
+    // this thread. Later sources thus cannot affect first-wins decisions,
+    // and so there is no need to wait for background jobs (hashing, inode
+    // scanning) between sources.
+
+    for (std::size_t source_index = 0; source_index < request.sources.size();
+         ++source_index) {
+      auto const& source = request.sources[source_index];
+      bool const check_collisions = source_index != 0;
+
+      if (source.mode == scan_source_mode::entry &&
+          !source.path.has_filename()) {
+        DWARFS_THROW(runtime_error, "named input sources must have a filename");
+      }
+
+      auto const physical_mapping_path = [&] {
+        if (source.mode == scan_source_mode::contents) {
+          return canonical_if_dereference(source.path);
+        }
+
+        auto parent = source.path.parent_path();
+        return parent.empty() ? std::filesystem::path{"."} : parent;
+      }();
+      auto const physical_mapping =
+          tree->add_physical_path_mapping(physical_mapping_path, root.id());
+      auto parent = root;
+      auto active_mapping = physical_mapping;
+      auto boundary = physical_mapping_path;
+
+      if (options_.dereference != dereference_mode::none) {
+        boundary = os_.canonical(physical_mapping_path);
+      }
+
+      if (source.mode == scan_source_mode::entry) {
+        std::optional<inspected_entry> incoming;
+
+        try {
+          incoming.emplace(inspect(source.path, nullptr, boundary));
+        } catch (std::system_error const& e) {
+          LOG_ERROR << fmt::format("error reading entry (path={}): {}",
+                                   path_to_utf8_string_sanitized(source.path),
+                                   exception_str(e));
+          ++prog.errors;
+          continue;
+        }
+
+        no_mutex mx_scanner;
+
+        auto entry = add_entry(
+            mx_scanner, *tree, source.path, root, prog, *fs,
+            options_.debug_filter_function.has_value(), &incoming->stat,
+            incoming->mapping(physical_mapping), check_collisions);
+
+        if (!entry || !entry.is_dir()) {
+          continue;
+        }
+
+        parent = entry.as_dir();
+
+        if (incoming->physical_path) {
+          active_mapping =
+              get_physical_mapping(*tree, entry, *incoming->physical_path);
+          boundary = *incoming->physical_path;
+        }
+      } else {
+        auto const path = canonical_if_dereference(source.path);
+
+        if (!os_.symlink_info(path).is_directory()) {
+          DWARFS_THROW(runtime_error,
+                       fmt::format("contents source '{}' is not a directory",
+                                   path_to_utf8_string_sanitized(source.path)));
+        }
+      }
+
+      scan_tree(*tree, source.path, parent, active_mapping, boundary,
+                check_collisions, prog, *fs);
+    }
+  }
 
   if (options_.debug_filter_function) {
+    // There shouldn't be any scanning jobs here, but still...
+    wait_for_scanning_jobs.reset();
     LOG_VERBOSE << "entry storage:\n" << tree->dump();
     return;
   }
 
-  if (options_.remove_empty_dirs) {
-    LOG_INFO << "removing empty directories...";
-    tree->remove_empty_dirs(prog);
-  }
-
   LOG_INFO << "waiting for background scanners...";
 
-  wg_.wait();
+  wait_for_scanning_jobs.reset();
 
   // stop progress briefly to avoid race while freezing entry storage
   prog.current.store(std::monostate{});
   prog.set_status_function_and_drain(
       [](progress const&, size_t) { return "freezing entries"; });
+
+  if (options_.remove_empty_dirs) {
+    LOG_INFO << "removing empty directories...";
+    tree->remove_empty_dirs(prog);
+  }
 
   LOG_VERBOSE << "entry storage (before freezing):\n" << tree->dump_entries();
 
@@ -960,7 +1980,7 @@ void scanner_<LoggerPolicy>::scan(
 
     LOG_INFO << "restoring file inodes from checkpoint...";
     set_status("restoring file inodes");
-    apply_phase1_journal(*tree, *journal_, list.has_value());
+    apply_phase1_journal(*tree, *journal_, list_mode);
     restore_progress(prog, journal_->progress);
 
     num_unique_files = static_cast<uint32_t>(journal_->unique_inode_count);
@@ -986,13 +2006,18 @@ void scanner_<LoggerPolicy>::scan(
   // the file vectors are populated
   if (!resume_ && im.has_invalid_inodes()) {
     LOG_INFO << "trying to recover any invalid inodes...";
+    scope_exit wait_guard{[this] { wg_.wait(); }};
     im.try_scan_invalid(wg_, os_);
-    wg_.wait();
   }
 
-  tree->drop_file_hashes();
+  tree->drop_file_digests();
 
-  LOG_VERBOSE << "entry storage (after dropping file hashes):\n"
+  // this step uses quite a bit of memory, so we do it only after having freed
+  // up memory used by the file scanner and dropping digests
+  tree->compress_path_components(LOG_GET_LOGGER, prog);
+
+  LOG_VERBOSE << "entry storage (after dropping file digests and compressing "
+                 "path components):\n"
               << tree->dump_entries();
 
   LOG_VERBOSE << "inode storage (before freezing):\n" << tree->dump_inodes();
@@ -1035,7 +2060,7 @@ void scanner_<LoggerPolicy>::scan(
     checkpoint_job_signature const sig{options_.checkpoint.inputs_hash,
                                        options_.checkpoint.config_hash};
     auto data = collect_phase1_journal(*tree, frag_info.categories,
-                                       list.has_value());
+                                       list_mode);
     data.signature = sig;
 
     phase1_journal_writer writer(options_.checkpoint.dir / "phase1.journal",
@@ -1050,6 +2075,10 @@ void scanner_<LoggerPolicy>::scan(
 
   auto ge_data = std::make_optional<global_entry_data>(options_.metadata);
   metadata_builder mdb(LOG_GET_LOGGER, options_.metadata);
+
+  // Ensure that we wait for all background jobs even in case of exceptions
+  auto wait_for_background_jobs =
+      std::make_optional(scope_exit{[this] { wg_.wait(); }});
 
   LOG_INFO << "assigning device inodes...";
   set_status("assigning device inodes");
@@ -1067,9 +2096,9 @@ void scanner_<LoggerPolicy>::scan(
   mdb.set_symlink_table_size(first_file_inode - first_link_inode);
 
   wg_.add_job([&] {
-    LOG_INFO << "saving names and symlinks...";
-    names_and_symlinks_visitor nlv(*ge_data);
-    root.accept(nlv);
+    LOG_INFO << "saving symlinks...";
+    save_symlinks_visitor ssv(*ge_data);
+    root.accept(ssv);
 
     {
       auto tv = LOG_TIMED_VERBOSE;
@@ -1131,9 +2160,27 @@ void scanner_<LoggerPolicy>::scan(
   }
 
   {
+    // The latch must outlive every worker group whose jobs may count it down,
+    // including when a later step throws while jobs are still running.
+    cancellable_latch similarity_latch(frag_info.categories.size());
+
     size_t const num_threads = options_.num_segmenter_workers;
     worker_group wg_ordering(LOG_GET_LOGGER, os_, "ordering",
                              {.num_workers = num_threads});
+    std::unique_ptr<worker_group> wg_fileprep;
+
+    if (options_.num_file_prep_workers > 0 &&
+        options_.file_prep_queue_size == 0) {
+      DWARFS_THROW(runtime_error, "file prep queue size must be positive");
+    }
+
+    if (options_.num_file_prep_workers > 0 && !options_.hollow_filesystem) {
+      wg_fileprep = std::make_unique<worker_group>(
+          LOG_GET_LOGGER, os_, "fileprep",
+          worker_group_options{.num_workers = options_.num_file_prep_workers});
+    }
+
+    // Destruct the blockify group before the worker pool it references.
     worker_group wg_blockify(LOG_GET_LOGGER, os_, "blockify",
                              {.num_workers = num_threads});
 
@@ -1150,6 +2197,19 @@ void scanner_<LoggerPolicy>::scan(
     }
 
     fsw.configure(frag_info.categories, num_threads);
+    fsw.start_write_filesystem();
+
+    compat::jthread drop_sim_thread([this, &similarity_latch, &tree] {
+      set_thread_name("drop-sim-data");
+      if (similarity_latch.wait()) {
+        tree->drop_similarity_data();
+        LOG_VERBOSE << "dropped similarity data from inode storage";
+      }
+    });
+
+    // In case of an exception, not every category may have been processed,
+    // so we need to cancel the latch to avoid deadlock.
+    scope_exit cancel_similarity_wait{[&] { similarity_latch.cancel(); }};
 
     if (serialize_categories) {
       LOG_VERBOSE
@@ -1221,10 +2281,13 @@ void scanner_<LoggerPolicy>::scan(
       }
 
       wg_blockify.add_job([this, catmgr, blockmgr, category, cat_size, meta, cc,
-                           &prog, &fsw, &im, &wg_ordering,
-                           checkpoint_cfg = std::move(checkpoint_cfg),
+                           &prog, &fsw, &im, &wg_ordering, &similarity_latch,
+                           &wg_fileprep, checkpoint_cfg = std::move(checkpoint_cfg),
                            &hash_worker_pool]() mutable {
         auto span = im.ordered_span(category, wg_ordering);
+
+        similarity_latch.count_down();
+
         auto tv = LOG_CPU_TIMED_VERBOSE;
 
         auto seg = segmenter_factory_.create(
@@ -1243,23 +2306,21 @@ void scanner_<LoggerPolicy>::scan(
             checkpoint_cfg,
             hash_worker_pool);
 
-        std::vector<std::unique_ptr<internal::chunkable>> dedup_batch;
-        size_t const dedup_batch_limit =
-            std::max<size_t>(1, options_.num_segmenter_workers);
-        auto flush_dedup_batch = [&dedup_batch, &seg] {
-          if (!dedup_batch.empty()) {
-            seg.add_chunkables(dedup_batch);
-          }
-          dedup_batch.clear();
-        };
+        auto prepared_files = prepare_ordered(
+            span, wg_fileprep.get(), options_.file_prep_queue_size,
+            [this, category, &prog](inode_handle ino) {
+              return prepare_inode_for_category(ino, category, prog);
+            });
 
-        for (auto ino : span) {
-          prog.current.store(ino);
-
-          // TODO: factor this code out
+        for (auto&& prep : prepared_files) {
+          // workaround for AppleClang 15
+          auto& ino = prep.first;
+          auto& mm = prep.second;
           auto f = ino.any();
 
           if (auto size = f.size(); size > 0 && !f.is_invalid()) {
+            prog.current.store(ino);
+
             auto for_each_fragment = [&](auto&& func) {
               file_off_t offset{0};
               for (auto&& frag : ino.fragments_view()) {
@@ -1274,39 +2335,16 @@ void scanner_<LoggerPolicy>::scan(
             if (options_.hollow_filesystem) {
               for_each_fragment(
                   [&](auto&& frag, auto) { frag.add_hole(frag.size()); });
-            } else {
-              auto [mm, _, errors] = ino.mmap_any(os_);
-
-              if (mm) {
-                auto& mm_ref = mm; // workaround for AppleClang 15
-                for_each_fragment([&](auto&& frag, auto offset) {
-                  auto fc = std::make_unique<internal::fragment_chunkable>(
-                      ino, frag, offset, mm_ref, catmgr);
-                  dedup_batch.push_back(std::move(fc));
-                  if (dedup_batch.size() >= dedup_batch_limit) {
-                    flush_dedup_batch();
-                  }
-                });
-              } else {
-                for (auto& [fp, e] : errors) {
-                  LOG_ERROR << "failed to map file " << fp.path_as_string()
-                            << ": " << exception_str(e)
-                            << ", creating empty inode";
-                  ++prog.errors;
-                }
-                for (auto const& frag : ino.fragments_view()) {
-                  if (frag.category() == category) {
-                    prog.fragments_found--;
-                  }
-                }
-              }
+            } else if (mm) {
+              for_each_fragment([&](auto&& frag, auto offset) {
+                fragment_chunkable fc(ino, frag, offset, mm, catmgr);
+                seg.add_chunkable(fc);
+              });
             }
           }
 
           prog.inodes_written++; // TODO: remove?
         }
-
-        flush_dedup_batch();
 
         seg.finish();
         fsw.finish_category(category);
@@ -1333,8 +2371,7 @@ void scanner_<LoggerPolicy>::scan(
              << time_with_unit(wg_blockify.try_get_cpu_time().value_or(0ns));
   }
 
-  // seg.finish();
-  wg_.wait();
+  wait_for_background_jobs.reset();
 
   prog.current.store(std::monostate{});
   prog.set_status_function_and_drain(
@@ -1344,14 +2381,28 @@ void scanner_<LoggerPolicy>::scan(
 
   LOG_INFO << "saving chunks...";
   set_status("saving chunks");
-  mdb.gather_chunks(im, *blockmgr, prog.chunk_count);
+  {
+    auto tv = LOG_TIMED_VERBOSE;
+    mdb.gather_chunks(im, *blockmgr, prog.chunk_count);
+    tv << "saved chunks";
+  }
+
+  LOG_INFO << "dropping inode payload...";
+  set_status("dropping inode payload");
+  {
+    auto tv = LOG_TIMED_VERBOSE;
+    tree->drop_inode_payload();
+    tv << "dropped inode payload";
+  }
 
   LOG_INFO << "saving directories...";
   set_status("saving directories");
   {
+    auto tv = LOG_TIMED_VERBOSE;
     save_directories_visitor sdv(first_link_inode);
     root.accept(sdv);
     mdb.gather_entries(*tree, sdv.get_directory_ids(), *ge_data, last_inode);
+    tv << "saved directories";
   }
 
   LOG_INFO << "saving shared files table...";
@@ -1359,7 +2410,9 @@ void scanner_<LoggerPolicy>::scan(
   {
     save_shared_files_visitor ssfv(first_file_inode, first_device_inode,
                                    num_unique_files);
-    root.accept(ssfv);
+    if (ssfv.has_any_shared_files()) {
+      root.accept(ssfv);
+    }
     mdb.set_shared_files_table(std::move(ssfv.get_shared_files()));
   }
 
@@ -1471,8 +2524,8 @@ void scanner_<LoggerPolicy>::scan(
 
 scanner::scanner(logger& lgr, thread_pool& pool, segmenter_factory& sf,
                  os_access const& os, scanner_options const& options)
-    : impl_(
-          make_unique_logging_object<impl, internal::scanner_, logger_policies>(
-              lgr, pool.get_worker_group(), sf, os, options)) {}
+    : impl_(make_unique_logging_object<impl, internal::scanner_,
+                                       default_logger_policy>(
+          lgr, pool.get_worker_group(), sf, os, options)) {}
 
 } // namespace dwarfs::writer

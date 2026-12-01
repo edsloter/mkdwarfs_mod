@@ -22,6 +22,7 @@
  */
 
 #include <algorithm>
+#include <filesystem>
 
 #include <dwarfs/logger.h>
 #include <dwarfs/writer/inode_options.h>
@@ -31,11 +32,11 @@
 #include <dwarfs/writer/internal/inode_ordering.h>
 #include <dwarfs/writer/internal/promise_receiver.h>
 #include <dwarfs/writer/internal/similarity_ordering.h>
+#include <dwarfs/writer/internal/sort_index.h>
 
 namespace dwarfs::writer::internal {
 
 using namespace dwarfs::internal;
-namespace fs = std::filesystem;
 
 namespace {
 
@@ -51,12 +52,10 @@ bool inode_less_by_size(const_inode_handle const& a,
 template <typename LoggerPolicy>
 class inode_ordering_ final : public inode_ordering::impl {
  public:
-  inode_ordering_(logger& lgr, progress& prog, inode_options const& opts)
+  inode_ordering_(logger& lgr, inode_options const& opts)
       : LOG_PROXY_INIT(lgr)
-      , prog_{prog}
       , opts_{opts} {}
 
-  void by_inode_number(sortable_inode_span& sp) const override;
   void by_input_order(sortable_inode_span& sp) const override;
   void by_path(sortable_inode_span& sp) const override;
   void by_reverse_path(sortable_inode_span& sp) const override;
@@ -65,7 +64,7 @@ class inode_ordering_ final : public inode_ordering::impl {
   void
   by_nilsimsa(worker_group& wg, similarity_ordering_options const& opts,
               sortable_inode_span& sp, fragment_category cat) const override;
-  void by_explicit_order(sortable_inode_span& sp, fs::path const& root_path,
+  void by_explicit_order(sortable_inode_span& sp,
                          fragment_order_options const& opts) const override;
 
  private:
@@ -77,24 +76,13 @@ class inode_ordering_ final : public inode_ordering::impl {
                    fragment_category cat) const;
 
   LOG_PROXY_DECL(LoggerPolicy);
-  progress& prog_;
   inode_options const& opts_;
 };
 
 template <typename LoggerPolicy>
-void inode_ordering_<LoggerPolicy>::by_inode_number(
-    sortable_inode_span& sp) const {
-  std::ranges::sort(sp.index(), [&sp](auto const a, auto const b) {
-    auto const& ha = sp.raw_handle(a);
-    auto const& hb = sp.raw_handle(b);
-    return ha.num() < hb.num();
-  });
-}
-
-template <typename LoggerPolicy>
 void inode_ordering_<LoggerPolicy>::by_input_order(
     sortable_inode_span& sp) const {
-  std::ranges::sort(sp.index(), [&sp](auto const a, auto const b) {
+  sort_index(sp.index(), [&sp](auto const a, auto const b) {
     auto const& ha = sp.raw_handle(a);
     auto const& hb = sp.raw_handle(b);
     return ha.first_file().order_index() < hb.first_file().order_index();
@@ -116,7 +104,7 @@ void inode_ordering_<LoggerPolicy>::by_path(sortable_inode_span& sp) const {
     paths[i] = sp.raw_handle(i).first_file().unix_dpath();
   }
 
-  std::ranges::sort(index, [&paths](auto const a, auto const b) {
+  sort_index(index, [&paths](auto const a, auto const b) {
     return paths[a] < paths[b];
   });
 }
@@ -124,9 +112,7 @@ void inode_ordering_<LoggerPolicy>::by_path(sortable_inode_span& sp) const {
 template <typename LoggerPolicy>
 void inode_ordering_<LoggerPolicy>::by_reverse_path(
     sortable_inode_span& sp) const {
-  auto& index = sp.index();
-
-  std::ranges::sort(index, [&sp](auto const a, auto const b) {
+  sort_index(sp.index(), [&sp](auto const a, auto const b) {
     auto const& ha = sp.raw_handle(a);
     auto const& hb = sp.raw_handle(b);
     return ha.first_file().less_revpath(hb.first_file());
@@ -165,10 +151,10 @@ void inode_ordering_<LoggerPolicy>::by_similarity(sortable_inode_span& sp,
           return !hash_cache[i].has_value();
         });
 
-    std::sort(index.begin(), start, size_pred);
+    sort_index(index.begin(), start, size_pred);
   }
 
-  std::sort(start, index.end(), [&](auto const a, auto const b) {
+  sort_index(start, index.end(), [&](auto const a, auto const b) {
     assert(hash_cache[a].has_value());
     assert(hash_cache[b].has_value());
 
@@ -199,7 +185,7 @@ void inode_ordering_<LoggerPolicy>::by_nilsimsa(
     });
 
     if (mid != index.begin()) {
-      std::sort(index.begin(), mid, [&](auto a, auto b) {
+      sort_index(index.begin(), mid, [&](auto a, auto b) {
         return inode_less_by_size(sp.raw_handle(a), sp.raw_handle(b));
       });
 
@@ -223,7 +209,7 @@ void inode_ordering_<LoggerPolicy>::by_nilsimsa_impl(
   auto ev = inode_element_view(sp, index, cat);
   std::promise<index_type> promise;
   auto future = promise.get_future();
-  auto sim_order = similarity_ordering(LOG_GET_LOGGER, prog_, wg, opts);
+  auto sim_order = similarity_ordering(LOG_GET_LOGGER, wg, opts);
   sim_order.order_nilsimsa(ev, make_receiver(std::move(promise)),
                            std::move(index));
   future.get().swap(index);
@@ -231,8 +217,7 @@ void inode_ordering_<LoggerPolicy>::by_nilsimsa_impl(
 
 template <typename LoggerPolicy>
 void inode_ordering_<LoggerPolicy>::by_explicit_order(
-    sortable_inode_span& sp, fs::path const& root_path,
-    fragment_order_options const& opts) const {
+    sortable_inode_span& sp, fragment_order_options const& opts) const {
   auto& index = sp.index();
   auto const& order = opts.explicit_order;
 
@@ -246,8 +231,7 @@ void inode_ordering_<LoggerPolicy>::by_explicit_order(
   path_order.resize(sp.raw_size());
 
   for (auto i : index) {
-    paths[i] =
-        sp.raw_handle(i).first_file().fs_path().lexically_relative(root_path);
+    paths[i] = sp.raw_handle(i).first_file().logical_fs_path().relative_path();
 
     if (auto it = order.find(paths[i]); it != order.end()) {
       path_order[i] = it->second;
@@ -257,12 +241,19 @@ void inode_ordering_<LoggerPolicy>::by_explicit_order(
     }
   }
 
-  std::ranges::sort(index, [&](auto const a, auto const b) {
+  sort_index(index, [&](auto const a, auto const b) {
     auto const& ai = path_order[a];
     auto const& bi = path_order[b];
-    return ai.has_value() && bi.has_value()
-               ? *ai < *bi
-               : sp.raw_handle(a).num() < sp.raw_handle(b).num();
+
+    if (ai.has_value() != bi.has_value()) {
+      return ai.has_value();
+    }
+
+    if (ai && *ai != *bi) {
+      return *ai < *bi;
+    }
+
+    return sp.raw_handle(a).num() < sp.raw_handle(b).num();
   });
 
   for (auto i : index) {
@@ -270,9 +261,8 @@ void inode_ordering_<LoggerPolicy>::by_explicit_order(
   }
 }
 
-inode_ordering::inode_ordering(logger& lgr, progress& prog,
-                               inode_options const& opts)
-    : impl_(make_unique_logging_object<impl, internal::inode_ordering_,
-                                       logger_policies>(lgr, prog, opts)) {}
+inode_ordering::inode_ordering(logger& lgr, inode_options const& opts)
+    : impl_{make_unique_logging_object<impl, internal::inode_ordering_,
+                                       default_logger_policy>(lgr, opts)} {}
 
 } // namespace dwarfs::writer::internal

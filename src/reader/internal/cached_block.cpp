@@ -68,7 +68,8 @@ class cached_block_ final : public cached_block {
     }
     std::atomic_fetch_add(&instance_count_, 1U);
     LOG_TRACE << "create cached block " << section_.section_number().value()
-              << " [" << instance_count_ << "]";
+              << " [" << instance_count_ << "] (" << uncompressed_size_
+              << " bytes)";
   }
 
   ~cached_block_() override {
@@ -88,6 +89,10 @@ class cached_block_ final : public cached_block {
   // reallocated once block decompression has started. I would like to
   // somehow enforce that this cannot happen.
   uint8_t const* data() const override { return data_.data(); }
+
+  std::span<uint8_t const> span() const override {
+    return std::span<uint8_t const>(data_.data(), range_end());
+  }
 
   void decompress_until(size_t end) override {
     auto pos = data_.size();
@@ -161,8 +166,8 @@ cached_block::create(logger& lgr, fs_section const& b, file_segment const& seg,
                      byte_buffer_factory const& bbf,
                      bool disable_integrity_check) {
   return make_unique_logging_object<cached_block, cached_block_,
-                                    logger_policies>(lgr, b, seg, bbf,
-                                                     disable_integrity_check);
+                                    default_logger_policy>(
+      lgr, b, seg, bbf, disable_integrity_check);
 }
 
 } // namespace dwarfs::reader::internal

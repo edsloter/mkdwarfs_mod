@@ -21,7 +21,10 @@ namespace detail {
 template <class T>
 struct TrivialLayout : public LayoutBase {
   using Base = LayoutBase;
-  TrivialLayout() : LayoutBase(typeid(T)) {}
+
+  static constexpr bool kMayRequirePerItemInspection = false;
+
+  TrivialLayout() = default;
 
   FieldPosition maximize() { return FieldPosition(sizeof(T), 0); }
   FieldPosition layout(LayoutRoot&, const T&, LayoutPosition /* start */) {
@@ -46,9 +49,32 @@ struct TrivialLayout : public LayoutBase {
     }
   }
 
-  void print(std::ostream& os, int level) const override {
-    LayoutBase::print(os, level);
-    os << "blitted " << dwarfs::thrift_lite::demangle(type.name());
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    LayoutBase::print(os, options, level);
+    os << "blitted " << dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void validate(LoadRoot& root) const override {
+    Base::validate(root);
+    if (!empty() && (size != sizeof(T) || bits != 0)) {
+      throw schema::SchemaValidationException("invalid trivial layout");
+    }
+  }
+
+  void inspectData(
+      DataInspectionContext& context, DataPosition position) const override {
+    Base::inspectData(context, position);
+    if (!empty()) {
+      context.requirePhysicalBytes(
+          position.byteOffset, sizeof(T), "trivial value");
+    }
   }
 
   using View = T;
@@ -61,15 +87,27 @@ struct TrivialLayout : public LayoutBase {
   static size_t hash(const T& value) { return std::hash<T>()(value); }
 
  private:
+  // Scalar arithmetic values frozen through TrivialLayout have a canonical
+  // little-endian byte order on disk. Besides floating-point values, this
+  // covers integral values explicitly frozen through TrivialLayout, most
+  // notably the 64-bit hash-table block occupancy mask (BlockLayout), which
+  // would otherwise be written in native byte order and misread when the
+  // data is exchanged between hosts of different endianness. Other
+  // trivially copyable types are stored in their native object
+  // representation; see the PORTABILITY section of the format document.
   template <class O, class P>
   static void swap(P* ptr) {
+    constexpr bool kIsSwappableScalar =
+        (std::is_integral_v<O> || std::is_floating_point_v<O>) && sizeof(O) > 1;
     if constexpr (
-        std::is_floating_point_v<O> &&
-        std::endian::native == std::endian::big) {
+        kIsSwappableScalar && std::endian::native == std::endian::big) {
       static_assert(
           std::is_same_v<O, P> || sizeof(P) == 1, "unexpected pointer type");
-      using U = std::conditional_t<sizeof(O) == 4, uint32_t, uint64_t>;
-      static_assert(sizeof(O) == sizeof(U), "unexpected float size");
+      using U = std::conditional_t<
+          sizeof(O) == 2,
+          uint16_t,
+          std::conditional_t<sizeof(O) == 4, uint32_t, uint64_t>>;
+      static_assert(sizeof(O) == sizeof(U), "unexpected scalar size");
       U tmp;
       std::memcpy(&tmp, ptr, sizeof(U));
       tmp = std::byteswap(tmp);
@@ -112,4 +150,13 @@ struct Layout<
         !apache::thrift::frozen::detail::IsStdOptional<T>::value &&
         !std::is_pointer_v<T>>>
     : apache::thrift::frozen::detail::TrivialLayout<T> {};
+
+namespace detail {
+
+template <class T>
+inline constexpr bool is_blit_layout_v =
+    std::is_base_of_v<TrivialLayout<T>, Layout<T>>;
+
+} // namespace detail
+
 } // namespace apache::thrift::frozen

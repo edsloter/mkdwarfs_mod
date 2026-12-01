@@ -66,7 +66,10 @@
     FieldPosition layout(LayoutRoot& root, const T& x, LayoutPosition self); \
     void freeze(FreezeRoot& root, const T& x, FreezePosition self) const;    \
     void thaw(ViewPosition self, T& out) const;                              \
-    void print(std::ostream& os, int level) const final;                     \
+    void print(                                                              \
+        std::ostream& os,                                                    \
+        const LayoutPrintOptions& options = {},                              \
+        int level = 0) const final;                                          \
     void clear() final;                                                      \
     struct View;                                                             \
     static size_t hash(const TYPE&);                                         \
@@ -79,7 +82,7 @@
 #define FROZEN_CTOR_FIELD_REQ FROZEN_CTOR_FIELD
 #define FROZEN_CTOR_FIELD_REF FROZEN_CTOR_FIELD
 #define FROZEN_CTOR(TYPE, ...) \
-  Layout<TYPE>::Layout() : LayoutBase(typeid(TYPE)) __VA_ARGS__ {}
+  Layout<TYPE>::Layout() : LayoutBase() __VA_ARGS__ {}
 
 #define FROZEN_MAXIMIZE_FIELD(NAME) pos = maximizeField(pos, this->NAME##Field)
 
@@ -142,12 +145,39 @@
       [[maybe_unused]] ViewPosition self, [[maybe_unused]] T& out) const { \
     __VA_ARGS__;                                                           \
   }
-#define FROZEN_DEBUG_FIELD(NAME) this->NAME##Field.print(os, level + 1);
-#define FROZEN_DEBUG(TYPE, ...)                                 \
-  void Layout<TYPE>::print(std::ostream& os, int level) const { \
-    LayoutBase::print(os, level);                               \
-    os << #TYPE;                                                \
-    __VA_ARGS__                                                 \
+
+#define FROZEN_MAY_REQUIRE_PER_ITEM_INSPECTION_FIELD(NAME)                 \
+  ||                                                                       \
+      ::apache::thrift::frozen::detail::may_require_per_item_inspection_v< \
+          decltype(NAME##Field.layout)>
+
+#define FROZEN_MAY_REQUIRE_PER_ITEM_INSPECTION(...) \
+  static constexpr bool kMayRequirePerItemInspection = false __VA_ARGS__;
+
+#define FROZEN_CAN_REUSE_ITEM_LAYOUT_FIELD(NAME)               \
+  &&::apache::thrift::frozen::detail::can_reuse_item_layout_v< \
+      decltype(NAME##Field.layout)>
+
+#define FROZEN_CAN_REUSE_ITEM_LAYOUT(...) \
+  static constexpr bool kCanReuseItemLayoutAfterFirstPass = true __VA_ARGS__;
+
+#define FROZEN_INSPECT_DATA_FIELD(NAME) \
+  inspectDataField(context, self, this->NAME##Field);
+
+#define FROZEN_INSPECT_DATA_INLINE(...)                               \
+  void inspectData(DataInspectionContext& context, DataPosition self) \
+      const final {                                                   \
+    Base::inspectData(context, self);                                 \
+    __VA_ARGS__                                                       \
+  }
+#define FROZEN_DEBUG_FIELD(NAME) \
+  this->NAME##Field.print(os, options, level + 1);
+#define FROZEN_DEBUG(TYPE, ...)                                               \
+  void Layout<TYPE>::print(                                                   \
+      std::ostream& os, const LayoutPrintOptions& options, int level) const { \
+    LayoutBase::print(os, options, level);                                    \
+    os << #TYPE;                                                              \
+    __VA_ARGS__                                                               \
   }
 #define FROZEN_CLEAR_FIELD(NAME) this->NAME##Field.clear();
 #define FROZEN_CLEAR(TYPE, ...) \
@@ -172,9 +202,15 @@
     FROZEN_SAVE_BODY(__VA_ARGS__)                  \
   }
 
-#define FROZEN_LOAD_FIELD(NAME, ID)                                   \
-  case ID:                                                            \
-    this->NAME##Field.template load<SchemaInfo>(schema, field, root); \
+#define FROZEN_LOAD_FIELD(NAME, ID)                                          \
+  case ID:                                                                   \
+    this->NAME##Field.template load<SchemaInfo>(schema, field, root, *this); \
+    break;
+
+#define FROZEN_LOAD_FIELD_OUT_OF_LINE(NAME, ID)                 \
+  case ID:                                                      \
+    this->NAME##Field.template load<SchemaInfo>(                \
+        schema, field, root, *this, FieldPlacement::OutOfLine); \
     break;
 
 #define FROZEN_LOAD_BODY(...)                             \

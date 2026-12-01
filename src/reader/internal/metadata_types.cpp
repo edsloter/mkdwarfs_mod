@@ -34,6 +34,8 @@
 
 #include <fmt/format.h>
 
+#include <nlohmann/json.hpp>
+
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/match.h>
@@ -41,7 +43,9 @@
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/features.h>
+#include <dwarfs/internal/fsst.h>
 #include <dwarfs/internal/metadata_utils.h>
+#include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/reader/internal/metadata_types.h>
 
 #include <dwarfs/gen-cpp-lite/metadata_types.h>
@@ -100,24 +104,36 @@ unpack_directories(logger& lgr, global_metadata::Meta const& meta) {
 
   auto td = LOG_TIMED_DEBUG;
 
-  auto dirent = *dep;
   auto metadir = meta.directories();
+
+  if (!dep || dep->empty() || metadir.size() < 2) {
+    DWARFS_THROW(runtime_error, "missing directory entries or directory table");
+  }
+
+  auto dirent = *dep;
   auto const num_dir_inodes = metadir.size() - 1;
 
   thrift::metadata::metadata::directories_member_type directories;
 
-  if (opts->packed_directories()) {
+  if (opts && opts->packed_directories()) {
     directories.resize(metadir.size());
 
     // delta-decode first entries first
     {
       auto tt = LOG_TIMED_TRACE;
 
-      directories[0].first_entry() = metadir[0].first_entry();
+      uint64_t first_entry{0};
 
-      for (size_t i = 1; i < directories.size(); ++i) {
-        directories[i].first_entry() =
-            directories[i - 1].first_entry().value() + metadir[i].first_entry();
+      for (size_t i = 0; i < directories.size(); ++i) {
+        first_entry += metadir[i].first_entry();
+
+        if (first_entry > dirent.size() ||
+            first_entry > std::numeric_limits<uint32_t>::max()) {
+          DWARFS_THROW(runtime_error,
+                       "packed directory first_entry out of range");
+        }
+
+        directories[i].first_entry() = static_cast<uint32_t>(first_entry);
       }
 
       tt << "delta-decoded " << directories.size() << " first entries";
@@ -127,6 +143,7 @@ unpack_directories(logger& lgr, global_metadata::Meta const& meta) {
     {
       auto tt = LOG_TIMED_TRACE;
 
+      std::vector<bool> seen(num_dir_inodes, false);
       std::queue<uint32_t> queue;
       queue.push(0);
 
@@ -135,6 +152,19 @@ unpack_directories(logger& lgr, global_metadata::Meta const& meta) {
         queue.pop();
 
         auto p_ino = dirent[parent].inode_num();
+
+        if (p_ino >= num_dir_inodes) {
+          DWARFS_THROW(runtime_error,
+                       fmt::format("invalid parent inode number {} >= {}",
+                                   p_ino, num_dir_inodes));
+        }
+
+        if (seen[p_ino]) {
+          DWARFS_THROW(runtime_error,
+                       "cycle or duplicate inode in packed directories");
+        }
+
+        seen[p_ino] = true;
 
         auto beg = directories[p_ino].first_entry().value();
         auto end = directories[p_ino + 1].first_entry().value();
@@ -162,20 +192,30 @@ unpack_directories(logger& lgr, global_metadata::Meta const& meta) {
     auto tt = LOG_TIMED_TRACE;
 
     size_t count{0};
+    std::vector<bool> seen(num_dir_inodes, false);
 
     for (size_t i = 0; i < dirent.size(); ++i) {
       auto const ino = dirent[i].inode_num();
 
       if (ino < num_dir_inodes) {
+        if (seen[ino]) {
+          DWARFS_THROW(
+              runtime_error,
+              "could not recover all self entries: duplicate directory inode");
+        }
+
+        seen[ino] = true;
         directories[ino].self_entry() = i;
         ++count;
       }
     }
 
-    DWARFS_CHECK(
-        count == num_dir_inodes,
-        fmt::format("could not recover all self entries, expected {} got {}",
-                    num_dir_inodes, count));
+    if (count != num_dir_inodes) {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("could not recover all self entries, expected {} got {}",
+                      num_dir_inodes, count));
+    }
 
     tt << "recovered " << count << " self entries from " << dirent.size()
        << " dir entries";
@@ -230,6 +270,10 @@ void check_empty_tables(global_metadata::Meta const& meta) {
     if (de->empty()) {
       DWARFS_THROW(runtime_error, "empty dir_entries table");
     }
+    if (!meta.entry_table_v2_2().empty()) {
+      DWARFS_THROW(runtime_error,
+                   "both dir_entries and entry_table_v2_2 tables are present");
+    }
   } else {
     if (meta.entry_table_v2_2().empty()) {
       DWARFS_THROW(runtime_error, "empty entry_table_v2_2 table");
@@ -247,6 +291,7 @@ void check_index_range(global_metadata::Meta const& meta) {
   auto const num_gids = meta.gids().size();
   auto num_names = meta.names().size();
   auto const num_inodes = meta.inodes().size();
+  auto const num_directories = meta.directories().size();
   bool const v2_2 = !static_cast<bool>(meta.dir_entries());
   auto const max_names = v2_2 ? num_inodes : meta.dir_entries()->size();
   auto const max_inodes =
@@ -330,6 +375,13 @@ void check_index_range(global_metadata::Meta const& meta) {
       }
     }
 
+    if (auto const root_ino = dep->front().inode_num();
+        root_ino >= num_directories) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("root inode number out of range: {} >= {}",
+                               root_ino, num_directories));
+    }
+
     for (auto de : *dep) {
       if (auto i = de.name_index(); i >= num_names && i > 0) {
         DWARFS_THROW(
@@ -349,6 +401,13 @@ void check_index_range(global_metadata::Meta const& meta) {
                    fmt::format("invalid number of entries: {} >= {}",
                                meta.entry_table_v2_2().size(),
                                std::numeric_limits<uint32_t>::max()));
+    }
+
+    if (auto iv = meta.inodes().at(0);
+        iv.inode_v2_2() >= meta.directories().size()) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("root inode number out of range: {} >= {}",
+                               iv.inode_v2_2(), meta.directories().size()));
     }
 
     for (auto ent : meta.entry_table_v2_2()) {
@@ -402,8 +461,21 @@ void check_packed_tables(logger& lgr, global_metadata::Meta const& meta) {
               expected, meta.dir_entries()->size()));
     }
   } else {
-    size_t num_entries =
-        meta.dir_entries() ? meta.dir_entries()->size() : meta.inodes().size();
+    bool const has_dir_entries = meta.dir_entries().has_value();
+
+    // In v2.2 metadata, `first_entry` indexes into what is now the `inodes`
+    // table (it was called `entries` back then), so the inode count is the
+    // exact bound. In v2.3+, it indexes into `dir_entries`.
+    size_t const num_entries =
+        has_dir_entries ? meta.dir_entries()->size() : meta.inodes().size();
+
+    // In v2.2 metadata, `parent_entry` is really the parent *inode* number
+    // (the field was called `parent_inode`), which is resolved through
+    // `entry_table_v2_2` by global_metadata::parent_dir_entry(). That table
+    // has one element per inode, which can be fewer than the number of
+    // entries when hardlinks are present, so it needs its own bound.
+    size_t const num_parents = has_dir_entries ? meta.dir_entries()->size()
+                                               : meta.entry_table_v2_2().size();
 
     if (!std::ranges::is_sorted(meta.directories(), [](auto a, auto b) {
           return a.first_entry() < b.first_entry();
@@ -433,23 +505,26 @@ void check_packed_tables(logger& lgr, global_metadata::Meta const& meta) {
                                  num_entries));
       }
 
-      if (p >= num_entries) {
+      if (p >= num_parents) {
         DWARFS_THROW(runtime_error,
                      fmt::format("[{}] parent_entry out of range: {} >= {}", i,
-                                 p, num_entries));
+                                 p, num_parents));
       }
 
-      if (f == p) {
+      // Only meaningful for v2.3+, where both are dir_entries indices; in
+      // v2.2, `first_entry` is an entry index and `parent_entry` an inode
+      // number, so comparing them is meaningless.
+      if (has_dir_entries && f == p) {
         DWARFS_THROW(runtime_error,
                      fmt::format("[{}] first_entry == parent_entry", i));
       }
 
       if (i == 0 || is_last) {
+        auto const what = i == 0 ? "root" : "sentinel";
         if (p != 0) {
-          DWARFS_THROW(
-              runtime_error,
-              fmt::format("[{}] parent_entry {} != 0 for root directory", i,
-                          p));
+          DWARFS_THROW(runtime_error,
+                       fmt::format("[{}] parent_entry {} != 0 for {} directory",
+                                   i, p, what));
         }
         if (has_self && s != 0) {
           if (is_last) {
@@ -458,10 +533,9 @@ void check_packed_tables(logger& lgr, global_metadata::Meta const& meta) {
                      << ", this is harmless and can be fixed by rebuilding the "
                         "metadata";
           } else {
-            DWARFS_THROW(
-                runtime_error,
-                fmt::format("[{}] self_entry {} != 0 for root directory", i,
-                            s));
+            DWARFS_THROW(runtime_error,
+                         fmt::format("[{}] self_entry {} != 0 for {} directory",
+                                     i, s, what));
           }
         }
       } else if (has_self) {
@@ -475,6 +549,18 @@ void check_packed_tables(logger& lgr, global_metadata::Meta const& meta) {
                        fmt::format("[{}] self_entry == parent_entry", i));
         }
       }
+    }
+
+    // The sentinel directory terminates the last real directory, so its
+    // first_entry must cover all directory entries; otherwise there would
+    // be unreachable entries at the end of the table, and the entry count
+    // of the last directory would be wrong. For packed directories, this
+    // is implied by the first_entry sum check above.
+    if (auto const last = meta.directories().back().first_entry();
+        std::cmp_not_equal(last, num_entries)) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("sentinel first_entry mismatch: {} != {}", last,
+                               num_entries));
     }
   }
 
@@ -553,6 +639,44 @@ void check_compact_strings(
                  fmt::format("invalid item length in compact {0}: {1} > {2}",
                              what, longest_item_len, max_item_len));
   }
+
+  if (auto dict = v.symtab()) {
+    if (dict->empty()) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("empty dictionary for compact {0}", what));
+    }
+
+    if (!fsst_decoder::is_valid_dictionary(*dict)) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("invalid dictionary for compact {0}", what));
+    }
+
+    auto check_compressed_string = [&](std::string_view sv) {
+      if (sv.empty()) {
+        DWARFS_THROW(runtime_error, "empty compressed string");
+      }
+      if (!fsst_decoder::is_valid_compressed_string(sv)) {
+        DWARFS_THROW(runtime_error, "invalid compressed string");
+      }
+    };
+
+    if (v.packed_index()) {
+      size_t start = 0;
+
+      for (size_t const len : v.index()) {
+        std::string_view sv(v.buffer().data() + start, len);
+        check_compressed_string(sv);
+        start += len;
+      }
+    } else {
+      for (size_t i = 1; i < v.index().size(); ++i) {
+        size_t const start = v.index()[i - 1];
+        size_t const len = v.index()[i] - start;
+        std::string_view sv(v.buffer().data() + start, len);
+        check_compressed_string(sv);
+      }
+    }
+  }
 }
 
 void check_plain_strings(
@@ -565,8 +689,6 @@ void check_plain_strings(
                              v.size(), expected_num));
   }
 
-  size_t total_size = 0;
-
   for (auto s : v) {
     if (s.size() > max_item_len) {
       DWARFS_THROW(runtime_error,
@@ -576,16 +698,6 @@ void check_plain_strings(
     if (!accept_empty && s.empty()) {
       DWARFS_THROW(runtime_error,
                    fmt::format("empty item in {0} is not allowed", what));
-    }
-    total_size += s.size();
-  }
-
-  if (!v.empty()) {
-    auto const expected = frozen_string_table_size(v, accept_empty);
-    if (std::cmp_not_equal(total_size, expected)) {
-      DWARFS_THROW(runtime_error,
-                   fmt::format("unexpected data size in {0}: {1} != {2}", what,
-                               total_size, expected));
     }
   }
 }
@@ -650,11 +762,28 @@ void check_string_tables(global_metadata::Meta const& meta) {
   }
 }
 
-void check_chunks(global_metadata::Meta const& meta,
-                  feature_set const& features) {
+void check_chunks(
+    global_metadata::Meta const& meta, feature_set const& features,
+    std::span<std::optional<std::size_t> const> uncompressed_block_size) {
   auto block_size = meta.block_size();
   bool const has_sparse = features.has(feature::sparsefiles);
+  bool const has_new_hole_marker = features.has(feature::sparsefiles_new_lhm);
   auto const hole_ix = meta.hole_block_index();
+
+  for (size_t i = 0; i < uncompressed_block_size.size(); ++i) {
+    auto const& bs = uncompressed_block_size[i];
+    if (bs.has_value() && *bs > block_size) {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("invalid uncompressed block size for block {}: {} > {}",
+                      i, *bs, block_size));
+    }
+  }
+
+  if (has_new_hole_marker && !has_sparse) {
+    DWARFS_THROW(runtime_error,
+                 "sparsefiles_new_lhm feature implies sparsefiles feature");
+  }
 
   if (hole_ix.has_value() && !has_sparse) {
     DWARFS_THROW(runtime_error,
@@ -666,10 +795,27 @@ void check_chunks(global_metadata::Meta const& meta,
                  "sparsefiles feature set but hole_block_index missing");
   }
 
+  // The hole block is virtual; it must not alias a real block, or data
+  // chunks in that block would silently be interpreted as holes.
+  if (hole_ix.has_value() &&
+      std::cmp_less(*hole_ix, uncompressed_block_size.size())) {
+    DWARFS_THROW(
+        runtime_error,
+        fmt::format("hole_block_index {} references a real block (block "
+                    "count is {})",
+                    *hole_ix, uncompressed_block_size.size()));
+  }
+
   if (!std::has_single_bit(block_size)) {
     DWARFS_THROW(runtime_error,
                  fmt::format("invalid block size: {}", block_size));
   }
+
+  auto const large_hole_sizes = meta.large_hole_size();
+  sparse_chunk_codec const codec{
+      block_size, hole_ix.toStdOptional(), features,
+      large_hole_sizes ? large_hole_size_view::by_value(*large_hole_sizes)
+                       : large_hole_size_view{}};
 
   // chunks().size() is already covered by check_packed_tables()
 
@@ -678,37 +824,131 @@ void check_chunks(global_metadata::Meta const& meta,
     auto const o = c.offset();
     auto const s = c.size();
 
-    if (has_sparse && b == hole_ix.value()) {
-      if (o == kChunkOffsetIsLargeHole) {
-        auto lhs = meta.large_hole_size();
-        if (!lhs.has_value()) {
+    if (auto const chunk = codec.classify(b, o, s)) {
+      if (chunk->size() == 0) {
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format("chunk size is zero: block={} offset={} size={}", b, o,
+                        s));
+      }
+
+      if (chunk->is_data()) {
+        if (chunk->block() >= uncompressed_block_size.size()) {
           DWARFS_THROW(runtime_error,
-                       "large hole chunk but no large_hole_size set");
+                       fmt::format("chunk block index {} out of range (raw "
+                                   "chunk: block={}, offset={}, size={})",
+                                   chunk->block(), b, o, s));
         }
-        if (s >= lhs->size()) {
-          DWARFS_THROW(
-              runtime_error,
-              fmt::format("large hole chunk size index out of range: {} >= {}",
-                          s, lhs->size()));
+
+        if (auto bs = uncompressed_block_size[chunk->block()]) {
+          if (std::cmp_greater(chunk->offset() + chunk->size(), *bs)) {
+            DWARFS_THROW(
+                runtime_error,
+                fmt::format("chunk end outside of uncompressed block: {} + {} "
+                            "> {} (raw chunk: block={}, offset={}, size={})",
+                            chunk->offset(), chunk->size(), *bs, b, o, s));
+          }
         }
-      } else {
-        // pretty much any value here is fair game
       }
     } else {
-      if (o >= block_size) {
+      switch (chunk.error()) {
+      case sparse_chunk_codec::error::data_offset_out_of_range:
         DWARFS_THROW(
             runtime_error,
             fmt::format("chunk offset out of range: {} >= {}", o, block_size));
-      }
-      if (s > block_size) {
-        DWARFS_THROW(
-            runtime_error,
-            fmt::format("chunk size out of range: {} > {}", s, block_size));
-      }
-      if (o + s > block_size) {
+        break;
+      case sparse_chunk_codec::error::data_size_out_of_range:
+        if (s > block_size) {
+          DWARFS_THROW(
+              runtime_error,
+              fmt::format("chunk size out of range: {} > {}", s, block_size));
+        }
         DWARFS_THROW(runtime_error,
                      fmt::format("chunk end outside of block: {} + {} > {}", o,
                                  s, block_size));
+        break;
+      case sparse_chunk_codec::error::hole_remainder_out_of_range:
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format(
+                "hole chunk size remainder exceeds block size: {} >= {}", o,
+                block_size));
+        break;
+      case sparse_chunk_codec::error::large_hole_list_missing:
+        DWARFS_THROW(runtime_error,
+                     "large hole chunk but no large_hole_size set");
+        break;
+      case sparse_chunk_codec::error::large_hole_index_out_of_range:
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format("large hole chunk size index out of range: {} >= {}", s,
+                        large_hole_sizes->size()));
+        break;
+      case sparse_chunk_codec::error::large_hole_size_out_of_range:
+        DWARFS_THROW(runtime_error,
+                     fmt::format("large hole chunk size out of range: {} > {}",
+                                 (*large_hole_sizes)[s], kChunkBitsSizeMask));
+        break;
+      }
+
+      // NB: deliberately no `default:` label above, so that -Wswitch flags
+      //     any newly added error enumerator at compile time.
+      DWARFS_PANIC(fmt::format("unexpected sparse_chunk_codec error: {}",
+                               std::to_underlying(chunk.error())));
+    }
+  }
+}
+
+void check_categories(global_metadata::Meta const& meta) {
+  auto categories = meta.block_categories();
+  auto catnames = meta.category_names();
+
+  if (categories.has_value() != catnames.has_value()) {
+    DWARFS_THROW(
+        runtime_error,
+        "categories and category_names must be both present or both absent");
+  }
+
+  if (categories) {
+    if (categories->empty()) {
+      DWARFS_THROW(runtime_error, "categories table is present but empty");
+    }
+
+    for (auto cat : *categories) {
+      if (cat >= catnames->size()) {
+        DWARFS_THROW(runtime_error,
+                     fmt::format("category index out of range: {} >= {}", cat,
+                                 catnames->size()));
+      }
+    }
+  }
+
+  auto cat_meta_json = meta.category_metadata_json();
+  auto cat_meta_index = meta.block_category_metadata();
+
+  if (cat_meta_json.has_value() != cat_meta_index.has_value()) {
+    DWARFS_THROW(
+        runtime_error,
+        "category_metadata_json and block_category_metadata must be both "
+        "present or both absent");
+  }
+
+  if (cat_meta_json) {
+    auto const num_meta = cat_meta_json->size();
+
+    for (auto const& ent : *cat_meta_index) {
+      if (auto const index = ent.second(); index >= num_meta) {
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format("category metadata index out of range: {} >= {}", index,
+                        num_meta));
+      }
+    }
+
+    for (auto const& ent : *cat_meta_json) {
+      if (!nlohmann::json::accept(ent)) {
+        DWARFS_THROW(runtime_error,
+                     "invalid category metadata JSON: " + std::string{ent});
       }
     }
   }
@@ -748,86 +988,165 @@ std::array<size_t, 6> check_partitioning(global_metadata::Meta const& meta) {
   return offsets;
 }
 
-global_metadata::Meta const&
-check_metadata(logger& lgr, global_metadata::Meta const& meta, bool check) {
-  if (check) {
-    LOG_PROXY(debug_logger_policy, lgr);
+void check_options(auto const& opts) {
+  if (auto const val = opts.time_resolution_sec()) {
+    if (*val <= 0) {
+      DWARFS_THROW(runtime_error,
+                   fmt::format("time_resolution_sec out of range: {}", *val));
+    }
+  }
 
-    auto ti = LOG_TIMED_DEBUG;
+  if (auto const val = opts.subsecond_resolution_nsec_multiplier()) {
+    if (*val <= 0 || *val >= 1'000'000'000) {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("subsecond_resolution_nsec_multiplier out of range: {}",
+                      *val));
+    }
+  }
+}
 
-    ti << "check metadata consistency";
+void check_history(auto const& history) {
+  for (auto const& ent : history) {
+    if (auto opts = ent.options()) {
+      check_options(*opts);
+    }
+  }
+}
 
-    feature_set features;
-    if (auto const feat = meta.features()) {
-      features.set(feat->thaw());
+std::size_t get_device_count(global_metadata::Meta const& meta) {
+  if (meta.devices() && meta.devices_v1()) {
+    DWARFS_THROW(runtime_error,
+                 "devices_v1 and devices cannot be present at the same time");
+  }
+
+  if (meta.devices()) {
+    return meta.devices()->size();
+  }
+
+  if (meta.devices_v1()) {
+    return meta.devices_v1()->size();
+  }
+
+  return 0;
+}
+
+global_metadata::Meta const& check_metadata(
+    logger& lgr, global_metadata::Meta const& meta,
+    std::span<std::optional<std::size_t> const> uncompressed_block_size) {
+  LOG_PROXY(debug_logger_policy, lgr);
+
+  auto ti = LOG_TIMED_DEBUG;
+
+  ti << "check metadata consistency";
+
+  feature_set features;
+  if (auto const feat = meta.features()) {
+    features.set(feat->thaw());
+  }
+
+  check_empty_tables(meta);
+  check_index_range(meta);
+  check_packed_tables(lgr, meta);
+  check_string_tables(meta);
+  check_chunks(meta, features, uncompressed_block_size);
+  check_categories(meta);
+  auto offsets = check_partitioning(meta);
+
+  auto num_dir = meta.directories().size() - 1;
+  auto num_lnk = meta.symlink_table().size();
+  auto num_reg_unique = meta.chunk_table().size() - 1;
+  size_t num_reg_shared = 0;
+
+  auto opts = meta.options();
+
+  if (opts) {
+    check_options(*opts);
+  } else {
+    if (meta.shared_files_table()) {
+      DWARFS_THROW(runtime_error,
+                   "shared_files_table present but options missing");
     }
 
-    check_empty_tables(meta);
-    check_index_range(meta);
-    check_packed_tables(lgr, meta);
-    check_string_tables(meta);
-    check_chunks(meta, features);
-    auto offsets = check_partitioning(meta);
+    if (meta.dir_entries()) {
+      DWARFS_THROW(runtime_error, "dir_entries present but options missing");
+    }
+  }
 
-    auto num_dir = meta.directories().size() - 1;
-    auto num_lnk = meta.symlink_table().size();
-    auto num_reg_unique = meta.chunk_table().size() - 1;
-    size_t num_reg_shared = 0;
+  if (auto history = meta.metadata_version_history()) {
+    check_history(*history);
+  }
 
-    if (auto sfp = meta.shared_files_table()) {
-      if (meta.options() and meta.options()->packed_shared_files_table()) {
-        num_reg_shared =
-            std::accumulate(sfp->begin(), sfp->end(), 2 * sfp->size());
-        num_reg_unique -= sfp->size();
-      } else {
-        if (!std::ranges::is_sorted(*sfp)) {
+  if (auto sfp = meta.shared_files_table()) {
+    if (opts->packed_shared_files_table()) {
+      num_reg_shared =
+          std::accumulate(sfp->begin(), sfp->end(), 2 * sfp->size());
+      if (std::cmp_greater(sfp->size(), num_reg_unique)) {
+        DWARFS_THROW(runtime_error,
+                     "too many shared files in packed shared_files_table");
+      }
+      num_reg_unique -= sfp->size();
+    } else {
+      if (!std::ranges::is_sorted(*sfp)) {
+        DWARFS_THROW(runtime_error,
+                     "unpacked shared_files_table is not sorted");
+      }
+      num_reg_shared = sfp->size();
+      if (!sfp->empty()) {
+        if (std::cmp_greater(sfp->back() + 1, num_reg_unique)) {
           DWARFS_THROW(runtime_error,
-                       "unpacked shared_files_table is not sorted");
+                       "too many shared files in shared_files_table");
         }
-        num_reg_shared = sfp->size();
-        if (!sfp->empty()) {
-          num_reg_unique -= sfp->back() + 1;
-        }
+        num_reg_unique -= sfp->back() + 1;
       }
     }
+  }
 
-    size_t num_dev = meta.devices() ? meta.devices()->size() : 0;
+  // check_partitioning() only determines partition points for the known
+  // inode ranks; make sure no entry has a rank beyond the last one.
+  auto const num_partitioned = meta.dir_entries()
+                                   ? meta.inodes().size()
+                                   : meta.entry_table_v2_2().size();
 
-    if (num_dir != offsets[1]) {
-      DWARFS_THROW(runtime_error,
-                   fmt::format("wrong number of directories: {} != {}", num_dir,
-                               offsets[1]));
-    }
+  if (offsets.back() != num_partitioned) {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("unexpected inode rank in table: {} != {}",
+                             offsets.back(), num_partitioned));
+  }
 
-    if (num_lnk != offsets[2] - offsets[1]) {
-      DWARFS_THROW(runtime_error,
-                   fmt::format("wrong number of links: {} != {}", num_lnk,
-                               offsets[2] - offsets[1]));
-    }
+  if (num_dir != offsets[1]) {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("wrong number of directories: {} != {}", num_dir,
+                             offsets[1]));
+  }
 
-    if (num_reg_unique + num_reg_shared != offsets[3] - offsets[2]) {
-      DWARFS_THROW(runtime_error,
-                   fmt::format("wrong number of files: {} + {} != {}",
-                               num_reg_unique, num_reg_shared,
-                               offsets[3] - offsets[2]));
-    }
+  if (num_lnk != offsets[2] - offsets[1]) {
+    DWARFS_THROW(runtime_error, fmt::format("wrong number of links: {} != {}",
+                                            num_lnk, offsets[2] - offsets[1]));
+  }
 
-    if (num_dev != offsets[4] - offsets[3]) {
-      DWARFS_THROW(runtime_error,
-                   fmt::format("wrong number of devices: {} != {}", num_dev,
-                               offsets[4] - offsets[3]));
-    }
+  if (num_reg_unique + num_reg_shared != offsets[3] - offsets[2]) {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("wrong number of files: {} + {} != {}",
+                             num_reg_unique, num_reg_shared,
+                             offsets[3] - offsets[2]));
+  }
 
-    if (!meta.dir_entries()) {
-      for (auto ino : meta.inodes()) {
-        auto mode = meta.modes()[ino.mode_index()];
-        auto i = ino.inode_v2_2();
-        int base = mode_rank(mode);
+  size_t const num_dev = get_device_count(meta);
 
-        if (i < offsets[base] ||
-            (i >= offsets[base + 1] && i > offsets[base])) {
-          DWARFS_THROW(runtime_error, "inode_v2_2 out of range");
-        }
+  if (num_dev != offsets[4] - offsets[3]) {
+    DWARFS_THROW(runtime_error, fmt::format("wrong number of devices: {} != {}",
+                                            num_dev, offsets[4] - offsets[3]));
+  }
+
+  if (!meta.dir_entries()) {
+    for (auto ino : meta.inodes()) {
+      auto mode = meta.modes()[ino.mode_index()];
+      auto i = ino.inode_v2_2();
+      int base = mode_rank(mode);
+
+      if (i < offsets[base] || (i >= offsets[base + 1] && i > offsets[base])) {
+        DWARFS_THROW(runtime_error, "inode_v2_2 out of range");
       }
     }
   }
@@ -851,16 +1170,20 @@ global_metadata::global_metadata(logger& lgr, Meta const& meta)
                  ? string_table(lgr, "names", *meta_.compact_names())
                  : string_table(meta_.names())} {}
 
-void global_metadata::check_consistency(logger& lgr, Meta const& meta) {
-  check_metadata(lgr, meta, true);
+void global_metadata::check_consistency(
+    logger& lgr, Meta const& meta,
+    std::span<std::optional<std::size_t> const> uncompressed_block_size) {
+  check_metadata(lgr, meta, uncompressed_block_size);
 }
 
-void global_metadata::check_consistency(logger& lgr) const {
-  check_consistency(lgr, meta_);
+void global_metadata::check_consistency(
+    logger& lgr,
+    std::span<std::optional<std::size_t> const> uncompressed_block_size) const {
+  check_consistency(lgr, meta_, uncompressed_block_size);
 }
 
 uint32_t global_metadata::first_dir_entry(uint32_t ino) const {
-  return directories_[ino].first_entry();
+  return directories_.at(ino).first_entry();
 }
 
 uint32_t global_metadata::first_non_empty_dir_entry(uint32_t ino) const {
@@ -1124,6 +1447,13 @@ dir_entry_view_impl::from_dir_entry_index(uint32_t self_index,
                                          name_type);
 }
 
+dir_entry_view_impl
+dir_entry_view_impl::from_dir_entry_index(uint32_t self_index,
+                                          global_metadata const& g,
+                                          entry_name_type name_type) {
+  return make_dir_entry_view<stack_ctor>(self_index, g, name_type);
+}
+
 std::shared_ptr<dir_entry_view_impl> dir_entry_view_impl::parent() const {
   if (is_root()) {
     return nullptr;
@@ -1151,12 +1481,8 @@ std::string dir_entry_view_impl::path() const {
 }
 
 std::string dir_entry_view_impl::unix_path() const {
-  static constexpr char preferred =
-      static_cast<char>(std::filesystem::path::preferred_separator);
-  auto p = path();
-  if constexpr (preferred != '/') {
-    std::ranges::replace(p, preferred, '/');
-  }
+  std::string p;
+  append_to(p);
   return p;
 }
 
@@ -1169,13 +1495,23 @@ std::filesystem::path dir_entry_view_impl::fs_path() const {
 }
 
 void dir_entry_view_impl::append_to(std::filesystem::path& p) const {
-  if (auto ev = parent()) {
-    if (!ev->is_root()) {
-      ev->append_to(p);
-    }
-  }
   if (!is_root()) {
+    auto ev = from_dir_entry_index(parent_index_, *g_);
+    if (!ev.is_root()) {
+      ev.append_to(p);
+    }
     p /= string_to_u8string(name());
+  }
+}
+
+void dir_entry_view_impl::append_to(std::string& p) const {
+  if (!is_root()) {
+    auto ev = from_dir_entry_index(parent_index_, *g_);
+    if (!ev.is_root()) {
+      ev.append_to(p);
+      p += '/';
+    }
+    p += name();
   }
 }
 

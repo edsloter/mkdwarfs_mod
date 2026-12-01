@@ -34,6 +34,8 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -62,14 +64,118 @@ class basic_chunked_append_only_vector {
   using const_iterator =
       detail::index_based_const_iterator<basic_chunked_append_only_vector>;
 
-  static constexpr std::size_t
-      chunk_elements_raw = MaxChunkBytes / sizeof(T) > 0
-                               ? MaxChunkBytes / sizeof(T)
-                               : 1;
+  static constexpr std::size_t chunk_elements_raw =
+      std::max<std::size_t>(MaxChunkBytes / sizeof(T), 1);
   static constexpr std::size_t chunk_elements =
       PowerOfTwoElementsPerChunk ? std::bit_floor(chunk_elements_raw)
                                  : chunk_elements_raw;
   static constexpr std::size_t chunk_bytes = chunk_elements * sizeof(T);
+
+ private:
+  struct chunk_deleter {
+    void operator()(T* p) const noexcept {
+      std::allocator<T>{}.deallocate(p, chunk_elements);
+    }
+  };
+
+  using chunk_ptr = std::unique_ptr<T, chunk_deleter>;
+
+  [[nodiscard]] static chunk_ptr allocate_chunk() {
+    return chunk_ptr{std::allocator<T>{}.allocate(chunk_elements)};
+  }
+
+ public:
+  class drain_type {
+   public:
+    drain_type(drain_type const&) = delete;
+    drain_type& operator=(drain_type const&) = delete;
+
+    drain_type(drain_type&& other) noexcept
+        : chunks_{std::move(other.chunks_)}
+        , size_{std::exchange(other.size_, 0)}
+        , next_chunk_index_{std::exchange(other.next_chunk_index_, 0)}
+        , current_chunk_index_{std::exchange(other.current_chunk_index_, 0)}
+        , current_chunk_size_{std::exchange(other.current_chunk_size_, 0)} {}
+
+    drain_type& operator=(drain_type&& other) noexcept {
+      if (this != &other) {
+        clear();
+        chunks_ = std::move(other.chunks_);
+        size_ = std::exchange(other.size_, 0);
+        next_chunk_index_ = std::exchange(other.next_chunk_index_, 0);
+        current_chunk_index_ = std::exchange(other.current_chunk_index_, 0);
+        current_chunk_size_ = std::exchange(other.current_chunk_size_, 0);
+      }
+      return *this;
+    }
+
+    ~drain_type() { clear(); }
+
+    // The returned span remains valid until the next call to next_chunk(),
+    // or until this drain object is moved from or destroyed.
+    [[nodiscard]] std::optional<std::span<T>> next_chunk() noexcept {
+      release_current_chunk();
+
+      if (next_chunk_index_ >= chunks_.size()) {
+        return std::nullopt;
+      }
+
+      size_type const remaining = size_ - next_chunk_index_ * chunk_elements;
+      size_type const n =
+          remaining < chunk_elements ? remaining : chunk_elements;
+
+      current_chunk_index_ = next_chunk_index_++;
+      current_chunk_size_ = n;
+
+      return std::span<T>{chunks_[current_chunk_index_].get(), n};
+    }
+
+   private:
+    friend class basic_chunked_append_only_vector;
+
+    drain_type(std::vector<chunk_ptr>&& chunks, size_type size) noexcept
+        : chunks_{std::move(chunks)}
+        , size_{size} {}
+
+    void release_current_chunk() noexcept {
+      if (current_chunk_size_ == 0) {
+        return;
+      }
+
+      auto& current = chunks_[current_chunk_index_];
+      for (size_type offset = 0; offset < current_chunk_size_; ++offset) {
+        std::destroy_at(current.get() + offset);
+      }
+      current.reset();
+      current_chunk_size_ = 0;
+    }
+
+    void clear() noexcept {
+      release_current_chunk();
+
+      for (size_type chunk_index = next_chunk_index_;
+           chunk_index < chunks_.size(); ++chunk_index) {
+        size_type const remaining = size_ - chunk_index * chunk_elements;
+        size_type const n =
+            remaining < chunk_elements ? remaining : chunk_elements;
+        auto& current = chunks_[chunk_index];
+        for (size_type offset = 0; offset < n; ++offset) {
+          std::destroy_at(current.get() + offset);
+        }
+        current.reset();
+      }
+
+      chunks_.clear();
+      size_ = 0;
+      next_chunk_index_ = 0;
+    }
+
+    std::vector<chunk_ptr> chunks_;
+    size_type size_{0};
+    size_type next_chunk_index_{0};
+    size_type current_chunk_index_{0};
+    size_type current_chunk_size_{0};
+  };
 
   basic_chunked_append_only_vector() = default;
   ~basic_chunked_append_only_vector() { clear(); }
@@ -95,24 +201,28 @@ class basic_chunked_append_only_vector {
     return *this;
   }
 
-  [[nodiscard]] iterator begin() noexcept { return iterator{this, 0}; }
+  [[nodiscard]] iterator begin() noexcept {
+    return iterator::from_index(*this, 0);
+  }
 
-  [[nodiscard]] iterator end() noexcept { return iterator{this, size()}; }
+  [[nodiscard]] iterator end() noexcept {
+    return iterator::from_index(*this, size());
+  }
 
   [[nodiscard]] const_iterator begin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator end() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] const_iterator cbegin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator cend() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] auto rbegin() noexcept {
@@ -141,6 +251,9 @@ class basic_chunked_append_only_vector {
 
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] size_type size() const noexcept { return size_; }
+  [[nodiscard]] size_type capacity() const noexcept {
+    return chunks_.size() * chunk_elements;
+  }
 
   void swap(basic_chunked_append_only_vector& other) noexcept {
     std::swap(chunks_, other.chunks_);
@@ -193,7 +306,7 @@ class basic_chunked_append_only_vector {
     return (*this)[size_ - 1];
   }
 
-  template <class... Args>
+  template <typename... Args>
   reference emplace_back(Args&&... args) {
     ensure_capacity_for_one_more();
     auto [c, o] = locate(size_);
@@ -202,6 +315,13 @@ class basic_chunked_append_only_vector {
     ++size_;
     return *p;
   }
+
+  // Transfer ownership of all chunks to a destructive chunk iterator.
+  [[nodiscard]] drain_type drain() && noexcept {
+    return drain_type{std::move(chunks_), std::exchange(size_, 0)};
+  }
+
+  [[nodiscard]] drain_type drain() & = delete;
 
   void clear() noexcept {
     destroy_constructed_elements();
@@ -224,7 +344,7 @@ class basic_chunked_append_only_vector {
       chunks_.resize(needed_chunks);
     } else if (new_size > size_) {
       while (new_size > chunks_.size() * chunk_elements) {
-        chunks_.push_back(std::make_unique<chunk>());
+        chunks_.push_back(allocate_chunk());
       }
 
       size_type const old_size = size_;
@@ -247,30 +367,23 @@ class basic_chunked_append_only_vector {
   }
 
  private:
-  struct chunk {
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays)
-    alignas(T) std::byte storage[chunk_elements][sizeof(T)];
-  };
-
   [[nodiscard]] static constexpr std::pair<size_type, size_type>
   locate(size_type i) noexcept {
     return {i / chunk_elements, i % chunk_elements};
   }
 
   [[nodiscard]] T* ptr_at(size_type chunk_index, size_type offset) noexcept {
-    auto* raw = &chunks_[chunk_index]->storage[offset];
-    return std::launder(reinterpret_cast<T*>(raw));
+    return chunks_[chunk_index].get() + offset;
   }
 
   [[nodiscard]] T const*
   ptr_at(size_type chunk_index, size_type offset) const noexcept {
-    auto const* raw = &chunks_[chunk_index]->storage[offset];
-    return std::launder(reinterpret_cast<T const*>(raw));
+    return chunks_[chunk_index].get() + offset;
   }
 
   void ensure_capacity_for_one_more() {
     if (size_ == chunks_.size() * chunk_elements) {
-      chunks_.push_back(std::make_unique<chunk>());
+      chunks_.push_back(allocate_chunk());
     }
   }
 
@@ -288,11 +401,11 @@ class basic_chunked_append_only_vector {
     }
   }
 
-  std::vector<std::unique_ptr<chunk>> chunks_;
+  std::vector<chunk_ptr> chunks_;
   size_type size_{0};
 };
 
 template <typename T>
-using chunked_append_only_vector = basic_chunked_append_only_vector<T, 4096>;
+using chunked_append_only_vector = basic_chunked_append_only_vector<T, 65536>;
 
 } // namespace dwarfs::container

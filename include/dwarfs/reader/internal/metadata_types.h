@@ -29,22 +29,24 @@
 #pragma once
 
 #include <cassert>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
+#include <optional>
+#include <span>
 #include <string>
 #include <variant>
-
-#include <boost/iterator/iterator_facade.hpp>
 
 #include <thrift/lib/cpp2/frozen/FrozenUtil.h>
 
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_type.h>
-#include <dwarfs/metadata_defs.h>
 #include <dwarfs/types.h>
 
 #include <dwarfs/internal/packed_ptr.h>
+#include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/internal/string_table.h>
 
 #include <dwarfs/gen-cpp-lite/metadata_layouts.h>
@@ -69,8 +71,12 @@ class global_metadata {
 
   global_metadata(logger& lgr, Meta const& meta);
 
-  static void check_consistency(logger& lgr, Meta const& meta);
-  void check_consistency(logger& lgr) const;
+  static void check_consistency(
+      logger& lgr, Meta const& meta,
+      std::span<std::optional<std::size_t> const> uncompressed_block_size);
+  void
+  check_consistency(logger& lgr, std::span<std::optional<std::size_t> const>
+                                     uncompressed_block_size) const;
 
   Meta const& meta() const { return meta_; }
 
@@ -163,6 +169,10 @@ class dir_entry_view_impl {
                        global_metadata const& g,
                        entry_name_type name_type = entry_name_type::other);
 
+  static dir_entry_view_impl
+  from_dir_entry_index(uint32_t self_index, global_metadata const& g,
+                       entry_name_type name_type = entry_name_type::other);
+
   static std::string name(uint32_t index, global_metadata const& g);
 
   std::string name() const;
@@ -179,6 +189,7 @@ class dir_entry_view_impl {
   std::wstring wpath() const;
 
   void append_to(std::filesystem::path& p) const;
+  void append_to(std::string& p) const;
 
   uint32_t self_index() const { return self_index_; }
   uint32_t parent_index() const { return parent_index_; }
@@ -202,118 +213,134 @@ class dir_entry_view_impl {
       g_;
 };
 
-class chunk_view {
+class chunk_range_context {
+ public:
   using Meta =
       ::apache::thrift::frozen::MappedFrozen<thrift::metadata::metadata>;
+  using Codec = dwarfs::internal::sparse_chunk_codec;
 
- public:
-  chunk_view() = default;
-  chunk_view(Meta const* meta,
-             ::apache::thrift::frozen::View<thrift::metadata::chunk> v) {
-    auto const b = v.block();
-    auto const o = v.offset();
-    auto const s = v.size();
-    auto const hole_ix = meta->hole_block_index();
+  chunk_range_context(Meta const& meta, Codec const& codec)
+      : meta_{&meta}
+      , codec_{&codec} {}
 
-    if (hole_ix.has_value() && b == *hole_ix) { // this is a hole
-      block_ = 0;
-      offset_ = 0;
-      if (o == kChunkOffsetIsLargeHole) {
-        assert(meta->large_hole_size().has_value());
-        assert(s < meta->large_hole_size()->size());
-        bits_ = (*meta->large_hole_size())[s];
-      } else {
-        auto const block_size = meta->block_size();
-        assert(std::has_single_bit(block_size));
-        assert(o < block_size);
-        bits_ = (static_cast<uint64_t>(s) * block_size) + o;
-      }
-      bits_ |= kChunkBitsHoleBit;
-    } else { // this is data
-      block_ = b;
-      offset_ = o;
-      bits_ = s;
-    }
+  auto decode_chunk(uint32_t chunk_index) const {
+    return codec_->decode(meta_->chunks()[chunk_index]);
   }
-
-  bool is_data() const { return (bits_ & kChunkBitsHoleBit) == 0; }
-
-  bool is_hole() const {
-    return (bits_ & kChunkBitsHoleBit) == kChunkBitsHoleBit;
-  }
-
-  uint32_t block() const {
-    assert(is_data());
-    return block_;
-  }
-
-  uint32_t offset() const {
-    assert(is_data());
-    return offset_;
-  }
-
-  file_off_t size() const { return bits_ & kChunkBitsSizeMask; }
 
  private:
-  uint32_t block_{0};
-  uint32_t offset_{0};
-  uint64_t bits_{0};
+  Meta const* meta_;
+  Codec const* codec_;
 };
 
 class chunk_range {
-  using Meta =
-      ::apache::thrift::frozen::MappedFrozen<thrift::metadata::metadata>;
-
   friend class internal::metadata_v2_data;
 
  public:
-  class iterator
-      : public boost::iterator_facade<iterator, chunk_view const,
-                                      boost::random_access_traversal_tag> {
+  class iterator {
    public:
+    using iterator_category = std::input_iterator_tag;
+    using iterator_concept = std::random_access_iterator_tag;
+    using value_type = dwarfs::internal::sparse_chunk;
+    using difference_type = std::ptrdiff_t;
+    using reference = value_type;
+
+    class arrow_proxy {
+     public:
+      explicit arrow_proxy(value_type value)
+          : value_{value} {}
+
+      value_type const* operator->() const noexcept {
+        return std::addressof(value_);
+      }
+
+     private:
+      value_type value_;
+    };
+
+    using pointer = arrow_proxy;
+
     iterator() = default;
 
-    iterator(iterator const& other)
-        : meta_(other.meta_)
-        , it_(other.it_) {}
+    reference operator*() const { return ctx_->decode_chunk(it_); }
+
+    arrow_proxy operator->() const { return arrow_proxy{operator*()}; }
+
+    reference operator[](difference_type n) const { return *(*this + n); }
+
+    iterator& operator++() {
+      ++it_;
+      return *this;
+    }
+
+    iterator operator++(int) {
+      auto copy = *this;
+      ++*this;
+      return copy;
+    }
+
+    iterator& operator--() {
+      --it_;
+      return *this;
+    }
+
+    iterator operator--(int) {
+      auto copy = *this;
+      --*this;
+      return copy;
+    }
+
+    iterator& operator+=(difference_type n) {
+      it_ = static_cast<uint32_t>(static_cast<difference_type>(it_) + n);
+      return *this;
+    }
+
+    iterator& operator-=(difference_type n) { return *this += -n; }
+
+    friend iterator operator+(iterator it, difference_type n) {
+      it += n;
+      return it;
+    }
+
+    friend iterator operator+(difference_type n, iterator it) {
+      it += n;
+      return it;
+    }
+
+    friend iterator operator-(iterator it, difference_type n) {
+      it -= n;
+      return it;
+    }
+
+    friend difference_type operator-(iterator const& lhs, iterator const& rhs) {
+      assert(lhs.ctx_ == rhs.ctx_);
+      return static_cast<difference_type>(lhs.it_) -
+             static_cast<difference_type>(rhs.it_);
+    }
+
+    friend bool operator==(iterator const& lhs, iterator const& rhs) {
+      assert(lhs.ctx_ == rhs.ctx_);
+      return lhs.it_ == rhs.it_;
+    }
+
+    friend auto operator<=>(iterator const& lhs, iterator const& rhs) {
+      assert(lhs.ctx_ == rhs.ctx_);
+      return lhs.it_ <=> rhs.it_;
+    }
 
    private:
-    friend class boost::iterator_core_access;
     friend class chunk_range;
 
-    iterator(Meta const* meta, uint32_t it)
-        : meta_{meta}
+    iterator(chunk_range_context const* ctx, uint32_t it)
+        : ctx_{ctx}
         , it_{it} {}
 
-    bool equal(iterator const& other) const {
-      return meta_ == other.meta_ && it_ == other.it_;
-    }
-
-    void increment() { ++it_; }
-
-    void decrement() { --it_; }
-
-    void advance(difference_type n) { it_ += n; }
-
-    difference_type distance_to(iterator const& other) const {
-      return static_cast<difference_type>(other.it_) -
-             static_cast<difference_type>(it_);
-    }
-
-    // TODO: this is nasty; can we do this without boost::iterator_facade?
-    chunk_view const& dereference() const {
-      view_ = chunk_view(meta_, meta_->chunks()[it_]);
-      return view_;
-    }
-
-    Meta const* meta_;
+    chunk_range_context const* ctx_{nullptr};
     uint32_t it_{0};
-    mutable chunk_view view_;
   };
 
-  iterator begin() const { return {meta_, begin_}; }
+  iterator begin() const { return {ctx_, begin_}; }
 
-  iterator end() const { return {meta_, end_}; }
+  iterator end() const { return {ctx_, end_}; }
 
   size_t size() const { return end_ - begin_; }
 
@@ -322,15 +349,17 @@ class chunk_range {
  private:
   chunk_range() = default;
 
-  chunk_range(Meta const& meta, uint32_t begin, uint32_t end)
-      : meta_(&meta)
-      , begin_(begin)
-      , end_(end) {}
+  chunk_range(chunk_range_context const& ctx, uint32_t begin, uint32_t end)
+      : ctx_{&ctx}
+      , begin_{begin}
+      , end_{end} {}
 
-  Meta const* meta_{nullptr};
+  chunk_range_context const* ctx_{nullptr};
   uint32_t begin_{0};
   uint32_t end_{0};
 };
+
+static_assert(std::random_access_iterator<chunk_range::iterator>);
 
 } // namespace reader::internal
 

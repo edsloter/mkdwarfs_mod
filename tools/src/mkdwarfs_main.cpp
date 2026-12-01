@@ -75,7 +75,7 @@
 #include <dwarfs/os_access.h>
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/filesystem_v2.h>
-#include <dwarfs/sorted_array_map.h>
+#include <dwarfs/container/sorted_array_map.h>
 #include <dwarfs/string.h>
 #include <dwarfs/terminal.h>
 #include <dwarfs/thread_pool.h>
@@ -118,14 +118,14 @@ constexpr auto kProgressModeSimple = "simple"sv;
 constexpr auto kProgressModeAscii = "ascii"sv;
 constexpr auto kProgressModeUnicode = "unicode"sv;
 
-constexpr sorted_array_map progress_modes{
+constexpr container::sorted_array_map progress_modes{
     std::pair{kProgressModeNone, writer::console_writer::NONE},
     std::pair{kProgressModeSimple, writer::console_writer::SIMPLE},
     std::pair{kProgressModeAscii, writer::console_writer::ASCII},
     std::pair{kProgressModeUnicode, writer::console_writer::UNICODE},
 };
 
-constexpr sorted_array_map debug_filter_modes{
+constexpr container::sorted_array_map debug_filter_modes{
     std::pair{"included"sv, writer::debug_filter_mode::INCLUDED},
     std::pair{"included-files"sv, writer::debug_filter_mode::INCLUDED_FILES},
     std::pair{"excluded"sv, writer::debug_filter_mode::EXCLUDED},
@@ -483,7 +483,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
        force_overwrite = false, no_history = false, no_sparse_files = false,
        no_history_timestamps = false, no_history_command_line = false,
        rebuild_metadata = false, change_block_size = false, no_check = false,
-       file_dedup = false, checkpoint_resume = false, checkpoint_keep = false;
+       file_dedup = false, checkpoint_resume = false, checkpoint_keep = false,
+       no_dedupe = false;
   unsigned level;
   int compress_niceness;
   uint16_t uid, gid;
@@ -493,7 +494,6 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   integral_value_parser<unsigned> window_size_parser(0, 24);
   integral_value_parser<unsigned> window_step_parser(0, 8);
   integral_value_parser<unsigned> bloom_filter_size_parser(0, 10);
-  writer::fragment_order_parser order_parser(iol.file);
   block_compressor_parser compressor_parser;
 
   writer::scanner_options options;
@@ -694,6 +694,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po::value<bool>(&file_dedup)->zero_tokens(),
         "enable file-level deduplication (on by default without "
         "--dedup-global; must be explicitly enabled with --dedup-global)")
+    ("no-dedupe",
+        po::value<bool>(&no_dedupe)->zero_tokens(),
+        "turn off file-level deduplication")
     ("min",
         po::value<std::string>(&dedup_min_str),
         "minimum CDC chunk size for multi-pass dedup (requires --dedup-global; "
@@ -1065,14 +1068,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     rw_opts.no_check = no_check;
   }
 
-  if (file_hash_algo == "none") {
-    options.file_hash_algorithm.reset();
-  } else if (checksum::is_available(file_hash_algo)) {
-    options.file_hash_algorithm = file_hash_algo;
-  } else {
-    iol.err << "error: unknown file hash function '" << file_hash_algo << "'\n";
-    return 1;
-  }
+  options.hash_files = !no_dedupe && !(dedup_global != "off" && !file_dedup);
 
   if (vm.count("max-similarity-size")) {
     auto size = parse_size_with_unit(max_similarity_size);
@@ -1159,8 +1155,6 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   if (!filter.empty()) {
     rule_filter =
         std::make_unique<writer::rule_based_entry_filter>(lgr, iol.file);
-
-    rule_filter->set_root_path(path);
 
     for (auto const& rule : filter) {
       auto srule = sys_string_to_string(rule);
@@ -1303,6 +1297,15 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   }
 
   LOG_PROXY(debug_logger_policy, lgr);
+
+  if (vm.count("file-hash")) {
+    LOG_WARN << "the '--file-hash' option is deprecated and will be removed in "
+                "a future version";
+    if (file_hash_algo == "none") {
+      LOG_WARN << "use '--no-dedupe' instead of '--file-hash=none'";
+      options.hash_files = false;
+    }
+  }
 
   if (options.hollow_filesystem) {
     LOG_WARN
@@ -1659,11 +1662,11 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       {
         auto tv = LOG_TIMED_VERBOSE;
 
-        if (auto num_errors = input_filesystem->check(
+        if (auto res = input_filesystem->check(
                 reader::filesystem_check_level::CHECKSUM);
-            num_errors != 0) {
-          LOG_ERROR << "input filesystem is corrupt: detected " << num_errors
-                    << " error(s)";
+            !res.passed()) {
+          LOG_ERROR << "input filesystem is corrupt: detected "
+                    << res.error_count << " error(s)";
           return 1;
         }
 
@@ -1721,6 +1724,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   }
 
   writer::category_parser cp(cat_resolver, accepted_categories);
+
+  writer::fragment_order_parser order_parser(lgr, iol.file);
 
   try {
     {
@@ -1887,7 +1892,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                << "segmented sequentially for reproducibility";
 
       if (!file_dedup) {
-        options.file_hash_algorithm.reset();
+        options.hash_files = false;
         LOG_INFO << "file-level deduplication disabled (use --file-dedup to "
                     "re-enable)";
       }
@@ -2030,7 +2035,21 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         s.add_filter(std::move(rule_filter));
       }
 
-      s.scan(*fsw, path, prog, input_list, iol.file, extra_deps);
+      std::vector<writer::scan_source> sources;
+
+      if (input_list) {
+        for (auto const& p : *input_list) {
+          sources.push_back({.path = p, .mode = writer::scan_source_mode::entry});
+        }
+      } else {
+        sources.push_back({.path = path, .mode = writer::scan_source_mode::contents});
+      }
+
+      s.scan(*fsw,
+             {.sources = std::move(sources),
+              .fa = iol.file,
+              .extra_deps = extra_deps},
+             prog);
 
       options.inode.categorizer_mgr.reset();
     }

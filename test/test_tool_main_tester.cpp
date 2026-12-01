@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/string.h>
 #include <dwarfs/util.h>
 
@@ -39,6 +40,26 @@ struct locale_setup_helper {
 };
 
 inline void setup_locale() { static locale_setup_helper helper; }
+
+void add_root_dir_to(test::os_access_mock& os) {
+  os.add("", {1, 040755, 1, 0, 0, 10, kNoRdev, 0, 0, 0});
+}
+
+std::shared_ptr<test::os_access_mock>
+make_image_os(std::string image, std::string const& image_file) {
+  auto os = std::make_shared<test::os_access_mock>();
+  add_root_dir_to(*os);
+  os->add_file(image_file, std::move(image));
+  return os;
+}
+
+template <typename Tester>
+Tester
+make_tester_with_image(std::string image, std::string const& image_file) {
+  auto t = Tester{make_image_os(image, image_file)};
+  t.fa->set_file(image_file, std::move(image));
+  return t;
+}
 
 } // namespace
 
@@ -74,13 +95,6 @@ std::ostream& operator<<(std::ostream& os, path_type m) {
   return os;
 }
 
-void tool_main_test::SetUp() {
-  setup_locale();
-  iol = std::make_unique<test::test_iolayer>();
-}
-
-void tool_main_test::TearDown() { iol.reset(); }
-
 tester_common::tester_common(main_ptr_t mp, std::string toolname,
                              std::shared_ptr<test::os_access_mock> pos)
     : fa{std::make_shared<test::test_file_access>()}
@@ -104,6 +118,38 @@ int tester_common::run(std::string const& args) {
   return run(test::parse_args(args));
 }
 
+void tester_common::add_root_dir() { add_root_dir_to(*os); }
+
+std::string tester_common::get_file(std::string const& path) const {
+  auto contents = fa->get_file(path);
+  if (!contents) {
+    throw std::runtime_error("file not found: " + path);
+  }
+  return std::move(contents.value());
+}
+
+std::string
+tester_common::set_input_list(input_mode mode, std::string const& list) {
+  switch (mode) {
+  case input_mode::from_file: {
+    std::string const input_file{"input_list.txt"};
+    fa->set_file(input_file, list);
+    return input_file;
+  }
+
+  case input_mode::from_stdin:
+    iol->set_in(list);
+    return "-";
+  }
+
+  throw std::runtime_error("invalid input mode");
+}
+
+std::string tester_common::safe_log_level_opt(logger::level_type level) const {
+  level = std::min(level, kMaxSupportedLogLevel);
+  return "--log-level=" + std::string{logger::level_name(level)};
+}
+
 mkdwarfs_tester::mkdwarfs_tester(std::shared_ptr<test::os_access_mock> pos)
     : tester_common(tool::mkdwarfs_main, "mkdwarfs", std::move(pos)) {}
 
@@ -114,27 +160,31 @@ mkdwarfs_tester mkdwarfs_tester::create_empty() {
   return mkdwarfs_tester(std::make_shared<test::os_access_mock>());
 }
 
-void mkdwarfs_tester::add_stream_logger(std::ostream& st,
-                                        logger::level_type level) {
+mkdwarfs_tester
+mkdwarfs_tester::create_with_image(std::string image,
+                                   std::string const& image_file) {
+  return make_tester_with_image<mkdwarfs_tester>(std::move(image), image_file);
+}
+
+void tester_common::add_stream_logger(std::ostream& st,
+                                      logger::level_type level) {
+  level = std::min(level, kMaxSupportedLogLevel);
   lgr = std::make_unique<stream_logger>(std::make_shared<test::test_terminal>(),
                                         st, *os,
                                         logger_options{.threshold = level});
-}
-
-void mkdwarfs_tester::add_root_dir() {
-  os->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
 }
 
 void mkdwarfs_tester::add_special_files(bool with_regular_files) {
   if (with_regular_files) {
     static constexpr file_stat::off_type const size = 10;
     std::string data(size, 'x');
-    os->add("suid", {1001, 0104755, 1, 0, 0, size, 0, 3333, 2222, 1111}, data);
-    os->add("sgid", {1002, 0102755, 1, 0, 0, size, 0, 0, 0, 0}, data);
-    os->add("sticky", {1003, 0101755, 1, 0, 0, size, 0, 0, 0, 0}, data);
+    os->add("suid", {1001, 0104755, 1, 0, 0, size, kNoRdev, 3333, 2222, 1111},
+            data);
+    os->add("sgid", {1002, 0102755, 1, 0, 0, size, kNoRdev, 0, 0, 0}, data);
+    os->add("sticky", {1003, 0101755, 1, 0, 0, size, kNoRdev, 0, 0, 0}, data);
   }
-  os->add("block", {1004, 060666, 1, 0, 0, 0, 77, 0, 0, 0}, std::string{});
-  os->add("sock", {1005, 0140666, 1, 0, 0, 0, 0, 0, 0, 0}, std::string{});
+  os->add("block", {1004, 060666, 1, 0, 0, 0, {0, 77}, 0, 0, 0}, std::string{});
+  os->add("sock", {1005, 0140666, 1, 0, 0, 0, kNoRdev, 0, 0, 0}, std::string{});
 }
 
 std::vector<std::pair<fs::path, std::string>>
@@ -185,10 +235,10 @@ mkdwarfs_tester::add_random_file_tree(random_file_tree_options const& opt) {
         case 1:
           data = test::loremipsum(size);
           break;
-        case 3:
+        case 2:
           data = text_gen.generate(size);
           break;
-        case 4:
+        case 3:
           data = binary_gen.generate(size);
           break;
         }
@@ -198,20 +248,11 @@ mkdwarfs_tester::add_random_file_tree(random_file_tree_options const& opt) {
 
         if (opt.with_errors) {
           auto failpath = fs::path{"/"} / f;
-          switch (rng() % 8) {
-          case 0:
-            os->set_access_fail(failpath);
-            [[fallthrough]];
-          case 1:
-          case 2:
+          if (rng() % 4 == 0) {
             os->set_map_file_error(
                 failpath,
                 std::make_exception_ptr(std::runtime_error("map_file_error")),
                 rng() % 4);
-            break;
-
-          default:
-            break;
           }
         }
       }
@@ -243,8 +284,8 @@ void mkdwarfs_tester::add_test_file_tree(bool with_regular_files) {
 }
 
 reader::filesystem_v2
-mkdwarfs_tester::fs_from_data(std::string data,
-                              reader::filesystem_options const& opt) {
+tester_common::fs_from_data(std::string data,
+                            reader::filesystem_options const& opt) {
   if (!lgr) {
     lgr = std::make_unique<test::test_logger>();
   }
@@ -253,8 +294,8 @@ mkdwarfs_tester::fs_from_data(std::string data,
 }
 
 reader::filesystem_v2
-mkdwarfs_tester::fs_from_file(std::string path,
-                              reader::filesystem_options const& opt) {
+tester_common::fs_from_file(std::string path,
+                            reader::filesystem_options const& opt) {
   auto fsimage = fa->get_file(path);
   if (!fsimage) {
     throw std::runtime_error("file not found: " + path);
@@ -263,7 +304,7 @@ mkdwarfs_tester::fs_from_file(std::string path,
 }
 
 reader::filesystem_v2
-mkdwarfs_tester::fs_from_stdout(reader::filesystem_options const& opt) {
+tester_common::fs_from_stdout(reader::filesystem_options const& opt) {
   return fs_from_data(out(), opt);
 }
 
@@ -273,11 +314,10 @@ dwarfsck_tester::dwarfsck_tester(std::shared_ptr<test::os_access_mock> pos)
 dwarfsck_tester::dwarfsck_tester()
     : dwarfsck_tester(std::make_shared<test::os_access_mock>()) {}
 
-dwarfsck_tester dwarfsck_tester::create_with_image(std::string image) {
-  auto os = std::make_shared<test::os_access_mock>();
-  os->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  os->add_file("image.dwarfs", std::move(image));
-  return dwarfsck_tester(std::move(os));
+dwarfsck_tester
+dwarfsck_tester::create_with_image(std::string image,
+                                   std::string const& image_file) {
+  return make_tester_with_image<dwarfsck_tester>(std::move(image), image_file);
 }
 
 dwarfsck_tester dwarfsck_tester::create_with_image() {
@@ -293,30 +333,14 @@ dwarfsextract_tester::dwarfsextract_tester()
     : dwarfsextract_tester(std::make_shared<test::os_access_mock>()) {}
 
 dwarfsextract_tester
-dwarfsextract_tester::create_with_image(std::string image) {
-  auto os = std::make_shared<test::os_access_mock>();
-  os->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  os->add_file("image.dwarfs", std::move(image));
-  return dwarfsextract_tester(std::move(os));
+dwarfsextract_tester::create_with_image(std::string image,
+                                        std::string const& image_file) {
+  return make_tester_with_image<dwarfsextract_tester>(std::move(image),
+                                                      image_file);
 }
 
 dwarfsextract_tester dwarfsextract_tester::create_with_image() {
   return create_with_image(build_test_image());
-}
-
-int mkdwarfs_main_test::run(std::vector<std::string> args) {
-  args.insert(args.begin(), "mkdwarfs");
-  return tool::main_adapter(tool::mkdwarfs_main)(args, iol->get());
-}
-
-int dwarfsck_main_test::run(std::vector<std::string> args) {
-  args.insert(args.begin(), "dwarfsck");
-  return tool::main_adapter(tool::dwarfsck_main)(args, iol->get());
-}
-
-int dwarfsextract_main_test::run(std::vector<std::string> args) {
-  args.insert(args.begin(), "dwarfsextract");
-  return tool::main_adapter(tool::dwarfsextract_main)(args, iol->get());
 }
 
 std::string
@@ -326,7 +350,7 @@ build_test_image(std::vector<std::string> extra_args,
   for (auto const& [name, contents] : extra_files) {
     t.fa->set_file(name, contents);
   }
-  std::vector<std::string> args = {"-i", "/", "-o", "-"};
+  std::vector<std::string> args = {"-i", "/", "-o", "-", "-l1"};
   args.insert(args.end(), extra_args.begin(), extra_args.end());
   if (t.run(args) != 0) {
     throw std::runtime_error("failed to build test image:\n" + t.err());
@@ -335,15 +359,25 @@ build_test_image(std::vector<std::string> extra_args,
 }
 
 std::tuple<std::optional<reader::filesystem_v2>, mkdwarfs_tester>
-build_with_args(std::vector<std::string> opt_args) {
+build_with_args(std::vector<std::string> opt_args,
+                bool const sync_output_image) {
   std::string const image_file = "test.dwarfs";
   mkdwarfs_tester t;
+  if (sync_output_image) {
+    t.fa->sync_files_to(*t.os);
+  }
   std::vector<std::string> args = {"-i", "/", "-o", image_file};
   args.insert(args.end(), opt_args.begin(), opt_args.end());
   if (t.run(args) != 0) {
     return {std::nullopt, std::move(t)};
   }
   return {t.fs_from_file(image_file), std::move(t)};
+}
+
+std::set<fs::path> get_all_fs_paths(reader::filesystem_v2 const& fs) {
+  std::set<fs::path> paths;
+  fs.walk([&](auto const& e) { paths.insert(e.fs_path()); });
+  return paths;
 }
 
 std::set<uint64_t> get_all_fs_times(reader::filesystem_v2 const& fs) {
@@ -377,10 +411,7 @@ std::set<uint64_t> get_all_fs_gids(reader::filesystem_v2 const& fs) {
 
 std::unordered_map<std::string, std::string>
 get_md5_checksums(std::string image) {
-  auto os = std::make_shared<test::os_access_mock>();
-  os->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  os->add_file("image.dwarfs", std::move(image));
-  auto t = dwarfsck_tester(std::move(os));
+  auto t = dwarfsck_tester::create_with_image(std::move(image));
   if (t.run({"image.dwarfs", "--checksum=md5"}) != 0) {
     throw std::runtime_error("Failed to run dwarfsck: " + t.err());
   }
@@ -402,6 +433,26 @@ get_md5_checksums(std::string image) {
   }
 
   return checksums;
-};
+}
+
+nlohmann::json fsinfo_json(reader::filesystem_v2 const& fs, int level) {
+  return fs.info_as_json(
+      {.features = reader::fsinfo_features::for_level(level)});
+}
+
+nlohmann::json fsinfo_json_features(reader::filesystem_v2 const& fs) {
+  return fs.info_as_json(
+      {.features = {reader::fsinfo_feature::metadata_summary}})["features"];
+}
+
+nlohmann::json fsinfo_json_metadata(reader::filesystem_v2 const& fs) {
+  return fs.info_as_json(
+      {.features = {
+           reader::fsinfo_feature::metadata_full_dump}})["full_metadata"];
+}
+
+std::string fsinfo_dump(reader::filesystem_v2 const& fs, int level) {
+  return fs.dump({.features = reader::fsinfo_features::for_level(level)});
+}
 
 } // namespace dwarfs::test

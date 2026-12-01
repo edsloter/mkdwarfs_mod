@@ -28,8 +28,8 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
-#include <string_view>
 
 #include <boost/container_hash/hash.hpp>
 
@@ -40,7 +40,7 @@
 #include <dwarfs/writer/internal/entry_id.h>
 #include <dwarfs/writer/internal/entry_type.h>
 #include <dwarfs/writer/internal/inode_id.h>
-#include <dwarfs/writer/internal/unique_inode_id.h>
+#include <dwarfs/writer/internal/inode_identity.h>
 
 #include <dwarfs/gen-cpp-lite/metadata_types.h>
 
@@ -138,8 +138,10 @@ class entry_handle_base {
   bool has_parent() const;
   basic_entry_handle<Mut> parent() const;
   std::filesystem::path fs_path() const;
+  std::filesystem::path logical_fs_path() const;
   std::string path_as_string() const;
   std::string unix_dpath() const;
+  std::string logical_path() const;
   std::string name() const;
   std::size_t path_component_index() const;
   bool less_revpath(basic_entry_handle<mutability::const_> rhs) const;
@@ -147,7 +149,7 @@ class entry_handle_base {
   file_size_info size_info() const;
   entry_type type() const;
   void update(internal::global_entry_data& data) const;
-  unique_inode_id get_unique_inode_id() const;
+  inode_identity get_inode_identity() const;
   file_stat::nlink_type num_hard_links() const;
   std::optional<std::uint64_t> inode_num() const;
 
@@ -155,17 +157,11 @@ class entry_handle_base {
     requires is_mutable;
   void scan(os_access const& os, internal::progress& prog)
     requires is_mutable;
-  void set_empty()
-    requires is_mutable;
-  void set_entry_index(std::size_t index)
-    requires is_mutable;
   void set_inode_num(std::uint64_t ino)
     requires is_mutable;
   void
   walk(std::function<void(basic_entry_handle<mutability::mutable_>)> const& f)
     requires is_mutable;
-
-  std::optional<std::size_t> entry_index() const;
 
   void pack(thrift::metadata::metadata::inodes_member_type::reference entry_v2,
             internal::global_entry_data const& data,
@@ -269,13 +265,14 @@ class basic_file_handle final : public detail::entry_handle_base<Mut> {
 
   file_id id() const { return file_id{this->base_id()}; }
 
-  std::string_view hash() const;
+  std::span<std::byte const> digest() const;
+
+  std::optional<std::size_t> digest_index() const;
 
   void create_data()
     requires is_mutable;
 
-  void scan(file_view const& mm, internal::progress& prog,
-            std::optional<std::string> const& hash_alg)
+  void scan(file_view const& mm, internal::progress& prog, bool hash_files)
     requires is_mutable;
 
   void set_invalid()
@@ -313,6 +310,10 @@ class basic_dir_handle final : public detail::entry_handle_base<Mut> {
 
   dir_id id() const { return dir_id{this->base_id()}; }
 
+  void set_entry_index(std::size_t index)
+    requires is_mutable;
+  std::optional<std::size_t> entry_index() const;
+
   entry_handle find(std::filesystem::path const& path)
     requires is_mutable;
 
@@ -344,7 +345,7 @@ class basic_link_handle final : public detail::entry_handle_base<Mut> {
 
   link_id id() const { return link_id{this->base_id()}; }
 
-  std::string linkname() const;
+  std::string_view linkname() const;
 };
 
 template <detail::mutability Mut>
@@ -362,7 +363,7 @@ class basic_device_handle final : public detail::entry_handle_base<Mut> {
 
   device_id id() const { return device_id{this->base_id()}; }
 
-  std::uint64_t posix_device_id() const;
+  device_number represented_device() const;
 };
 
 template <detail::mutability Mut>

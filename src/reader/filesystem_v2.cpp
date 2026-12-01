@@ -40,6 +40,8 @@
 
 #include <fmt/format.h>
 
+#include <range/v3/view/enumerate.hpp>
+
 #include <dwarfs/block_decompressor.h>
 #include <dwarfs/error.h>
 #include <dwarfs/file_view.h>
@@ -54,6 +56,7 @@
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/reader/fsinfo_options.h>
+#include <dwarfs/superblock_editor.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
@@ -147,13 +150,18 @@ class section_wrapper {
       : fv_{fv}
       , sec_{sec} {}
 
-  std::optional<block_decompressor> try_get_block_decompressor() {
+  std::optional<block_decompressor> try_get_block_decompressor(logger& lgr) {
     try {
       return get_block_decompressor();
-    } catch (std::exception const&) { // NOLINT(bugprone-empty-catch)
+    } catch (unsupported_compression_error const& e) {
+      LOG_PROXY(debug_logger_policy, lgr);
+      LOG_VERBOSE << e.what() << " (in section " << sec_.description() << ")";
+      return std::nullopt;
+    } catch (std::exception const& e) {
+      LOG_PROXY(debug_logger_policy, lgr);
+      LOG_ERROR << e.what() << " (in section " << sec_.description() << ")";
+      return std::nullopt;
     }
-
-    return std::nullopt;
   }
 
   size_t get_uncompressed_size() {
@@ -209,6 +217,8 @@ class section_wrapper {
 
 std::tuple<section_wrapper::section_data, metadata_v2>
 make_metadata(logger& lgr, file_view const& mm, section_map const& sections,
+              std::optional<std::span<std::optional<std::size_t> const>>
+                  uncompressed_block_size,
               metadata_options const& options, int inode_offset,
               mlock_mode lock_mode, bool force_consistency_check,
               std::shared_ptr<performance_monitor const> const& perfmon) {
@@ -253,7 +263,8 @@ make_metadata(logger& lgr, file_view const& mm, section_map const& sections,
 
   return {meta_buffer,
           metadata_v2{lgr, schema_buffer.span(), meta_buffer.span(), options,
-                      inode_offset, force_consistency_check, perfmon}};
+                      uncompressed_block_size, inode_offset,
+                      force_consistency_check, perfmon}};
 }
 
 } // namespace
@@ -265,7 +276,8 @@ class filesystem_ final {
               filesystem_options const& options,
               std::shared_ptr<performance_monitor const> const& perfmon);
 
-  int check(filesystem_check_level level, size_t num_threads) const;
+  filesystem_check_result
+  check(filesystem_check_level level, size_t num_threads) const;
   void
   dump(std::ostream& os, fsinfo_options const& opts, history const& hist) const;
   std::string dump(fsinfo_options const& opts, history const& hist) const;
@@ -288,6 +300,10 @@ class filesystem_ final {
                     std::error_code& ec) const;
   file_stat getattr(inode_view entry) const;
   file_stat getattr(inode_view entry, getattr_options const& opts) const;
+  duplication_info
+  get_duplication_info(inode_view entry, std::error_code& ec) const;
+  duplication_info get_duplication_info(inode_view entry) const;
+  device_number get_device(inode_view entry, std::error_code& ec) const;
   bool access(inode_view entry, int mode, file_stat::uid_type uid,
               file_stat::gid_type gid) const;
   void access(inode_view entry, int mode, file_stat::uid_type uid,
@@ -343,6 +359,8 @@ class filesystem_ final {
   }
   size_t num_blocks() const { return ir_.num_blocks(); }
   size_t block_size() const { return meta_.block_size(); }
+  file_off_t image_offset() const { return make_fs_parser().image_offset(); }
+  file_size_t image_size() const { return make_fs_parser().image_size(); }
   bool has_symlinks() const { return meta_.has_symlinks(); }
   bool has_sparse_files() const { return meta_.has_sparse_files(); }
   history get_history() const;
@@ -417,11 +435,47 @@ class filesystem_ final {
     return ir_.read_raw_block_data(block_no, offset, size);
   }
 
+  bool has_superblock() const { return superblock_section_.has_value(); }
+
+  std::uint64_t image_size_alignment() const {
+    if (auto sbe = get_superblock_editor()) {
+      return sbe->fs_size_alignment();
+    }
+    return 1;
+  }
+
+  filesystem_digests digests() const {
+    filesystem_digests r;
+    if (auto sbe = get_superblock_editor()) {
+      r.algorithm = sbe->digest_algo();
+      r.scheme_version = sbe->digest_scheme_version();
+      r.attr_digest = sbe->attr_digest();
+      r.tree_digest = sbe->tree_digest();
+    }
+    return r;
+  }
+
+  std::string filesystem_label() const {
+    if (auto sbe = get_superblock_editor()) {
+      return std::string{sbe->fs_label()};
+    }
+    return {};
+  }
+
+  std::optional<std::string> filesystem_uuid() const {
+    if (auto sbe = get_superblock_editor()) {
+      return sbe->fs_uuid();
+    }
+    return std::nullopt;
+  }
+
  private:
   filesystem_parser make_fs_parser() const {
     return filesystem_parser(LOG_GET_LOGGER, mm_, image_offset_,
                              options_.image_size);
   }
+
+  std::optional<superblock_editor> get_superblock_editor() const;
 
   size_t get_max_cache_blocks() const {
     return options_.block_cache.max_bytes / meta_.block_size();
@@ -455,6 +509,7 @@ class filesystem_ final {
   filesystem_options const options_;
   filesystem_version version_;
   bool has_valid_section_index_{false};
+  std::optional<fs_section> superblock_section_;
   PERFMON_CLS_PROXY_DECL
   PERFMON_CLS_TIMER_DECL(find_path)
   PERFMON_CLS_TIMER_DECL(find_inode)
@@ -463,6 +518,9 @@ class filesystem_ final {
   PERFMON_CLS_TIMER_DECL(getattr_ec)
   PERFMON_CLS_TIMER_DECL(getattr_opts)
   PERFMON_CLS_TIMER_DECL(getattr_opts_ec)
+  PERFMON_CLS_TIMER_DECL(get_duplication_info)
+  PERFMON_CLS_TIMER_DECL(get_duplication_info_ec)
+  PERFMON_CLS_TIMER_DECL(get_device_ec)
   PERFMON_CLS_TIMER_DECL(access)
   PERFMON_CLS_TIMER_DECL(access_ec)
   PERFMON_CLS_TIMER_DECL(opendir)
@@ -565,6 +623,9 @@ filesystem_<LoggerPolicy>::filesystem_(
     PERFMON_CLS_TIMER_INIT(getattr_ec)
     PERFMON_CLS_TIMER_INIT(getattr_opts)
     PERFMON_CLS_TIMER_INIT(getattr_opts_ec)
+    PERFMON_CLS_TIMER_INIT(get_duplication_info)
+    PERFMON_CLS_TIMER_INIT(get_duplication_info_ec)
+    PERFMON_CLS_TIMER_INIT(get_device_ec)
     PERFMON_CLS_TIMER_INIT(access)
     PERFMON_CLS_TIMER_INIT(access_ec)
     PERFMON_CLS_TIMER_INIT(opendir)
@@ -594,18 +655,37 @@ filesystem_<LoggerPolicy>::filesystem_(
     has_valid_section_index_ = true;
   }
 
+  bool const force_consistency_check =
+      !parser.has_checksums() || options.metadata.check_consistency;
+
   header_ = parser.header();
   version_ = parser.fs_version();
 
   section_map sections;
+  std::vector<std::optional<std::size_t>> uncompressed_block_size;
 
   while (auto s = parser.next_section()) {
     if (s->type() == section_type::BLOCK) {
-      // Don't use check_section() here because it'll trigger the lazy
-      // section to load, defeating the purpose of the section index.
-      // See github issue #183.
-      LOG_DEBUG << "section " << s->name() << " @ " << s->start() << " ["
-                << s->length() << " bytes]";
+      // Don't use check_section() here unless `force_consistency_check` is
+      // set, because it'll trigger the lazy section to load, defeating the
+      // purpose of the section index. See github issue #183.
+
+      if (force_consistency_check) {
+        LOG_VERBOSE << "checking section " << s->name() << " @ " << s->start()
+                    << " [" << s->length() << " bytes]";
+        check_section(*s);
+
+        auto& uncompressed_size = uncompressed_block_size.emplace_back();
+
+        try {
+          uncompressed_size = section_wrapper(mm_, *s).get_uncompressed_size();
+        } catch (std::exception const& e) {
+          LOG_ERROR << exception_str(e) << " in section " << s->description();
+        }
+      } else {
+        LOG_DEBUG << "section " << s->name() << " @ " << s->start() << " ["
+                  << s->length() << " bytes]";
+      }
 
       cache.insert(*s);
     } else {
@@ -630,8 +710,12 @@ filesystem_<LoggerPolicy>::filesystem_(
   }
 
   std::tie(meta_buffer_, meta_) =
-      make_metadata(lgr, mm_, sections, options.metadata, options.inode_offset,
-                    options.lock_mode, !parser.has_checksums(), perfmon);
+      make_metadata(lgr, mm_, sections,
+                    force_consistency_check
+                        ? std::make_optional(std::span(uncompressed_block_size))
+                        : std::nullopt,
+                    options.metadata, options.inode_offset, options.lock_mode,
+                    force_consistency_check, perfmon);
 
   LOG_DEBUG << "read " << cache.block_count() << " blocks and " << meta_.size()
             << " bytes of metadata";
@@ -643,6 +727,15 @@ filesystem_<LoggerPolicy>::filesystem_(
 
   if (auto it = sections.find(section_type::HISTORY); it != sections.end()) {
     history_sections_ = std::move(it->second);
+  }
+
+  if (auto it = sections.find(section_type::SUPERBLOCK); it != sections.end()) {
+    auto const& sv = it->second;
+    assert(sv.size() == 1);
+    auto const& sb = sv.front();
+    if (sb.check_fast_mm(mm_)) {
+      superblock_section_.emplace(sb);
+    }
   }
 }
 
@@ -661,67 +754,153 @@ history filesystem_<LoggerPolicy>::get_history() const {
 }
 
 template <typename LoggerPolicy>
-int filesystem_<LoggerPolicy>::check(filesystem_check_level level,
-                                     size_t num_threads) const {
+filesystem_check_result
+filesystem_<LoggerPolicy>::check(filesystem_check_level level,
+                                 size_t num_threads) const {
   auto parser = make_fs_parser();
 
+  struct parse_result {
+    fs_section section;
+    filesystem_check_result::result_type result{};
+  };
+
   worker_group wg(LOG_GET_LOGGER, os_, "fscheck", {.num_workers = num_threads});
-  std::vector<std::future<fs_section>> sections;
+  std::vector<std::future<parse_result>> sections;
 
   while (auto sp = parser.next_section()) {
     check_section(*sp);
 
-    std::packaged_task<fs_section()> task{[this, level, s = std::move(*sp)] {
+    std::packaged_task<parse_result()> task{[this, level,
+                                             sec = std::move(*sp)] {
+      parse_result res{
+          .section = std::move(sec),
+          .result = filesystem_check_result::result_type::passed,
+      };
+
+      auto const& s = res.section;
       auto seg = s.segment(mm_);
+
       if (level == filesystem_check_level::INTEGRITY ||
           level == filesystem_check_level::FULL) {
         fs_section_checker checker(seg);
         if (!checker.verify(s)) {
-          DWARFS_THROW(runtime_error,
-                       "integrity check error in section: " + s.name());
+          res.result = filesystem_check_result::result_type::integrity_failed;
         }
       } else {
         if (!s.check_fast(seg)) {
-          DWARFS_THROW(runtime_error, "checksum error in section: " + s.name());
+          res.result = filesystem_check_result::result_type::checksum_failed;
         }
       }
 
-      return s;
+      return res;
     }};
 
     sections.emplace_back(task.get_future());
     wg.add_job(std::move(task));
   }
 
+  filesystem_check_result result;
+  std::vector<std::optional<std::size_t>> uncompressed_block_size;
   std::unordered_set<section_type> seen;
-  int errors = 0;
 
-  for (auto& sf : sections) {
+  for (auto&& sf : sections) {
+    auto& sinfo = result.section_results.emplace_back();
+
     try {
-      auto s = sf.get();
+      auto&& pr = sf.get();
+      auto const& s = pr.section;
+
+      sinfo.offset = s.start();
+      sinfo.length = s.length();
+      sinfo.number = s.section_number();
+      sinfo.type = s.type();
+      sinfo.compression = s.compression();
+      sinfo.check_result = pr.result;
+
+      if (pr.result != filesystem_check_result::result_type::passed) {
+        LOG_ERROR << to_string(pr.result) << " in section: " << s.name();
+        ++result.error_count;
+        continue;
+      }
 
       if (s.type() != section_type::BLOCK &&
           s.type() != section_type::HISTORY) {
         if (!seen.emplace(s.type()).second) {
-          DWARFS_THROW(runtime_error, "duplicate section: " + s.name());
+          LOG_ERROR << "duplicate section: " << s.name();
+          pr.result = filesystem_check_result::result_type::duplicate_section;
+          ++result.error_count;
+          continue;
+        }
+      }
+
+      if (level == filesystem_check_level::FULL) {
+        auto section = section_wrapper(mm_, s);
+        std::optional<std::size_t> uncompressed_size;
+
+        try {
+          uncompressed_size = section.get_uncompressed_size();
+        } catch (std::exception const& e) {
+          LOG_ERROR << exception_str(e) << " in section " << s.description();
+          pr.result =
+              filesystem_check_result::result_type::decompression_failed;
+          ++result.error_count;
+        }
+
+        if (s.type() == section_type::BLOCK) {
+          uncompressed_block_size.emplace_back(uncompressed_size);
         }
       }
     } catch (std::exception const& e) {
       LOG_ERROR << exception_str(e);
-      ++errors;
+      sinfo.check_result =
+          filesystem_check_result::result_type::unexpected_error;
+      ++result.error_count;
+    }
+  }
+
+  {
+    std::unordered_set<filesystem_check_result::result_type> seen;
+
+    for (auto& sinfo : result.section_results) {
+      if (sinfo.check_result != filesystem_check_result::result_type::passed) {
+        if (seen.emplace(sinfo.check_result).second) {
+          result.failure_types.emplace_back(sinfo.check_result);
+        }
+      }
     }
   }
 
   if (level == filesystem_check_level::FULL) {
     try {
-      meta_.check_consistency();
+      meta_.check_consistency(uncompressed_block_size);
     } catch (std::exception const& e) {
       LOG_ERROR << exception_str(e);
-      ++errors;
+      result.failure_types.emplace_back(
+          filesystem_check_result::result_type::metadata_consistency_failed);
+      ++result.error_count;
     }
   }
 
-  return errors;
+  return result;
+}
+
+template <typename LoggerPolicy>
+std::optional<superblock_editor>
+filesystem_<LoggerPolicy>::get_superblock_editor() const {
+  std::optional<superblock_editor> sbe;
+
+  if (superblock_section_) {
+    // Need to keep the segment alive while we read the span.
+    auto seg = superblock_section_->segment(mm_);
+    auto sb_data = seg.span();
+    std::istringstream iss(std::string(
+        reinterpret_cast<char const*>(sb_data.data()), sb_data.size()));
+
+    sbe.emplace();
+    sbe->read(iss);
+  }
+
+  return sbe;
 }
 
 template <typename LoggerPolicy>
@@ -738,6 +917,36 @@ void filesystem_<LoggerPolicy>::dump(std::ostream& os,
     os << "\n";
   }
 
+  if (opts.features.has(fsinfo_feature::superblock)) {
+    if (auto sbe = get_superblock_editor()) {
+      os << "filesystem size alignment: "
+         << size_with_unit(sbe->fs_size_alignment()) << "\n";
+      if (auto const size = sbe->fs_size()) {
+        os << "filesystem size: " << size_with_unit(*size) << "\n";
+      }
+      if (auto const uuid = sbe->fs_uuid()) {
+        os << "filesystem UUID: " << *uuid << "\n";
+      }
+      if (auto const label = sbe->fs_label(); !label.empty()) {
+        os << "filesystem label: " << label << "\n";
+      }
+      if (auto const algo = sbe->digest_algo();
+          algo != digest_algorithm::UNINITIALIZED) {
+        os << "digests: " << get_digest_algorithm_name(algo)
+           << " (scheme version "
+           << static_cast<int>(sbe->digest_scheme_version()) << ")\n";
+        if (auto const& attr_digest = sbe->attr_digest()) {
+          os << "  attribute digest: " << attr_digest.hex() << "\n";
+        }
+        if (auto const& tree_digest = sbe->tree_digest()) {
+          os << "  tree digest     : " << tree_digest.hex() << "\n";
+        }
+      }
+    } else {
+      os << "no superblock found\n";
+    }
+  }
+
   size_t block_no{0};
 
   if (opts.features.has(fsinfo_feature::section_details)) {
@@ -745,7 +954,7 @@ void filesystem_<LoggerPolicy>::dump(std::ostream& os,
       auto const& s = *sp;
 
       auto section = section_wrapper(mm_, s);
-      auto bd = section.try_get_block_decompressor();
+      auto bd = section.try_get_block_decompressor(LOG_GET_LOGGER);
       std::string block_size;
 
       if (bd) {
@@ -799,7 +1008,20 @@ void filesystem_<LoggerPolicy>::dump(std::ostream& os,
         auto chunks = meta_.get_chunks(inode, ec);
         if (!ec) {
           os << indent << chunks.size() << " chunks in inode " << inode << "\n";
-          ir_.dump(os, indent + "  ", chunks);
+
+          for (auto const& [index, chunk] : ranges::views::enumerate(chunks)) {
+            if (chunk.is_data()) {
+              os << indent << "    [" << index << "] -> DATA ";
+              if (auto cat = meta_.get_block_category(chunk.block())) {
+                os << "[" << *cat << "] ";
+              }
+              os << "(block=" << chunk.block() << ", offset=" << chunk.offset()
+                 << ", size=" << chunk.size() << ")\n";
+            } else {
+              os << indent << "    [" << index
+                 << "] -> HOLE (size=" << chunk.size() << ")\n";
+            }
+          }
         } else {
           LOG_ERROR << "error reading chunks for inode " << inode << ": "
                     << ec.message();
@@ -853,7 +1075,7 @@ filesystem_<LoggerPolicy>::info_as_json(fsinfo_options const& opts,
           {"checksum_ok", checksum_ok},
       };
 
-      auto bd = section.try_get_block_decompressor();
+      auto bd = section.try_get_block_decompressor(LOG_GET_LOGGER);
 
       if (bd) {
         auto uncompressed_size = bd->uncompressed_size();
@@ -989,6 +1211,30 @@ filesystem_<LoggerPolicy>::getattr(inode_view entry,
   return call_ec_throw([&](std::error_code& ec) {
     return meta_.getattr(std::move(entry), opts, ec);
   });
+}
+
+template <typename LoggerPolicy>
+duplication_info
+filesystem_<LoggerPolicy>::get_duplication_info(inode_view entry,
+                                                std::error_code& ec) const {
+  PERFMON_CLS_SCOPED_SECTION(get_duplication_info_ec)
+  return meta_.get_duplication_info(std::move(entry), ec);
+}
+
+template <typename LoggerPolicy>
+duplication_info
+filesystem_<LoggerPolicy>::get_duplication_info(inode_view entry) const {
+  PERFMON_CLS_SCOPED_SECTION(get_duplication_info)
+  return call_ec_throw([&](std::error_code& ec) {
+    return meta_.get_duplication_info(std::move(entry), ec);
+  });
+}
+
+template <typename LoggerPolicy>
+device_number filesystem_<LoggerPolicy>::get_device(inode_view entry,
+                                                    std::error_code& ec) const {
+  PERFMON_CLS_SCOPED_SECTION(get_device_ec)
+  return meta_.get_device(std::move(entry), ec);
 }
 
 template <typename LoggerPolicy>
@@ -1340,6 +1586,16 @@ class filesystem_common_ : public Base {
   getattr(inode_view entry, getattr_options const& opts) const override {
     return fs_.getattr(entry, opts);
   }
+  duplication_info
+  get_duplication_info(inode_view iv, std::error_code& ec) const override {
+    return fs_.get_duplication_info(iv, ec);
+  }
+  duplication_info get_duplication_info(inode_view iv) const override {
+    return fs_.get_duplication_info(iv);
+  }
+  device_number get_device(inode_view iv, std::error_code& ec) const override {
+    return fs_.get_device(iv, ec);
+  }
   bool access(inode_view entry, int mode, file_stat::uid_type uid,
               file_stat::gid_type gid) const override {
     return fs_.access(entry, mode, uid, gid);
@@ -1454,6 +1710,8 @@ class filesystem_common_ : public Base {
   }
   size_t num_blocks() const override { return fs_.num_blocks(); }
   size_t block_size() const override { return fs_.block_size(); }
+  file_off_t image_offset() const override { return fs_.image_offset(); }
+  file_size_t image_size() const override { return fs_.image_size(); }
   bool has_symlinks() const override { return fs_.has_symlinks(); }
   bool has_sparse_files() const override { return fs_.has_sparse_files(); }
   nlohmann::json get_inode_info(inode_view entry) const override {
@@ -1514,7 +1772,8 @@ class filesystem_full_
             lgr, os, std::move(mm), options, perfmon)
       , history_{fs().get_history()} {}
 
-  int check(filesystem_check_level level, size_t num_threads) const override {
+  filesystem_check_result
+  check(filesystem_check_level level, size_t num_threads) const override {
     return fs().check(level, num_threads);
   }
   void dump(std::ostream& os, fsinfo_options const& opts) const override {
@@ -1551,6 +1810,17 @@ class filesystem_full_
                                                size_t size) const override {
     return fs().read_raw_block_data(block_no, offset, size);
   }
+  bool has_superblock() const override { return fs().has_superblock(); }
+  std::uint64_t image_size_alignment() const override {
+    return fs().image_size_alignment();
+  }
+  filesystem_digests digests() const override { return fs().digests(); }
+  std::string filesystem_label() const override {
+    return fs().filesystem_label();
+  }
+  std::optional<std::string> filesystem_uuid() const override {
+    return fs().filesystem_uuid();
+  }
 
  private:
   history history_;
@@ -1580,8 +1850,9 @@ filesystem_v2_lite::filesystem_v2_lite(
     : filesystem_v2_lite(
           make_unique_logging_object<filesystem_v2_lite::impl_lite,
                                      internal::filesystem_lite_,
-                                     logger_policies>(lgr, os, mm, options,
-                                                      perfmon)) {}
+                                     default_logger_policy>(lgr, os, mm,
+                                                            options, perfmon)) {
+}
 
 filesystem_v2::filesystem_v2(logger& lgr, os_access const& os,
                              std::filesystem::path const& path)
@@ -1602,10 +1873,10 @@ filesystem_v2::filesystem_v2(
     logger& lgr, os_access const& os, file_view const& mm,
     filesystem_options const& options,
     std::shared_ptr<performance_monitor const> const& perfmon)
-    : filesystem_v2_lite(
-          make_unique_logging_object<
-              filesystem_v2::impl, internal::filesystem_full_, logger_policies>(
-              lgr, os, mm, options, perfmon)) {}
+    : filesystem_v2_lite(make_unique_logging_object<filesystem_v2::impl,
+                                                    internal::filesystem_full_,
+                                                    default_logger_policy>(
+          lgr, os, mm, options, perfmon)) {}
 
 int filesystem_v2::identify(logger& lgr, os_access const& os,
                             file_view const& mm, std::ostream& output,
@@ -1613,15 +1884,16 @@ int filesystem_v2::identify(logger& lgr, os_access const& os,
                             bool check_integrity, file_off_t image_offset) {
   filesystem_options fsopts;
   fsopts.image_offset = image_offset;
+  fsopts.metadata.check_consistency = true;
   filesystem_v2 fs(lgr, os, mm, fsopts);
 
-  auto errors = fs.check(check_integrity ? filesystem_check_level::FULL
+  auto result = fs.check(check_integrity ? filesystem_check_level::FULL
                                          : filesystem_check_level::CHECKSUM,
                          num_readers);
 
   fs.dump(output, {.features = fsinfo_features::for_level(detail_level)});
 
-  return errors;
+  return result.error_count;
 }
 
 std::optional<file_extents_iterable>
@@ -1635,8 +1907,8 @@ filesystem_v2::header(logger& lgr, file_view const& mm,
   return internal::filesystem_parser(lgr, mm, image_offset).header();
 }
 
-int filesystem_v2::check(filesystem_check_level level,
-                         size_t num_threads) const {
+filesystem_check_result
+filesystem_v2::check(filesystem_check_level level, size_t num_threads) const {
   return full_().check(level, num_threads);
 }
 
@@ -1690,6 +1962,53 @@ filesystem_v2::read_raw_block_data(size_t block_no, size_t offset,
   return full_().read_raw_block_data(block_no, offset, size);
 }
 
+bool filesystem_v2::has_superblock() const { return full_().has_superblock(); }
+
+std::uint64_t filesystem_v2::image_size_alignment() const {
+  return full_().image_size_alignment();
+}
+
+filesystem_digests filesystem_v2::digests() const { return full_().digests(); }
+
+std::string filesystem_v2::filesystem_label() const {
+  return full_().filesystem_label();
+}
+
+std::optional<std::string> filesystem_v2::filesystem_uuid() const {
+  return full_().filesystem_uuid();
+}
+
 auto filesystem_v2::full_() const -> impl const& { return this->as_<impl>(); }
+
+bool filesystem_check_result::passed() const {
+  return error_count == 0 && failure_types.empty() &&
+         std::ranges::all_of(section_results, [](auto const& r) {
+           return r.check_result ==
+                  filesystem_check_result::result_type::passed;
+         });
+}
+
+std::string to_string(filesystem_check_result::result_type value) {
+  switch (value) {
+    using enum filesystem_check_result::result_type;
+  case unknown:
+    return "unknown";
+  case passed:
+    return "passed";
+  case checksum_failed:
+    return "checksum error";
+  case integrity_failed:
+    return "integrity check error";
+  case decompression_failed:
+    return "decompression failed";
+  case duplicate_section:
+    return "duplicate section";
+  case metadata_consistency_failed:
+    return "metadata consistency error";
+  case unexpected_error:
+    return "unexpected error";
+  }
+  DWARFS_PANIC("unhandled filesystem_check_result::result_type value");
+}
 
 } // namespace dwarfs::reader

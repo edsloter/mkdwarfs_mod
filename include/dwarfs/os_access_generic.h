@@ -54,12 +54,15 @@ class os_access_generic : public os_access {
   file_stat symlink_info(std::filesystem::path const& path) const override;
   std::filesystem::path
   read_symlink(std::filesystem::path const& path) const override;
-  file_view open_file(std::filesystem::path const& path) const override;
+  file_view open_file_opts(std::filesystem::path const& path,
+                           open_file_options const& options) const override;
   readonly_memory_mapping map_empty_readonly(size_t size) const override;
   memory_mapping map_empty(size_t size) const override;
   int access(std::filesystem::path const& path, int mode) const override;
   std::filesystem::path
   canonical(std::filesystem::path const& path) const override;
+  std::filesystem::path strict_canonical(std::filesystem::path const& path,
+                                         std::error_code& ec) const override;
   std::filesystem::path current_path() const override;
   std::optional<std::string> getenv(std::string_view name) const override;
   void thread_set_affinity(std::thread::id tid, std::span<int const> cpus,

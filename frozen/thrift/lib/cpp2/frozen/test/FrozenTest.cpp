@@ -8,6 +8,8 @@
  * Marcus Holland-Moritz for use in dwarfs.
  */
 
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <unordered_set>
 
@@ -116,6 +118,9 @@ TEST(Frozen, EndToEnd) {
   EXPECT_EQ(*tom1.age(), view.age().value());
   EXPECT_EQ(*tom1.height(), view.height());
   EXPECT_EQ(view.pets()[0].name(), *tom1.pets()[0].name());
+  auto age = view.age().toStdOptional();
+  static_assert(std::is_same_v<decltype(age), std::optional<int32_t>>);
+  EXPECT_EQ(*tom1.age(), age.value());
   auto& pets = *tom1.pets();
   auto fpets = view.pets();
   ASSERT_EQ(pets.size(), fpets.size());
@@ -499,7 +504,7 @@ TYPED_TEST_P(FrozenLayout, PrintAndClear) {
 
   {
     std::ostringstream oss;
-    layout.print(oss, 0);
+    layout.print(oss);
     auto const& got = oss.str();
     EXPECT_THAT(got, testing::HasSubstr("@ bit "));
     EXPECT_THAT(got, testing::HasSubstr("@ offset "));
@@ -509,7 +514,7 @@ TYPED_TEST_P(FrozenLayout, PrintAndClear) {
 
   {
     std::ostringstream oss;
-    layout.print(oss, 0);
+    layout.print(oss);
     auto const& got = oss.str();
     EXPECT_THAT(got, testing::HasSubstr("empty"));
     EXPECT_THAT(got, testing::HasSubstr("@ start"));
@@ -523,6 +528,32 @@ REGISTER_TYPED_TEST_SUITE_P(FrozenLayout, PrintAndClear);
 using TypesToLayout =
     ::testing::Types<EveryLayout, Person1, TestFixedSizeString>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Frozen, FrozenLayout, TypesToLayout);
+
+TEST(Frozen, ReusedLayoutForInlineScalarStructArrays) {
+  static_assert(detail::can_reuse_item_layout_v<Layout<Ratio>>);
+  static_assert(detail::can_reuse_item_layout_v<Layout<Nesting>>);
+  static_assert(!detail::can_reuse_item_layout_v<Layout<Person1>>);
+
+  std::vector<Nesting> input(513);
+  for (int32_t i = 0; std::cmp_less(i, input.size()); ++i) {
+    *input[i].a()->num() = i % 3 ? i : 0;
+    *input[i].a()->denom() = i % 5 ? -i : 0;
+    *input[i].b()->num() = i == 512 ? std::numeric_limits<int32_t>::min() : i;
+    *input[i].b()->denom() = i == 511 ? std::numeric_limits<int32_t>::max() : 1;
+  }
+
+  auto frozen = freeze(input);
+  EXPECT_EQ(input.size(), frozen.size());
+  EXPECT_EQ(input, frozen.thaw());
+
+  Layout<std::vector<Nesting>> reusable;
+  std::vector<Nesting> small(8);
+  LayoutRoot::layout(small, reusable);
+  LayoutRoot::layout(input, reusable);
+  Layout<std::vector<Nesting>> expected;
+  LayoutRoot::layout(input, expected);
+  EXPECT_EQ(reusable.itemField.layout.bits, expected.itemField.layout.bits);
+}
 
 TEST(Frozen, SparseSchema) {
   {
@@ -552,6 +583,63 @@ TEST(Frozen, DedupedSchema) {
     saveRoot(l, schema);
     EXPECT_LE(schema.getLayouts().size(), 24); // 49 layouts originally
   }
+}
+
+TEST(Frozen, LoadedLayoutPrintsSchemaLayoutIds) {
+  auto source = layout(tom1);
+  EXPECT_THAT(toString(source), Not(HasSubstr("layout #")));
+
+  schema::MemorySchema schema;
+  saveRoot(source, schema);
+
+  Layout<Person1> loaded;
+  loadRoot(loaded, schema);
+
+  auto fieldLayoutId = [&](int16_t fieldId) {
+    const auto& fields = schema.getRootLayout().getFields();
+    const auto it =
+        std::find_if(fields.begin(), fields.end(), [&](const auto& field) {
+          return field.getId() == fieldId;
+        });
+    EXPECT_NE(it, fields.end());
+    return it != fields.end() ? it->getLayoutId()
+                              : LayoutBase::kNoSchemaLayoutId;
+  };
+
+  EXPECT_EQ(loaded.schemaLayoutId, schema.getRootLayoutId());
+  EXPECT_EQ(loaded.nameField.layout.schemaLayoutId, fieldLayoutId(1));
+  EXPECT_EQ(loaded.petsField.layout.schemaLayoutId, fieldLayoutId(4));
+  EXPECT_EQ(toString(source), toString(loaded));
+
+  std::ostringstream annotated;
+  loaded.print(annotated, LayoutPrintOptions{.includeSchemaLayoutIds = true});
+  const auto printed = annotated.str();
+  EXPECT_THAT(
+      printed,
+      HasSubstr("layout #" + std::to_string(schema.getRootLayoutId())));
+  EXPECT_THAT(
+      printed,
+      HasSubstr(
+          "layout #" + std::to_string(loaded.nameField.layout.schemaLayoutId)));
+
+  annotated << loaded;
+  EXPECT_THAT(
+      annotated.str().substr(printed.size()), Not(HasSubstr("layout #")));
+
+  loaded.clear();
+  EXPECT_EQ(loaded.schemaLayoutId, LayoutBase::kNoSchemaLayoutId);
+  std::ostringstream cleared;
+  loaded.print(cleared, LayoutPrintOptions{.includeSchemaLayoutIds = true});
+  EXPECT_THAT(cleared.str(), Not(HasSubstr("layout #")));
+
+  auto pairSource = layout(std::pair{3, 3});
+  schema::MemorySchema pairSchema;
+  saveRoot(pairSource, pairSchema);
+  Layout<std::pair<int, int>> pairLoaded;
+  loadRoot(pairLoaded, pairSchema);
+  EXPECT_EQ(
+      pairLoaded.firstField.layout.schemaLayoutId,
+      pairLoaded.secondField.layout.schemaLayoutId);
 }
 
 TEST(Frozen, TypeHelpers) {

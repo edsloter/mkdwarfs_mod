@@ -34,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +43,7 @@
 
 #include <dwarfs/portability/windows.h>
 
+#include <dwarfs/detail/exception_tracing.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/os_access.h>
@@ -77,16 +79,22 @@ class worker_group_impl_ final : public worker_group_impl {
 
     workers_.reserve(num_workers);
 
-    for (size_t i = 0; i < num_workers; ++i) {
-      workers_.emplace_back([this, niceness = options.niceness,
-                             thread_name_prefix, i, state = sf(i)]() mutable {
-        set_thread_name(fmt::format("{}{}", thread_name_prefix, i + 1));
-        set_thread_niceness(niceness);
-        do_work(*state, niceness > 10);
-      });
-    }
+    try {
+      for (size_t i = 0; i < num_workers; ++i) {
+        workers_.emplace_back([this, niceness = options.niceness,
+                               thread_name_prefix, i, state = sf(i)] mutable {
+          set_thread_name(fmt::format("{}{}", thread_name_prefix, i + 1));
+          set_thread_niceness(niceness);
+          do_work(*state, niceness > 10);
+        });
+      }
 
-    check_set_affinity_from_environment(group_name);
+      check_set_affinity_from_environment(group_name);
+    } catch (...) {
+      // Join any workers that were started before the exception was thrown.
+      stop();
+      throw;
+    }
   }
 
   worker_group_impl_(worker_group_impl_ const&) = delete;
@@ -237,13 +245,29 @@ class worker_group_impl_ final : public worker_group_impl {
 
       queue_space_available_.notify_one();
 
-      try {
+      DWARFS_TRY {
         auto bg = th.background_scope(is_background);
         (*job)(state);
-      } catch (...) {
+      } DWARFS_CATCH(...) {
+#ifdef DWARFS_STACKTRACE_ENABLED
+        std::ostringstream oss;
+        auto const& stacktrace = cpptrace::from_current_exception();
+#ifdef DWARFS_CPPTRACE_HAS_FORMATTING
+        auto formatter = cpptrace::formatter{}.addresses(
+            cpptrace::formatter::address_mode::object);
+        formatter.print(oss, stacktrace, true);
+#else
+        stacktrace.print(oss, true);
+#endif
+#endif
         auto eptr = std::current_exception();
         LOG_FATAL << "exception thrown in worker thread: "
-                  << exception_str(eptr);
+                  << exception_str(eptr)
+#ifdef DWARFS_STACKTRACE_ENABLED
+                  << "\n"
+                  << oss.str()
+#endif
+            ;
 
         std::lock_guard lock(mx_);
         if (!exception_) {
@@ -293,8 +317,8 @@ make_worker_group_impl(logger& lgr, os_access const& os,
                        worker_group_options const& options,
                        worker_group_impl::state_factory&& sf) {
   return make_unique_logging_object<worker_group_impl, worker_group_impl_,
-                                    logger_policies>(lgr, os, group_name,
-                                                     options, std::move(sf));
+                                    default_logger_policy>(
+      lgr, os, group_name, options, std::move(sf));
 }
 
 } // namespace dwarfs::internal::detail

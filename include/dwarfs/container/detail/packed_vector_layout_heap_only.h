@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -38,8 +39,7 @@
 #include <type_traits>
 #include <utility>
 
-#include <dwarfs/bit_view.h>
-
+#include <dwarfs/container/bit_view.h>
 #include <dwarfs/container/detail/packed_field_descriptor.h>
 #include <dwarfs/container/detail/packed_vector_heap_storage.h>
 #include <dwarfs/container/detail/packed_vector_helpers.h>
@@ -76,6 +76,8 @@ class packed_vector_layout_impl<Policy, Value, Underlying,
   using field_encoded_type =
       typename field_descriptor::template field_encoded_type<I>;
 
+  static_assert(std::has_single_bit(capacity_granularity_bytes));
+
   static void dump(std::ostream& os) {
     os << "heap-only layout\n";
     os << "  field count: " << field_count << '\n';
@@ -86,19 +88,15 @@ class packed_vector_layout_impl<Policy, Value, Underlying,
     os << "  max capacity blocks: " << max_capacity_blocks_value << '\n';
   }
 
-  static_assert(std::has_single_bit(capacity_granularity_bytes));
-
   [[nodiscard]] static constexpr auto
   can_store_heap(widths_type const& widths, size_type, size_type) noexcept
       -> bool {
-    if constexpr (!std::same_as<underlying_type, std::uint8_t>) {
-      for (auto const bits : widths) {
-        if (bits > bits_per_block) {
-          return false;
-        }
-      }
+    if constexpr (std::same_as<underlying_type, std::uint8_t>) {
+      return true;
+    } else {
+      return std::ranges::all_of(
+          widths, [](auto bits) { return bits <= bits_per_block; });
     }
-    return true;
   }
 
   packed_vector_layout_impl() { reset_empty(); }

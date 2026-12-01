@@ -31,6 +31,8 @@
 #include <cassert>
 #include <mutex>
 
+#include <utility>
+
 #include <dwarfs/binary_literals.h>
 
 #include <dwarfs/internal/mappable_file.h>
@@ -61,15 +63,24 @@ class zero_filled_mapping {
   std::shared_ptr<readonly_memory_mapping const> mapping_;
 };
 
+std::vector<detail::file_extent_info> logical_data_extents(file_size_t size) {
+  if (size > 0) {
+    return {{extent_kind::data, file_range{0, size}}};
+  }
+  return {};
+}
+
 class mmap_file_view final
     : public detail::file_view_impl,
       public std::enable_shared_from_this<mmap_file_view> {
  public:
   mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
-                 mmap_file_view_options const& opts)
+                 mmap_file_view_options const& opts, file_extent_mode extents)
       : file_{mappable_file::create(ops, path)}
       , path_{path}
-      , extents_{file_.get_extents_noexcept()}
+      , extents_{extents == file_extent_mode::discover
+                     ? file_.get_extents_noexcept()
+                     : logical_data_extents(file_.size())}
       , ops_{ops} {
     if (!opts.max_eager_map_size.has_value() ||
         file_.size() <= opts.max_eager_map_size.value()) {
@@ -106,6 +117,17 @@ class mmap_file_view final
     if (mapping_.has_value()) {
       mapping_->advise(io_advice::dontneed, 0, offset,
                        io_advice_range::exclude_partial, ec);
+    }
+  }
+
+  void
+  advise(io_advice adv, file_range range, std::error_code& ec) const override {
+    ec.clear();
+    if (range.offset() < 0 || range.size() < 0 || range.size() > size() ||
+        range.offset() > size() - range.size()) {
+      ec = make_error_code(std::errc::invalid_argument);
+    } else if (mapping_.has_value() && !range.empty()) {
+      mapping_->advise(adv, range.offset(), range.size(), ec);
     }
   }
 
@@ -245,7 +267,7 @@ bool mmap_file_view::range_is_all_zero(file_range range) const noexcept {
 }
 
 file_segment mmap_file_view::make_zero_filled_segment(file_range range) const {
-  std::call_once(zero_filled_mapping_init_, [this]() {
+  std::call_once(zero_filled_mapping_init_, [this] {
     zero_filled_mapping_ = std::make_unique<zero_filled_mapping>();
   });
 
@@ -257,8 +279,8 @@ file_segment mmap_file_view::segment_at(file_range range) const {
   auto const offset = range.offset();
   auto const size = range.size();
 
-  if (offset < 0 || size == 0 ||
-      std::cmp_greater(offset + size, file_.size())) {
+  if (offset < 0 || size <= 0 || !std::in_range<size_t>(size) ||
+      offset > file_.size() || size > file_.size() - offset) {
     return {};
   }
 
@@ -286,12 +308,13 @@ void mmap_file_view::copy_bytes(void* dest, file_range range,
     return;
   }
 
-  if (dest == nullptr || offset < 0) {
+  if (dest == nullptr || offset < 0 || size < 0) {
     ec = make_error_code(std::errc::invalid_argument);
     return;
   }
 
-  if (std::cmp_greater(offset + size, file_.size())) {
+  if (offset > file_.size() || size > file_.size() - offset ||
+      !std::in_range<size_t>(size)) {
     ec = make_error_code(std::errc::result_out_of_range);
     return;
   }
@@ -307,8 +330,9 @@ void mmap_file_view::copy_bytes(void* dest, file_range range,
 
 file_view
 create_mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
-                      mmap_file_view_options const& opts) {
-  return file_view(std::make_shared<mmap_file_view>(ops, path, opts));
+                      mmap_file_view_options const& opts,
+                      file_extent_mode extents) {
+  return file_view(std::make_shared<mmap_file_view>(ops, path, opts, extents));
 }
 
 file_view

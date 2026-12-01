@@ -32,6 +32,7 @@
 #include <string_view>
 
 #include <dwarfs/file_stat.h>
+#include <dwarfs/fs_source_os.h>
 #include <dwarfs/history_config.h>
 #include <dwarfs/writer/inode_options.h>
 
@@ -56,12 +57,15 @@ struct metadata_options {
   bool pack_symlinks_index{false};
   bool force_pack_string_tables{false};
   bool no_create_timestamp{false};
+  std::optional<std::uint64_t> create_timestamp{};
+  std::optional<file_stat::time_type> max_file_timestamp{};
   bool no_category_names{false};
   bool no_category_metadata{false};
   bool no_metadata_version_history{false};
   bool enable_sparse_files{false};
   bool no_hardlink_table{false};
   size_t inode_size_cache_min_chunk_count{128};
+  std::optional<fs_source_os> source_os_hint{};
 
   static void validate(metadata_options const& opts);
 };

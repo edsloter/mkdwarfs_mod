@@ -21,7 +21,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <cassert>
+#include <iterator>
 #include <numeric>
 #include <ostream>
 #include <sstream>
@@ -34,22 +36,24 @@
 #include <dwarfs/config.h>
 #include <dwarfs/container/chunked_append_only_vector.h>
 #include <dwarfs/container/compact_packed_int_vector.h>
+#include <dwarfs/container/dense_value_index.h>
 #include <dwarfs/container/map_utils.h>
 #include <dwarfs/container/packed_value_traits_optional.h>
 #include <dwarfs/container/pinned_byte_span_store.h>
 #include <dwarfs/container/segmented_packed_int_vector.h>
+#include <dwarfs/container/small_vector.h>
+#include <dwarfs/container/stable_jagged_vector.h>
 #include <dwarfs/conv.h>
-#include <dwarfs/dense_value_index.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/match.h>
-#include <dwarfs/small_vector.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/inode_fragments.h>
 #include <dwarfs/writer/metadata_options.h>
 
 #include <dwarfs/internal/fsst.h>
 #include <dwarfs/internal/synchronized.h>
+#include <dwarfs/writer/internal/chmod_transformer.h>
 #include <dwarfs/writer/internal/entry_id_vector.h>
 #include <dwarfs/writer/internal/entry_storage.h>
 #include <dwarfs/writer/internal/global_entry_data.h>
@@ -91,31 +95,79 @@ template <dwarfs::container::packed_vector_value T,
           std::size_t SegmentSize = 4096>
 using segtor = dwarfs::container::segmented_packed_int_vector<T, SegmentSize>;
 
-template <typename T>
-bool uses_inline_buffer(T const& s) {
-  auto const p = reinterpret_cast<std::uintptr_t>(s.data());
-  auto const b = reinterpret_cast<std::uintptr_t>(&s);
-  auto const e = b + sizeof(s);
-  return b <= p && p < e;
-}
-
-template <typename T>
-std::size_t string_memory_usage(T const& s) {
-  return sizeof(s) + (uses_inline_buffer(s) ? 0 : s.capacity());
-}
-
 class memory_usage_dumper {
  public:
   struct size_info {
     std::string_view label;
     std::size_t bytes;
     std::optional<std::size_t> count;
+    std::optional<std::size_t> capacity;
     bool is_tuple_field;
   };
 
   void add(std::string_view label, std::size_t bytes,
-           std::optional<std::size_t> count = std::nullopt) {
-    sizes_.push_back({label, bytes, count, false});
+           std::optional<std::size_t> count = std::nullopt,
+           std::optional<std::size_t> capacity = std::nullopt) {
+    sizes_.push_back({label, bytes, count, capacity, false});
+  }
+
+  template <typename T>
+  void add(std::string_view label, T const& vec) {
+    std::size_t const count = vec.size();
+    std::size_t size_in_bytes = 0;
+    std::optional<std::size_t> capacity_in_bytes;
+
+    if constexpr (requires { vec.size_in_bytes(); }) {
+      size_in_bytes = vec.size_in_bytes();
+    } else if constexpr (requires { vec.index_size_in_bytes(); }) {
+      size_in_bytes = vec.index_size_in_bytes();
+    } else {
+      size_in_bytes = count * sizeof(typename T::value_type);
+    }
+
+    if constexpr (requires { vec.capacity_in_bytes(); }) {
+      if (auto const cap = vec.capacity_in_bytes(); cap != size_in_bytes) {
+        capacity_in_bytes = cap;
+      }
+    } else if constexpr (requires { vec.index_capacity_in_bytes(); }) {
+      if (auto const cap = vec.index_capacity_in_bytes();
+          cap != size_in_bytes) {
+        capacity_in_bytes = cap;
+      }
+    } else if constexpr (requires { vec.capacity(); }) {
+      if (vec.size() != vec.capacity()) {
+        capacity_in_bytes = vec.capacity() * sizeof(typename T::value_type);
+      }
+    }
+
+    add(label, size_in_bytes, count, capacity_in_bytes);
+  }
+
+  template <typename T>
+  void add(std::string_view label, std::optional<T> const& vec) {
+    if (vec.has_value()) {
+      add(label, *vec);
+    }
+  }
+
+  template <typename T>
+  void add(std::string_view label,
+           container::chunked_append_only_vector<T> const& vec) {
+    static constexpr bool kIsInlineType = requires { vec[0].is_inline(); };
+
+    auto size_in_bytes = sizeof(vec[0]) * vec.size();
+    auto capacity_in_bytes = sizeof(vec[0]) * vec.capacity();
+
+    if constexpr (kIsInlineType) {
+      for (auto const& e : vec) {
+        if (!e.is_inline()) {
+          size_in_bytes += e.size_in_bytes();
+          capacity_in_bytes += e.capacity_in_bytes();
+        }
+      }
+    }
+
+    add(label, size_in_bytes, vec.size(), capacity_in_bytes);
   }
 
   template <typename TupleType>
@@ -126,7 +178,8 @@ class memory_usage_dumper {
     auto const field_bytes = data.field_sizes_in_bytes();
     for (std::size_t i = 0; i < field_labels.size(); ++i) {
       if (field_bytes[i] > 0) {
-        sizes_.push_back({field_labels[i], field_bytes[i], std::nullopt, true});
+        sizes_.push_back({field_labels[i], field_bytes[i], std::nullopt,
+                          std::nullopt, true});
       }
     }
   }
@@ -139,19 +192,35 @@ class memory_usage_dumper {
                           return acc + (si.is_tuple_field ? 0 : si.bytes);
                         });
 
+    auto const total_capacity_bytes = std::accumulate(
+        sizes_.begin(), sizes_.end(), 0ULL,
+        [](std::size_t acc, auto const& si) {
+          return acc + (si.is_tuple_field ? 0 : si.capacity.value_or(si.bytes));
+        });
+
     if (count.has_value()) {
       os << *count << " ";
     }
 
-    os << name << ": " << size_with_unit(total_bytes) << "\n";
+    os << name << ": " << size_with_unit(total_bytes);
 
-    for (auto const& [label, bytes, num, is_tuple_field] : sizes_) {
+    if (total_capacity_bytes != total_bytes) {
+      os << " (capacity: " << size_with_unit(total_capacity_bytes) << ")";
+    }
+
+    os << "\n";
+
+    for (auto const& [label, bytes, num, cap, is_tuple_field] : sizes_) {
       if (bytes > 0) {
         os << (is_tuple_field ? "    " : "  ");
-        if (num.has_value()) {
+        if (num.has_value() && num != count) {
           os << *num << " ";
         }
-        os << label << ": " << size_with_unit(bytes) << "\n";
+        os << label << ": " << size_with_unit(bytes);
+        if (cap.has_value() && *cap != bytes) {
+          os << " (capacity: " << size_with_unit(*cap) << ")";
+        }
+        os << "\n";
       }
     }
   }
@@ -182,27 +251,56 @@ template <typename T>
 using cao_vector = dwarfs::container::chunked_append_only_vector<T>;
 
 template <typename T>
-struct flat_cao_dense_value_index_policy {
-  using store_type = cao_vector<T>;
-  using hash_type = default_value_hash<T>;
+struct flat_std_dense_value_index_policy {
+  using store_type = std::vector<T>;
+  using hash_type = container::default_value_hash<T>;
   using equal_type = std::equal_to<>;
+
   template <typename Hash, typename Equal>
-  using index_type = phmap::flat_hash_set<std::size_t, Hash, Equal>;
+  using index_type = phmap::flat_hash_set<std::uint32_t, Hash, Equal>;
 };
 
 template <typename T>
-using flat_cao_index =
-    dwarfs::basic_dense_value_index<T, flat_cao_dense_value_index_policy>;
+using flat_std_index =
+    container::basic_dense_value_index<T, flat_std_dense_value_index_policy>;
 
 template <typename T>
-std::uint64_t total_cao_id_vec_bytes(cao_vector<T> const& vec) {
-  return std::accumulate(vec.begin(), vec.end(), 0ULL,
-                         [](std::size_t acc, auto const& de) {
-                           return acc +
-                                  (de.is_inline() ? 0 : de.size_in_bytes());
-                         }) +
-         sizeof(vec[0]) * vec.size();
-}
+using stable_string_vector =
+    container::stable_jagged_vector<typename T::value_type>;
+
+template <typename T>
+struct parallel_flat_string_dense_value_index_policy {
+  using store_type = stable_string_vector<T>;
+  using hash_type = container::default_value_hash<T>;
+  using equal_type = std::equal_to<>;
+
+  template <typename Hash, typename Equal>
+  using index_type = phmap::parallel_flat_hash_set<std::uint32_t, Hash, Equal>;
+};
+
+template <typename T>
+using parallel_flat_string_index = container::basic_dense_value_index<
+    T, parallel_flat_string_dense_value_index_policy>;
+
+template <std::size_t ChunkSize>
+struct pinned_byte_span_index_policy_holder {
+  template <typename T>
+  struct policy {
+    static_assert(std::same_as<T, std::span<std::byte const>>);
+
+    using store_type = dwarfs::container::pinned_byte_span_store<ChunkSize>;
+    using hash_type = dwarfs::container::byte_span_hash;
+    using equal_type = dwarfs::container::byte_span_equal;
+
+    template <typename Hash, typename Equal>
+    using index_type = phmap::flat_hash_set<std::uint32_t, Hash, Equal>;
+  };
+};
+
+template <std::size_t ChunkSize>
+using flat_pinned_byte_span_index = container::basic_dense_value_index<
+    std::span<std::byte const>,
+    pinned_byte_span_index_policy_holder<ChunkSize>::template policy>;
 
 struct shared_entry_data {
  public:
@@ -216,13 +314,63 @@ struct shared_entry_data {
     uid_index_.reset();
     gid_index_.reset();
     link_target_index_.reset();
+
+    // these will no longer be modified
+    devices_.shrink_to_fit();
+    modes_.shrink_to_fit();
+    uids_.shrink_to_fit();
+    gids_.shrink_to_fit();
   }
 
   auto set_root_path_component(fs::path const& component)
       -> path_name_storage_tuple {
     utf8_root_path_component_ = path_to_u8string_sanitized(component);
-    native_root_path_component_ = component.native();
+    assert(physical_path_mappings_.empty());
+    physical_path_mappings_.push_back(
+        {component.native(), entry_id{entry_type::E_DIR, 0}});
     return {}; // doesn't matter
+  }
+
+  std::size_t add_physical_path_mapping(fs::path const& path, entry_id anchor,
+                                        bool preserve_inode_identity = false) {
+    DWARFS_CHECK(!physical_path_mappings_.empty(), "root directory not set");
+    DWARFS_CHECK(anchor.valid(), "invalid physical path mapping anchor");
+    physical_path_mapping mapping{path.native(), anchor,
+                                  preserve_inode_identity};
+
+    // Sources sharing a parent directory can reuse the same root mapping. This
+    // is the common case when using multiple inputs, so it's worth saving the
+    // bits otherwise spent on the mapping index. In the unlikely case of a
+    // large number of path mappings, these root mappings are still rare enough
+    // that using a linear search is acceptable.
+    if (anchor == entry_id{entry_type::E_DIR, 0}) {
+      if (auto const it = std::ranges::find(physical_path_mappings_, mapping);
+          it != physical_path_mappings_.end()) {
+        return std::distance(physical_path_mappings_.begin(), it);
+      }
+    }
+
+    auto const index = physical_path_mappings_.size();
+
+    physical_path_mappings_.push_back(std::move(mapping));
+
+    return index;
+  }
+
+  std::size_t physical_mapping_count() const {
+    return physical_path_mappings_.size();
+  }
+
+  struct physical_path_mapping {
+    fs::path::string_type base;
+    entry_id anchor;
+    bool preserve_inode_identity{false};
+
+    bool operator==(physical_path_mapping const&) const = default;
+  };
+
+  physical_path_mapping const& physical_mapping_at(std::size_t index) const {
+    return physical_path_mappings_.at(index);
   }
 
   auto
@@ -279,8 +427,9 @@ struct shared_entry_data {
     append_utf8_component_at(p, index);
   }
 
-  void append_native_root_path_component(fs::path::string_type& p) const {
-    p.append(native_root_path_component_.value());
+  void append_native_mapping_base(fs::path::string_type& p,
+                                  std::size_t index) const {
+    p.append(physical_path_mappings_.at(index).base);
   }
 
   void
@@ -326,7 +475,7 @@ struct shared_entry_data {
     return devices_.at(index);
   }
 
-  auto get_link_target(size_t index) const -> std::string {
+  auto get_link_target(size_t index) const -> std::string_view {
     return link_targets_.at(index);
   }
 
@@ -344,6 +493,12 @@ struct shared_entry_data {
   void sort_all_dir_entries(Predicate const& pred) {
     for (auto& de : dir_entries_) {
       std::ranges::sort(de, pred);
+    }
+  }
+
+  void shrink_all_dir_entries() {
+    for (auto& de : dir_entries_) {
+      de.shrink_to_fit();
     }
   }
 
@@ -403,7 +558,7 @@ struct shared_entry_data {
       );
 
       for (auto const& component : utf8_path_components_) {
-        result.push_back(u8string_to_string(component));
+        result.push_back(u8string_to_string(std::u8string{component}));
       }
 
 #ifdef DWARFS_HANDLE_NATIVE_PATHS
@@ -444,8 +599,9 @@ struct shared_entry_data {
     utf8_path_component_count_ = utf8_path_components_.size();
 
 #ifdef DWARFS_HANDLE_NATIVE_PATHS
-    for (auto& component : native_path_components_) {
-      utf8_path_components_.emplace_back(path_to_u8string_sanitized(component));
+    for (auto const& component : native_path_components_) {
+      utf8_path_components_.emplace_back(
+          path_to_u8string_sanitized(fs::path::string_type{component}));
     }
 #endif
 
@@ -526,10 +682,10 @@ struct shared_entry_data {
   }
 
   std::optional<std::u8string> utf8_root_path_component_;
-  std::optional<fs::path::string_type> native_root_path_component_;
+  std::vector<physical_path_mapping> physical_path_mappings_;
 
-  cao_vector<std::u8string> utf8_path_components_;
-  std::optional<flat_cao_index<std::u8string>> utf8_path_index_{
+  stable_string_vector<std::u8string> utf8_path_components_;
+  std::optional<parallel_flat_string_index<std::u8string>> utf8_path_index_{
       utf8_path_components_};
   std::optional<std::size_t> utf8_path_component_count_;
   std::optional<dwarfs::internal::fsst_encoder::bulk_compression_result>
@@ -537,28 +693,66 @@ struct shared_entry_data {
   std::optional<dwarfs::internal::fsst_decoder> utf8_path_decoder_;
 
 #ifdef DWARFS_HANDLE_NATIVE_PATHS
-  cao_vector<fs::path::string_type> native_path_components_;
-  std::optional<flat_cao_index<fs::path::string_type>> native_path_index_{
-      native_path_components_};
+  stable_string_vector<fs::path::string_type> native_path_components_;
+  std::optional<parallel_flat_string_index<fs::path::string_type>>
+      native_path_index_{native_path_components_};
 #endif
 
-  cao_vector<file_stat::dev_type> devices_;
-  std::optional<flat_cao_index<file_stat::dev_type>> device_index_{devices_};
+  std::vector<file_stat::dev_type> devices_;
+  std::optional<flat_std_index<file_stat::dev_type>> device_index_{devices_};
 
-  cao_vector<file_stat::mode_type> modes_;
-  std::optional<flat_cao_index<file_stat::mode_type>> mode_index_{modes_};
+  std::vector<file_stat::mode_type> modes_;
+  std::optional<flat_std_index<file_stat::mode_type>> mode_index_{modes_};
 
-  cao_vector<file_stat::uid_type> uids_;
-  std::optional<flat_cao_index<file_stat::uid_type>> uid_index_{uids_};
+  std::vector<file_stat::uid_type> uids_;
+  std::optional<flat_std_index<file_stat::uid_type>> uid_index_{uids_};
 
-  cao_vector<file_stat::gid_type> gids_;
-  std::optional<flat_cao_index<file_stat::gid_type>> gid_index_{gids_};
+  std::vector<file_stat::gid_type> gids_;
+  std::optional<flat_std_index<file_stat::gid_type>> gid_index_{gids_};
 
-  cao_vector<std::string> link_targets_;
-  std::optional<flat_cao_index<std::string>> link_target_index_{link_targets_};
+  stable_string_vector<std::string> link_targets_;
+  std::optional<parallel_flat_string_index<std::string>> link_target_index_{
+      link_targets_};
 
   // indexed by dir index, contains all entry ids of the directory
   cao_vector<entry_id_vector> dir_entries_;
+};
+
+class file_digests_data {
+ public:
+  explicit file_digests_data(std::size_t digest_size)
+      : store_{digest_size} {}
+
+  file_digests_data(file_digests_data const&) = delete;
+  file_digests_data& operator=(file_digests_data const&) = delete;
+  file_digests_data(file_digests_data&&) = delete;
+  file_digests_data& operator=(file_digests_data&&) = delete;
+
+  std::size_t digest_size() const { return store_.span_size(); }
+
+  std::size_t size() const { return store_.size(); }
+
+  std::size_t size_in_bytes() const {
+    return store_.size_in_bytes() + index_.index_size_in_bytes();
+  }
+
+  std::size_t add(std::span<std::byte const> digest) {
+    if (digest.size() != digest_size()) [[unlikely]] {
+      DWARFS_PANIC(
+          fmt::format("digest buffer size mismatch: expected {}, got {}",
+                      digest_size(), digest.size()));
+    }
+    return index_.add(digest);
+  }
+
+  std::span<std::byte const> get(std::size_t index) const {
+    return index_.at(index);
+  }
+
+ private:
+  static constexpr std::size_t kFileDigestsChunkSize{512};
+  dwarfs::container::pinned_byte_span_store<kFileDigestsChunkSize> store_;
+  flat_pinned_byte_span_index<kFileDigestsChunkSize> index_{store_};
 };
 
 class packed_entry_data {
@@ -573,11 +767,16 @@ class packed_entry_data {
 
   packed_entry_data(entry_type t, metadata_options const& options)
       : this_type_{t}
+      , keep_uid_{!options.uid.has_value()}
+      , keep_gid_{!options.gid.has_value()}
       , keep_mtime_{!options.timestamp.has_value()}
       , keep_atime_{options.keep_all_times}
       , keep_ctime_{options.keep_all_times}
-      , keep_subsecond_{options.time_resolution.value_or(std::chrono::seconds(
-                            1)) < std::chrono::seconds(1)} {}
+      , keep_subsecond_{options.time_resolution.value_or(
+                            std::chrono::seconds(1)) < std::chrono::seconds(1)}
+      , max_file_timestamp_{options.max_file_timestamp}
+      , chmod_xfm_{chmod_transformer::build_chain(options.chmod_specifiers,
+                                                  options.umask)} {}
 
   static constexpr std::size_t kNlinkMinusOneField = 0;
   static constexpr std::size_t kModeIndexField = 1;
@@ -591,30 +790,64 @@ class packed_entry_data {
   static constexpr std::size_t kStatusChangeTimeSubsecondField = 9;
   static constexpr std::size_t kInodeField = 10;
   static constexpr std::size_t kDeviceIndexField = 11;
+  static constexpr std::size_t kPhysicalMappingField = 12;
   static constexpr std::array kStatCommonFieldNames{
-      "nlink"sv,     "mode"sv,       "uid"sv,       "gid"sv,
-      "atime sec"sv, "atime nsec"sv, "mtime sec"sv, "mtime nsec"sv,
-      "ctime sec"sv, "ctime nsec"sv, "inode"sv,     "device index"sv,
+      "nlink"sv,
+      "mode"sv,
+      "uid"sv,
+      "gid"sv,
+      "atime sec"sv,
+      "atime nsec"sv,
+      "mtime sec"sv,
+      "mtime nsec"sv,
+      "ctime sec"sv,
+      "ctime nsec"sv,
+      "inode"sv,
+      "device index"sv,
+      "physical mapping"sv,
   };
 
   using stat_common_tuple =
       std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                  std::int64_t, std::uint64_t, std::int64_t, std::uint64_t,
-                 std::int64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
+                 std::int64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                 std::size_t>;
+
+  static constexpr std::size_t kRepresentedDeviceMajorField = 0;
+  static constexpr std::size_t kRepresentedDeviceMinorField = 1;
+  static constexpr std::array kRepresentedDeviceFieldNames{
+      "major"sv,
+      "minor"sv,
+  };
+  using represented_device_tuple = std::tuple<std::uint32_t, std::uint32_t>;
 
   bool empty() const { return path_storage_index_.empty(); }
+
+  entry_id next_id(entry_type type) const {
+    return {type, path_storage_index_.size()};
+  }
 
   void dump(std::ostream& os, std::string_view name) const;
 
   add_entry_result
   add_entry_common(shared_entry_data& shared, entry_type type,
-                   fs::path const& path, file_stat const& st, dir_id parent);
+                   fs::path const& path, file_stat const& st, dir_id parent,
+                   std::size_t physical_mapping);
+
+  add_entry_result
+  add_hardlinked_file(shared_entry_data& shared, fs::path const& path,
+                      dir_id parent, std::size_t mapping, file_id source);
 
   void add_file_specific() {
     assert(this_type_ == entry_type::E_FILE);
     file_data_index_.push_back(std::nullopt);
     file_inode_id_.push_back(inode_id{});
     file_order_index_.push_back(0);
+  }
+
+  void add_dir_specific() {
+    assert(this_type_ == entry_type::E_DIR);
+    final_entry_index_.push_back(std::nullopt);
   }
 
   void add_link_specific() {
@@ -624,11 +857,16 @@ class packed_entry_data {
 
   void add_device_specific(file_stat const& st) {
     assert(this_type_ == entry_type::E_DEVICE);
-    represented_device_.push_back(st.rdev_unchecked());
+    auto const dev = st.rdev_device_unchecked();
+    represented_device_.push_back({dev.major_id(), dev.minor_id()});
   }
 
   dir_id get_parent(uint64_t const index) const {
     return parent_dir_id_.at(index);
+  }
+
+  std::size_t get_physical_mapping(uint64_t const index) const {
+    return stat_common_.template get_field<kPhysicalMappingField>(index);
   }
 
   void append_native_path_string(shared_entry_data const& shared,
@@ -673,11 +911,30 @@ class packed_entry_data {
              global_entry_data const& data,
              time_resolution_converter const& timeres) const;
 
-  unique_inode_id get_unique_inode_id(shared_entry_data const& shared,
-                                      uint64_t const index) const {
+  inode_identity get_inode_identity(shared_entry_data const& shared,
+                                    uint64_t const index) const {
     auto const& stat = stat_common_.at(index);
-    return unique_inode_id{shared.get_device(get<kDeviceIndexField>(stat)),
-                           get<kInodeField>(stat)};
+    auto const mapping = get<kPhysicalMappingField>(stat);
+    auto const inode =
+        unique_inode_id{shared.get_device(get<kDeviceIndexField>(stat)),
+                        get<kInodeField>(stat)};
+
+    if (mapping != 0) {
+      auto const anchor = shared.physical_mapping_at(mapping).anchor;
+      if (anchor == entry_id{this_type_, index}) {
+        if (shared.physical_mapping_at(mapping).preserve_inode_identity) {
+          return inode;
+        }
+        // An individually dereferenced symlink has no hardlink identity.
+        return std::monostate{};
+      }
+      if (anchor != entry_id{entry_type::E_DIR, 0}) {
+        // Every dereferenced directory traversal has its own namespace.
+        return scoped_inode_id{mapping, inode};
+      }
+    }
+
+    return inode;
   }
 
   file_stat::nlink_type get_nlink(uint64_t const index) const {
@@ -716,30 +973,20 @@ class packed_entry_data {
     return *fdi;
   }
 
-  std::span<std::byte>
-  get_file_hash_buffer(file_id id, std::size_t buffer_size) {
-    if (!file_hashes_.has_value()) {
-      file_hashes_.emplace(buffer_size);
-    } else if (file_hashes_->span_size() != buffer_size) {
-      DWARFS_PANIC(fmt::format("hash buffer size mismatch: expected {}, got {}",
-                               file_hashes_->span_size(), buffer_size));
+  void set_file_digest(file_id id, std::span<std::byte const> digest) {
+    auto const digest_size = digest.size();
+
+    if (!file_digests_) {
+      file_digests_ = std::make_unique<file_digests_data>(digest_size);
     }
 
-    auto& hashes = *file_hashes_;
-    auto const index = hashes.size();
-    set_file_hash_index(id, index);
-
-    return hashes.emplace_back();
+    set_file_digest_index(id, file_digests_->add(digest));
   }
 
-  std::string_view get_file_hash(file_id id) const {
-    if (file_hashes_.has_value()) {
-      auto const& hashes = *file_hashes_;
-      auto const index = get_file_hash_index(id);
-
-      if (index.has_value()) {
-        auto const span = hashes.at(*index);
-        return {reinterpret_cast<char const*>(span.data()), span.size()};
+  std::span<std::byte const> get_file_digest(file_id id) const {
+    if (file_digests_) {
+      if (auto const index = get_file_digest_index(id); index.has_value()) {
+        return file_digests_->get(*index);
       }
     }
 
@@ -761,14 +1008,16 @@ class packed_entry_data {
     return file_invalid_vec_.at(fdi).load();
   }
 
-  void set_entry_index(std::uint64_t const index, std::size_t const ix) {
-    auto ei = final_entry_index_.at(index);
+  void set_entry_index(dir_id id, std::size_t const ix) {
+    assert(this_type_ == entry_type::E_DIR);
+    auto ei = final_entry_index_.at(id.index());
     DWARFS_CHECK(!ei.has_value(), "attempt to set entry index more than once");
     ei = ix;
   }
 
-  std::optional<std::size_t> get_entry_index(std::uint64_t const index) const {
-    return final_entry_index_.at(index);
+  std::optional<std::size_t> get_entry_index(dir_id id) const {
+    assert(this_type_ == entry_type::E_DIR);
+    return final_entry_index_.at(id.index());
   }
 
   void set_file_order_index(file_id id, std::size_t index) {
@@ -781,7 +1030,7 @@ class packed_entry_data {
     return file_order_index_.at(id.index());
   }
 
-  void set_file_hash_index(file_id id, std::size_t index) {
+  void set_file_digest_index(file_id id, std::size_t index) {
     auto const fdi = get_file_data_index(id.index());
     auto hash_index = get<kFileHashIndexField>(file_data_vec_.at(fdi));
     DWARFS_CHECK(!hash_index.has_value(),
@@ -789,7 +1038,7 @@ class packed_entry_data {
     hash_index = index;
   }
 
-  std::optional<std::size_t> get_file_hash_index(file_id id) const {
+  std::optional<std::size_t> get_file_digest_index(file_id id) const {
     auto const fdi = get_file_data_index(id.index());
     return get<kFileHashIndexField>(file_data_vec_.at(fdi));
   }
@@ -859,13 +1108,16 @@ class packed_entry_data {
     return *link_target;
   }
 
-  file_stat::dev_type get_represented_device(device_id id) const {
-    return represented_device_.at(id.index());
+  device_number get_represented_device(device_id id) const {
+    return {
+        represented_device_.get_field<kRepresentedDeviceMajorField>(id.index()),
+        represented_device_.get_field<kRepresentedDeviceMinorField>(
+            id.index())};
   }
 
-  void drop_hash_buffers() {
-    if (file_hashes_.has_value()) {
-      file_hashes_.reset();
+  void drop_digest_buffers() {
+    if (file_digests_) {
+      file_digests_.reset();
       for (auto&& fd : file_data_vec_) {
         get<kFileHashIndexField>(fd) = std::nullopt;
       }
@@ -889,19 +1141,21 @@ class packed_entry_data {
 
   entry_type this_type_;
 
+  bool const keep_uid_{true};
+  bool const keep_gid_{true};
   bool const keep_mtime_{true};
   bool const keep_atime_{false};
   bool const keep_ctime_{false};
   bool const keep_subsecond_{false};
+  std::optional<file_stat::time_type> const max_file_timestamp_{};
+
+  std::vector<chmod_transformer> chmod_xfm_;
 
   // index into `shared_entry_data::path_components_`
   segtor<path_name_storage_tuple> path_storage_index_;
 
   // parent directory id (invalid for root)
   segtor<dir_id> parent_dir_id_;
-
-  // final index of this entry assigned during packing
-  segtor<std::optional<size_t>> final_entry_index_;
 
   // inode number for non-file entries, assigned after scanning is complete
   segtor<std::optional<std::uint64_t>> inode_num_;
@@ -919,7 +1173,8 @@ class packed_entry_data {
   segtor<size_t> file_order_index_;
   segtor<inode_id> file_inode_id_;
   segtor<std::optional<size_t>> file_data_index_; // index into `file_data_vec_`
-  std::optional<dwarfs::container::pinned_byte_span_store<512>> file_hashes_;
+
+  std::unique_ptr<file_digests_data> file_digests_;
 
   static constexpr std::size_t kFileHashIndexField{0};
   static constexpr std::size_t kHardlinkCountMinusOneField{1};
@@ -937,11 +1192,14 @@ class packed_entry_data {
   segtor<file_data_tuple> file_data_vec_;
   cao_vector<std::atomic<bool>> file_invalid_vec_;
 
+  // directory-specific
+  segtor<std::optional<size_t>> final_entry_index_;
+
   // link-specific
   segtor<std::optional<size_t>> link_target_index_;
 
   // device-specific:
-  segtor<file_stat::dev_type> represented_device_;
+  segtor<represented_device_tuple> represented_device_;
 };
 
 struct packed_entry_data::mtime_traits {
@@ -1283,6 +1541,20 @@ class packed_inode_data {
     }
   }
 
+  void drop_inode_payload() {
+    files_for_inode_.clear();
+    fragment_info_.clear();
+    fragment_data_.clear();
+    fragment_chunks_.clear();
+  }
+
+  void drop_similarity_data() {
+    similarity_info_.clear();
+    similarity_hash_.clear();
+    similarity_hash_data_.clear();
+    nilsimsa_hash_data_.clear();
+  }
+
   void dump(std::ostream& os) const;
 
  private:
@@ -1353,39 +1625,32 @@ void shared_entry_data::add_dir_entry(dir_id parent, entry_type type,
 }
 
 void shared_entry_data::dump(std::ostream& os) const {
-  auto const total_utf8_path_bytes = std::accumulate(
-      utf8_path_components_.begin(), utf8_path_components_.end(), 0ULL,
-      [](std::size_t acc, auto const& pc) {
-        return acc + string_memory_usage(pc);
-      });
-#ifdef DWARFS_HANDLE_NATIVE_PATHS
-  auto const total_native_path_bytes = std::accumulate(
-      native_path_components_.begin(), native_path_components_.end(), 0ULL,
-      [](std::size_t acc, auto const& pc) {
-        return acc + string_memory_usage(pc);
-      });
-#endif
-  auto const total_link_bytes =
-      std::accumulate(link_targets_.begin(), link_targets_.end(), 0ULL,
-                      [](std::size_t acc, std::string const& link) {
-                        return acc + sizeof(std::string) + link.size();
-                      });
-
   memory_usage_dumper d;
 
-  d.add("utf8 path components", total_utf8_path_bytes,
-        utf8_path_components_.size());
+  d.add("utf8 path components", utf8_path_components_);
+  d.add("physical path mappings", physical_path_mappings_);
+  d.add("utf8 path index entries", utf8_path_index_);
+  if (auto const& cpc = compressed_utf8_path_components_; cpc.has_value()) {
+    d.add("compressed utf8 path components",
+          cpc->dictionary.size() + cpc->buffer.size() +
+              cpc->positions.size_in_bytes(),
+          cpc->positions.size());
+  }
 #ifdef DWARFS_HANDLE_NATIVE_PATHS
-  d.add("native path components", total_native_path_bytes,
-        native_path_components_.size());
+  d.add("native path components", native_path_components_);
+  d.add("native path index entries", native_path_index_);
 #endif
-  d.add("devices", devices_.size() * sizeof(devices_[0]), devices_.size());
-  d.add("modes", modes_.size() * sizeof(modes_[0]), modes_.size());
-  d.add("uids", uids_.size() * sizeof(uids_[0]), uids_.size());
-  d.add("gids", gids_.size() * sizeof(gids_[0]), gids_.size());
-  d.add("link targets", total_link_bytes, link_targets_.size());
-  d.add("dir entries", total_cao_id_vec_bytes(dir_entries_),
-        dir_entries_.size());
+  d.add("devices", devices_);
+  d.add("device index entries", device_index_);
+  d.add("modes", modes_);
+  d.add("mode index entries", mode_index_);
+  d.add("uids", uids_);
+  d.add("uid index entries", uid_index_);
+  d.add("gids", gids_);
+  d.add("gid index entries", gid_index_);
+  d.add("link targets", link_targets_);
+  d.add("link target index entries", link_target_index_);
+  d.add("dir entries", dir_entries_);
 
   d.dump(os, "shared entry data");
 }
@@ -1398,29 +1663,27 @@ void packed_entry_data::dump(std::ostream& os, std::string_view name) const {
 
   memory_usage_dumper d;
 
-  d.add("path storage index", path_storage_index_.size_in_bytes());
+  d.add("path storage index", path_storage_index_);
   d.add_tuple_field_sizes(path_storage_index_, kPathNameStorageFieldNames);
-  d.add("stat common", stat_common_.size_in_bytes());
+  d.add("stat common", stat_common_);
   d.add_tuple_field_sizes(stat_common_, kStatCommonFieldNames);
-  d.add("size", entry_size_.size_in_bytes());
-  d.add("allocated size",
-        entry_allocated_size_.capacity() *
-            sizeof(decltype(entry_allocated_size_)::value_type));
-  d.add("parent dir index", parent_dir_id_.size_in_bytes());
-  d.add("link target index", link_target_index_.size_in_bytes());
-  d.add("represented device", represented_device_.size_in_bytes());
-  d.add("inode number", inode_num_.size_in_bytes());
-  d.add("final entry index", final_entry_index_.size_in_bytes());
-  d.add("file data vec", file_data_vec_.size_in_bytes(), file_data_vec_.size());
+  d.add("size", entry_size_);
+  d.add("allocated size", entry_allocated_size_);
+  d.add("parent dir index", parent_dir_id_);
+  d.add("link target index", link_target_index_);
+  d.add("represented device", represented_device_);
+  d.add_tuple_field_sizes(represented_device_, kRepresentedDeviceFieldNames);
+  d.add("inode number", inode_num_);
+  d.add("final entry index", final_entry_index_);
+  d.add("file data vec", file_data_vec_);
   d.add_tuple_field_sizes(file_data_vec_, kFileDataFieldNames);
-  d.add("file invalid vec",
-        file_invalid_vec_.size() * sizeof(file_invalid_vec_[0]),
-        file_invalid_vec_.size());
-  d.add("file hashes", file_hashes_ ? file_hashes_->size_in_bytes() : 0,
-        file_hashes_ ? file_hashes_->size() : 0);
-  d.add("file inode id", file_inode_id_.size_in_bytes());
-  d.add("file data index", file_data_index_.size_in_bytes());
-  d.add("file order index", file_order_index_.size_in_bytes());
+  d.add("file invalid vec", file_invalid_vec_);
+  if (file_digests_) {
+    d.add("file digests", *file_digests_);
+  }
+  d.add("file inode id", file_inode_id_);
+  d.add("file data index", file_data_index_);
+  d.add("file order index", file_order_index_);
 
   d.dump(os, std::string{name} + " entries", path_storage_index_.size());
 }
@@ -1430,23 +1693,20 @@ void packed_inode_data::dump(std::ostream& os) const {
 
   memory_usage_dumper d;
 
-  d.add("hardlinks", total_cao_id_vec_bytes(files_for_inode_));
-  d.add("inode numbers", inode_num_.size_in_bytes());
-  d.add("scan errors",
-        inode_scan_errors_.capacity() * sizeof(inode_scan_error));
-  d.add("fragment info", fragment_info_.size_in_bytes());
+  d.add("hardlinks", files_for_inode_);
+  d.add("inode numbers", inode_num_);
+  d.add("scan errors", inode_scan_errors_);
+  d.add("fragment info", fragment_info_);
   d.add_tuple_field_sizes(fragment_info_, kInodeFragmentInfoFieldNames);
-  d.add("fragment data", fragment_data_.size_in_bytes());
+  d.add("fragment data", fragment_data_);
   d.add_tuple_field_sizes(fragment_data_, kInodeFragmentFieldNames);
-  d.add("fragment chunks", total_cao_id_vec_bytes(fragment_chunks_));
-  d.add("similarity info", similarity_info_.size_in_bytes());
+  d.add("fragment chunks", fragment_chunks_);
+  d.add("similarity info", similarity_info_);
   d.add_tuple_field_sizes(similarity_info_, kInodeSimilarityInfoFieldNames);
-  d.add("similarity hashes", similarity_hash_.size_in_bytes());
+  d.add("similarity hashes", similarity_hash_);
   d.add_tuple_field_sizes(similarity_hash_, kInodeSimilarityHashFieldNames);
-  d.add("similarity hash data",
-        similarity_hash_data_.size() * sizeof(similarity_hash_data_[0]));
-  d.add("nilsimsa hash data",
-        nilsimsa_hash_data_.size() * sizeof(nilsimsa_hash_data_[0]));
+  d.add("similarity hash data", similarity_hash_data_);
+  d.add("nilsimsa hash data", nilsimsa_hash_data_);
 
   d.dump(os, "inodes", inode_num_.size());
 }
@@ -1454,7 +1714,8 @@ void packed_inode_data::dump(std::ostream& os) const {
 auto packed_entry_data::add_entry_common(shared_entry_data& shared,
                                          entry_type type, fs::path const& path,
                                          file_stat const& st,
-                                         dir_id const parent)
+                                         dir_id const parent,
+                                         std::size_t const physical_mapping)
     -> add_entry_result {
   st.ensure_valid(
       file_stat::nlink_valid | file_stat::mode_valid | file_stat::uid_valid |
@@ -1463,34 +1724,73 @@ auto packed_entry_data::add_entry_common(shared_entry_data& shared,
       file_stat::size_valid | file_stat::allocated_size_valid);
 
   bool const is_root = !parent.valid();
+  DWARFS_CHECK(!is_root || physical_mapping == 0,
+               "root directory must use physical mapping 0");
+  DWARFS_CHECK(is_root || physical_mapping < shared.physical_mapping_count(),
+               "invalid physical mapping index");
   auto const path_storage = is_root ? shared.set_root_path_component(path)
                                     : shared.add_path_component(path);
   auto const entry_ix = path_storage_index_.size();
   path_storage_index_.push_back(path_storage);
   parent_dir_id_.push_back(parent);
-  final_entry_index_.push_back(std::nullopt);
 
   auto const nlink = st.nlink_unchecked();
   assert(nlink > 0);
 
   stat_common_tuple tmp{};
   std::get<kNlinkMinusOneField>(tmp) = nlink - 1;
-  std::get<kModeIndexField>(tmp) = shared.add_mode(st.mode_unchecked());
-  std::get<kUidIndexField>(tmp) = shared.add_uid(st.uid_unchecked());
-  std::get<kGidIndexField>(tmp) = shared.add_gid(st.gid_unchecked());
 
-  for_all_times([&]<typename time>() {
-    if (this->*time::keep) {
-      std::get<time::sec_field>(tmp) = time::sec(st);
+  auto add_mode_from = [&tmp, &shared](file_stat const& src) {
+    std::get<kModeIndexField>(tmp) = shared.add_mode(src.mode_unchecked());
+  };
 
-      if (this->keep_subsecond_) {
-        std::get<time::nsec_field>(tmp) = time::nsec(st);
+  if (chmod_xfm_.empty()) {
+    add_mode_from(st);
+  } else {
+    file_stat st2;
+
+    st2.set_mode(st.mode_unchecked());
+
+    auto perms = st2.permissions();
+
+    for (auto& c : chmod_xfm_) {
+      if (auto new_perm = c.transform(perms, st.is_directory())) {
+        perms = *new_perm;
       }
+    }
+
+    st2.set_permissions(perms);
+
+    add_mode_from(st2);
+  }
+
+  if (keep_uid_) {
+    std::get<kUidIndexField>(tmp) = shared.add_uid(st.uid_unchecked());
+  }
+
+  if (keep_gid_) {
+    std::get<kGidIndexField>(tmp) = shared.add_gid(st.gid_unchecked());
+  }
+
+  for_all_times([&]<typename time> {
+    if (this->*time::keep) {
+      auto sec = time::sec(st);
+      auto nsec = this->keep_subsecond_ ? time::nsec(st) : 0;
+
+      if (max_file_timestamp_ && (sec > *max_file_timestamp_ ||
+                                  (sec == *max_file_timestamp_ && nsec > 0))) {
+        sec = *max_file_timestamp_;
+        nsec = 0;
+      }
+
+      std::get<time::sec_field>(tmp) = sec;
+      std::get<time::nsec_field>(tmp) = nsec;
     }
   });
 
   std::get<kInodeField>(tmp) = st.ino_unchecked();
   std::get<kDeviceIndexField>(tmp) = shared.add_device(st.dev_unchecked());
+  std::get<kPhysicalMappingField>(tmp) = physical_mapping;
 
   stat_common_.push_back(tmp);
 
@@ -1513,16 +1813,52 @@ auto packed_entry_data::add_entry_common(shared_entry_data& shared,
   return {entry_ix, path_storage};
 }
 
+packed_entry_data::add_entry_result
+packed_entry_data::add_hardlinked_file(shared_entry_data& shared,
+                                       fs::path const& path, dir_id parent,
+                                       std::size_t mapping, file_id source) {
+  assert(this_type_ == entry_type::E_FILE);
+
+  auto stat = stat_common_.get(source.index());
+
+  get<kPhysicalMappingField>(stat) = mapping;
+
+  auto const storage = shared.add_path_component(path);
+  auto const index = path_storage_index_.size();
+
+  path_storage_index_.push_back(storage);
+  parent_dir_id_.push_back(parent);
+  stat_common_.push_back(stat);
+
+  auto const size = get_size_info(source.index());
+
+  entry_size_.push_back(size.total);
+
+  if (size.total != size.allocated) {
+    entry_allocated_size_.emplace(index, size.allocated);
+  }
+
+  add_file_specific();
+
+  return {index, storage};
+}
+
 void packed_entry_data::update_global_entry_data(
     shared_entry_data const& shared, uint64_t const index,
     global_entry_data& data) const {
   auto const& stat = stat_common_.at(index);
 
   data.add_mode(shared.get_mode(get<kModeIndexField>(stat)));
-  data.add_uid(shared.get_uid(get<kUidIndexField>(stat)));
-  data.add_gid(shared.get_gid(get<kGidIndexField>(stat)));
 
-  for_all_times([&]<typename time>() {
+  if (keep_uid_) {
+    data.add_uid(shared.get_uid(get<kUidIndexField>(stat)));
+  }
+
+  if (keep_gid_) {
+    data.add_gid(shared.get_gid(get<kGidIndexField>(stat)));
+  }
+
+  for_all_times([&]<typename time> {
     if (this->*time::keep) {
       time::add(data, std::get<time::sec_field>(stat));
     }
@@ -1538,10 +1874,20 @@ void packed_entry_data::pack_entry(
   file_stat out{};
 
   out.set_mode(shared.get_mode(get<kModeIndexField>(stat)));
-  out.set_uid(shared.get_uid(get<kUidIndexField>(stat)));
-  out.set_gid(shared.get_gid(get<kGidIndexField>(stat)));
 
-  for_all_times([&]<typename time>() {
+  if (keep_uid_) {
+    out.set_uid(shared.get_uid(get<kUidIndexField>(stat)));
+  } else {
+    out.set_uid(0);
+  }
+
+  if (keep_gid_) {
+    out.set_gid(shared.get_gid(get<kGidIndexField>(stat)));
+  } else {
+    out.set_gid(0);
+  }
+
+  for_all_times([&]<typename time> {
     if (this->*time::keep) {
       time::set_spec(out, std::get<time::sec_field>(stat),
                      std::get<time::nsec_field>(stat));
@@ -1580,7 +1926,7 @@ class entry_storage_ final : public entry_storage::entry_impl {
       , devices_{entry_type::E_DEVICE, options}
       , others_{entry_type::E_OTHER, options} {}
 
-  entry_storage_(entry_storage_<false>& other) noexcept
+  explicit entry_storage_(entry_storage_<false>& other) noexcept
     requires Frozen
       : shared_{std::move(other.shared_)}
       , files_{std::move(other.files_)}
@@ -1618,11 +1964,11 @@ class entry_storage_ final : public entry_storage::entry_impl {
         tv << "sorted directory entries";
       }
 
-      set_status("compressing path storage");
+      set_status("shrinking directory entries");
       {
         auto tv = LOG_CPU_TIMED_VERBOSE;
-        shared_.freeze_path_storage();
-        tv << "compressed path storage";
+        shared_.shrink_all_dir_entries();
+        tv << "shrunk directory entries";
       }
 
       return std::make_unique<entry_storage_<true>>(*this);
@@ -1631,33 +1977,56 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
+  void register_dir_entry(dir_id parent, entry_type type, std::size_t index,
+                          path_name_storage_tuple const& storage) {
+    if (!parent) {
+      return;
+    }
+
+    shared_.add_dir_entry(parent, type, index);
+
+    if (auto const it = dir_entry_lookup_.find(parent.index());
+        it != dir_entry_lookup_.end()) {
+      auto const inserted [[maybe_unused]] =
+          it->second
+              .emplace(shared_.get_utf8_path_component(storage),
+                       entry_id{type, index})
+              .second;
+      assert(inserted);
+    }
+  }
+
   entry_id
   make_obj_(entry_type const type, packed_entry_data& data,
-            fs::path const& path, file_stat const& st, dir_id const parent) {
+            fs::path const& path, file_stat const& st, dir_id const parent,
+            physical_mapping_type const& mapping) {
     if constexpr (is_mutable) {
-      auto const [entry_ix, path_storage] =
-          data.add_entry_common(shared_, type, path, st, parent);
-
-      if (parent) {
-        shared_.add_dir_entry(parent, type, entry_ix);
-
-        if (auto const it = dir_entry_lookup_.find(parent.index());
-            it != dir_entry_lookup_.end()) {
-          auto& lookup = it->second;
-          auto const inserted [[maybe_unused]] =
-              lookup
-                  .emplace(shared_.get_utf8_path_component(path_storage),
-                           entry_id{type, entry_ix})
-                  .second;
-          assert(inserted);
+      auto const physical_mapping = [&] {
+        auto const* physical_path = std::get_if<fs::path>(&mapping);
+        if (physical_path ||
+            std::holds_alternative<hardlink_source_mapping>(mapping)) {
+          DWARFS_CHECK(parent.valid(),
+                       "cannot override the physical path of the root");
+          auto const preserve_identity = !physical_path;
+          auto const& path =
+              physical_path ? *physical_path
+                            : std::get<hardlink_source_mapping>(mapping).path;
+          return shared_.add_physical_path_mapping(path, data.next_id(type),
+                                                   preserve_identity);
         }
-      }
+        return std::get<std::size_t>(mapping);
+      }();
+      auto const [entry_ix, path_storage] = data.add_entry_common(
+          shared_, type, path, st, parent, physical_mapping);
+
+      register_dir_entry(parent, type, entry_ix, path_storage);
 
       switch (type) {
       case entry_type::E_FILE:
         data.add_file_specific();
         break;
       case entry_type::E_DIR:
+        data.add_dir_specific();
         shared_.add_dir_entry_vec();
         break;
       case entry_type::E_LINK:
@@ -1676,29 +2045,67 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
-  entry_id make_file(fs::path const& path, file_stat const& st,
-                     dir_id const parent) override {
-    return make_obj_(entry_type::E_FILE, files_, path, st, parent);
+  entry_id
+  make_file(fs::path const& path, file_stat const& st, dir_id const parent,
+            physical_mapping_type const& mapping) override {
+    return make_obj_(entry_type::E_FILE, files_, path, st, parent, mapping);
   }
 
-  entry_id make_dir(fs::path const& path, file_stat const& st,
-                    dir_id const parent) override {
-    return make_obj_(entry_type::E_DIR, dirs_, path, st, parent);
+  entry_id make_hardlinked_file(fs::path const& path, dir_id parent,
+                                file_id source) override {
+    if constexpr (is_mutable) {
+      DWARFS_CHECK(parent.valid() && source.valid(),
+                   "hardlink needs a parent and source");
+
+      auto const physical =
+          get_fs_path_impl(source, physical_mapping_id(source));
+      auto const mapping = shared_.add_physical_path_mapping(
+          physical, files_.next_id(entry_type::E_FILE), true);
+      auto const [index, storage] =
+          files_.add_hardlinked_file(shared_, path, parent, mapping, source);
+
+      register_dir_entry(parent, entry_type::E_FILE, index, storage);
+      return {entry_type::E_FILE, index};
+    } else {
+      frozen_panic();
+    }
   }
 
-  entry_id make_link(fs::path const& path, file_stat const& st,
-                     dir_id const parent) override {
-    return make_obj_(entry_type::E_LINK, links_, path, st, parent);
+  entry_id
+  make_dir(fs::path const& path, file_stat const& st, dir_id const parent,
+           physical_mapping_type const& mapping) override {
+    return make_obj_(entry_type::E_DIR, dirs_, path, st, parent, mapping);
   }
 
-  entry_id make_device(fs::path const& path, file_stat const& st,
-                       dir_id const parent) override {
-    return make_obj_(entry_type::E_DEVICE, devices_, path, st, parent);
+  entry_id
+  make_link(fs::path const& path, file_stat const& st, dir_id const parent,
+            physical_mapping_type const& mapping) override {
+    return make_obj_(entry_type::E_LINK, links_, path, st, parent, mapping);
   }
 
-  entry_id make_other(fs::path const& path, file_stat const& st,
-                      dir_id const parent) override {
-    return make_obj_(entry_type::E_OTHER, others_, path, st, parent);
+  entry_id
+  make_device(fs::path const& path, file_stat const& st, dir_id const parent,
+              physical_mapping_type const& mapping) override {
+    return make_obj_(entry_type::E_DEVICE, devices_, path, st, parent, mapping);
+  }
+
+  entry_id
+  make_other(fs::path const& path, file_stat const& st, dir_id const parent,
+             physical_mapping_type const& mapping) override {
+    return make_obj_(entry_type::E_OTHER, others_, path, st, parent, mapping);
+  }
+
+  std::size_t
+  add_physical_path_mapping(fs::path const& path, entry_id anchor) override {
+    if constexpr (is_mutable) {
+      return shared_.add_physical_path_mapping(path, anchor);
+    } else {
+      frozen_panic();
+    }
+  }
+
+  std::size_t physical_mapping_id(entry_id id) const override {
+    return dispatch_(&packed_entry_data::get_physical_mapping, id);
   }
 
   bool empty() const noexcept override {
@@ -1725,15 +2132,15 @@ class entry_storage_ final : public entry_storage::entry_impl {
     return files_.get_inode_id(id);
   }
 
-  void set_entry_index(entry_id id, std::size_t index) override {
+  void set_entry_index(dir_id id, std::size_t index) override {
     TRACE_CALL;
     // this is safe even on frozen storage if it's single-threaded
-    dispatch_(&packed_entry_data::set_entry_index, id, index);
+    dirs_.set_entry_index(id, index);
   }
 
-  std::optional<std::size_t> get_entry_index(entry_id id) const override {
+  std::optional<std::size_t> get_entry_index(dir_id id) const override {
     TRACE_CALL;
-    return dispatch_(&packed_entry_data::get_entry_index, id);
+    return dirs_.get_entry_index(id);
   }
 
   void set_file_order_index(file_id id, std::size_t index) override {
@@ -1762,7 +2169,7 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
-  std::string get_link_target(link_id id) const override {
+  std::string_view get_link_target(link_id id) const override {
     TRACE_CALL;
     return shared_.get_link_target(links_.get_link_target_index(id));
   }
@@ -1774,38 +2181,23 @@ class entry_storage_ final : public entry_storage::entry_impl {
 
   fs::path get_path(entry_id id) const override {
     TRACE_CALL;
+    return get_fs_path_impl(
+        id, dispatch_(&packed_entry_data::get_physical_mapping, id));
+  }
 
-    small_vector<entry_id, 64> components;
-
-    fill_path_components(id, components);
-
-    return fs::path(build_path_from_components<fs::path::string_type,
-                                               fs::path::preferred_separator>(
-        components, [this](fs::path::string_type& p, entry_id const id) {
-          append_native_path_string_impl(p, id);
-        }));
+  fs::path get_logical_fs_path(entry_id id) const override {
+    TRACE_CALL;
+    return get_fs_path_impl(id, std::nullopt);
   }
 
   std::string get_unix_dpath(entry_id id) const override {
     TRACE_CALL;
+    return get_dpath_impl(id, false);
+  }
 
-    bool const is_dir = id.is_dir();
-    std::string p;
-
-    small_vector<entry_id, 64> components;
-
-    fill_path_components(id, components);
-
-    p = build_path_from_components<std::string, '/'>(
-        components, [this](std::string& p, entry_id const id) {
-          append_path_string_impl(p, id);
-        });
-
-    if (is_dir && !p.ends_with('/')) {
-      p.append(1, '/');
-    }
-
-    return p;
+  std::string get_logical_path(entry_id id) const override {
+    TRACE_CALL;
+    return get_dpath_impl(id, true);
   }
 
   std::string get_name(entry_id const id) const override {
@@ -1964,9 +2356,9 @@ class entry_storage_ final : public entry_storage::entry_impl {
     pack_entry_impl(id, entry_v2, data, timeres);
   }
 
-  unique_inode_id get_unique_inode_id(entry_id id) const override {
+  inode_identity get_inode_identity(entry_id id) const override {
     TRACE_CALL;
-    return get_unique_inode_id_impl(id);
+    return get_inode_identity_impl(id);
   }
 
   file_stat::nlink_type get_nlink(entry_id id) const override {
@@ -1999,19 +2391,23 @@ class entry_storage_ final : public entry_storage::entry_impl {
     return files_.is_file_invalid(id);
   }
 
-  std::span<std::byte>
-  get_file_hash_buffer(file_id id, std::size_t buffer_size) override {
+  void set_file_digest(file_id id, std::span<std::byte const> digest) override {
     TRACE_CALL;
     if constexpr (is_mutable) {
-      return files_.get_file_hash_buffer(id, buffer_size);
+      files_.set_file_digest(id, digest);
     } else {
       frozen_panic();
     }
   }
 
-  std::string_view get_file_hash(file_id id) const override {
+  std::span<std::byte const> get_file_digest(file_id id) const override {
     TRACE_CALL;
-    return files_.get_file_hash(id);
+    return files_.get_file_digest(id);
+  }
+
+  std::optional<std::size_t> get_file_digest_index(file_id id) const override {
+    TRACE_CALL;
+    return files_.get_file_digest_index(id);
   }
 
   file_size_t get_entry_size(entry_id id) const override {
@@ -2022,15 +2418,6 @@ class entry_storage_ final : public entry_storage::entry_impl {
   file_size_info get_entry_size_info(entry_id id) const override {
     TRACE_CALL;
     return dispatch_(&packed_entry_data::get_size_info, id);
-  }
-
-  void set_entry_empty(entry_id id) override {
-    TRACE_CALL;
-    if constexpr (is_mutable) {
-      dispatch_(&packed_entry_data::set_empty, id);
-    } else {
-      frozen_panic();
-    }
   }
 
   void set_inode_num_for_entry(entry_id id, std::uint64_t ino) override {
@@ -2044,7 +2431,7 @@ class entry_storage_ final : public entry_storage::entry_impl {
     return dispatch_(&packed_entry_data::get_inode_num, id);
   }
 
-  file_stat::dev_type get_represented_device(device_id id) const override {
+  device_number get_represented_device(device_id id) const override {
     TRACE_CALL;
     return devices_.get_represented_device(id);
   }
@@ -2065,12 +2452,26 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
-  void drop_file_hashes() override {
+  void compress_path_components(logger& lgr, progress& prog) override {
     TRACE_CALL;
     if constexpr (is_mutable) {
       mutable_panic();
     } else {
-      files_.drop_hash_buffers();
+      LOG_PROXY(debug_logger_policy, lgr);
+      prog.set_status_function(
+          [](progress const&, size_t) { return "compressing path storage"; });
+      auto tv = LOG_CPU_TIMED_VERBOSE;
+      shared_.freeze_path_storage();
+      tv << "compressed path storage";
+    }
+  }
+
+  void drop_file_digests() override {
+    TRACE_CALL;
+    if constexpr (is_mutable) {
+      mutable_panic();
+    } else {
+      files_.drop_digest_buffers();
     }
   }
 
@@ -2292,13 +2693,58 @@ class entry_storage_ final : public entry_storage::entry_impl {
     return dispatch_(&packed_entry_data::get_parent, id);
   }
 
-  void append_native_path_string_impl(fs::path::string_type& p,
-                                      entry_id const id) const {
-    if (id == kRootId) {
-      shared_.append_native_root_path_component(p);
-    } else {
-      dispatch_shared_(&packed_entry_data::append_native_path_string, id, p);
+  fs::path get_fs_path_impl(entry_id const id,
+                            std::optional<std::size_t> physical_mapping) const {
+    entry_id const anchor =
+        physical_mapping ? shared_.physical_mapping_at(*physical_mapping).anchor
+                         : kRootId;
+    container::small_vector<entry_id, 64> components;
+    auto current = id;
+    // Each entry selects its mapping independently of its logical parent.
+    // Only traverse the suffix from this entry to its mapping's anchor.
+    while (current.valid() && current != anchor) {
+      components.push_back(current);
+      current = get_parent_impl(current);
     }
+    DWARFS_CHECK(current == anchor,
+                 "physical path mapping anchor is not an ancestor");
+    components.push_back(anchor);
+
+    return fs::path(build_path_from_components<fs::path::string_type,
+                                               fs::path::preferred_separator>(
+        components, [this, physical_mapping, anchor](fs::path::string_type& p,
+                                                     entry_id const component) {
+          if (component == anchor) {
+            if (physical_mapping) {
+              shared_.append_native_mapping_base(p, *physical_mapping);
+            } else {
+              p.push_back(fs::path::preferred_separator);
+            }
+          } else {
+            dispatch_shared_(&packed_entry_data::append_native_path_string,
+                             component, p);
+          }
+        }));
+  }
+
+  std::string get_dpath_impl(entry_id const id, bool logical) const {
+    container::small_vector<entry_id, 64> components;
+    fill_path_components(id, components);
+
+    auto p = build_path_from_components<std::string, '/'>(
+        components, [this, logical](std::string& p, entry_id const component) {
+          if (logical && component == kRootId) {
+            p += '/';
+          } else {
+            append_path_string_impl(p, component);
+          }
+        });
+
+    if (id.is_dir() && !p.ends_with('/')) {
+      p += '/';
+    }
+
+    return p;
   }
 
   std::string get_path_string_impl(entry_id const id) const {
@@ -2343,8 +2789,8 @@ class entry_storage_ final : public entry_storage::entry_impl {
                      timeres);
   }
 
-  unique_inode_id get_unique_inode_id_impl(entry_id id) const {
-    return dispatch_shared_(&packed_entry_data::get_unique_inode_id, id);
+  inode_identity get_inode_identity_impl(entry_id id) const {
+    return dispatch_shared_(&packed_entry_data::get_inode_identity, id);
   }
 
   file_stat::nlink_type get_nlink_impl(entry_id id) const {
@@ -2379,7 +2825,7 @@ class inode_storage_ final : public entry_storage::inode_impl {
     requires is_mutable
   = default;
 
-  inode_storage_(inode_storage_<false>& other) noexcept
+  explicit inode_storage_(inode_storage_<false>& other) noexcept
     requires Frozen
       : inodes_{std::move(other.inodes_)} {}
 
@@ -2517,6 +2963,24 @@ class inode_storage_ final : public entry_storage::inode_impl {
                             catlabel) const override {
     TRACE_CALL;
     inodes_.dump_similarity(id, os, catlabel);
+  }
+
+  void drop_similarity_data() override {
+    TRACE_CALL;
+    if constexpr (is_mutable) {
+      mutable_panic();
+    } else {
+      inodes_.drop_similarity_data();
+    }
+  }
+
+  void drop_inode_payload() override {
+    TRACE_CALL;
+    if constexpr (is_mutable) {
+      mutable_panic();
+    } else {
+      inodes_.drop_inode_payload();
+    }
   }
 
   void dump(std::ostream& os) const override;
@@ -2686,48 +3150,26 @@ void reorder_by_map(reorder_map_type& map,
   };
 
   for (std::size_t pos = 0; pos < count; ++pos) {
-    while (true) {
-      auto value = map[pos].load();
+    auto value = map[pos].load();
 
-      // If there is no mapping at `pos`, either this position is already
-      // settled or it is an unused/orphaned tail slot.
-      if (!value.has_value()) {
-        break;
-      }
+    if (!value.has_value()) {
+      continue;
+    }
 
-      // The component currently at `pos` belongs at `target`.
+    while (value.has_value()) {
       auto const target = untag(*value);
-
       assert(target < used);
 
       if (target == pos) {
-        // The component at `pos` is already in the correct sorted
-        // position. Clear the map entry to mark this position as settled.
-        map[pos] = std::nullopt;
         break;
       }
 
-      // We are about to move the component at `pos` to `target`, but
-      // `target` currently contains some other component. Save that
-      // component's mapping before the swap, because after the swap that
-      // displaced component will be at `pos`.
-      auto displaced_mapping = map[target].load();
-
+      value = map[target].load();
       swap_component(pos, target);
-
-      // The component moved from `pos` to `target`, and `target` is
-      // exactly where it belongs, so `target` is now settled.
       map[target] = std::nullopt;
-
-      // The component displaced from `target` is now at `pos`. Its old
-      // mapping must move with it so the next loop iteration can place
-      // it.
-      //
-      // If `displaced_mapping` is nullopt, then the displaced component
-      // is an unused/orphaned component, and the loop will terminate on
-      // the next iteration.
-      map[pos] = displaced_mapping;
     }
+
+    map[pos] = std::nullopt;
   }
 }
 
@@ -2931,6 +3373,23 @@ void entry_storage_<Frozen>::dump(std::ostream& os) const {
   links_.dump(os, "link");
   devices_.dump(os, "device");
   others_.dump(os, "other");
+
+  if (!dir_entry_lookup_.empty()) {
+    auto const total_size =
+        dir_entry_lookup_.capacity() *
+            sizeof(typename decltype(dir_entry_lookup_)::value_type) +
+        std::accumulate(
+            dir_entry_lookup_.begin(), dir_entry_lookup_.end(), std::size_t{0},
+            [](std::size_t const total, auto const& value) {
+              return total +
+                     value.second.capacity() *
+                         sizeof(typename decltype(value.second)::value_type);
+            });
+    os << dir_entry_lookup_.size()
+       << " dir entry lookup entries: " << size_with_unit(total_size) << "\n";
+  } else {
+    os << "no dir entry lookup entries\n";
+  }
 }
 
 template <bool Frozen>
@@ -2960,40 +3419,59 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
   explicit synchronized_entry_storage_(metadata_options const& options)
       : impl_{std::in_place, options} {}
 
-  entry_id make_file(fs::path const& path, file_stat const& st,
-                     dir_id const parent) override {
-    return impl_.lock()->make_file(path, st, parent);
+  std::size_t
+  add_physical_path_mapping(fs::path const& path, entry_id anchor) override {
+    return impl_.lock()->add_physical_path_mapping(path, anchor);
   }
 
-  entry_id make_dir(fs::path const& path, file_stat const& st,
-                    dir_id const parent) override {
-    return impl_.lock()->make_dir(path, st, parent);
+  entry_id
+  make_file(fs::path const& path, file_stat const& st, dir_id const parent,
+            physical_mapping_type const& mapping) override {
+    return impl_.lock()->make_file(path, st, parent, mapping);
   }
 
-  entry_id make_link(fs::path const& path, file_stat const& st,
-                     dir_id const parent) override {
-    return impl_.lock()->make_link(path, st, parent);
+  entry_id make_hardlinked_file(fs::path const& path, dir_id parent,
+                                file_id source) override {
+    return impl_.lock()->make_hardlinked_file(path, parent, source);
   }
 
-  entry_id make_device(fs::path const& path, file_stat const& st,
-                       dir_id const parent) override {
-    return impl_.lock()->make_device(path, st, parent);
+  entry_id
+  make_dir(fs::path const& path, file_stat const& st, dir_id const parent,
+           physical_mapping_type const& mapping) override {
+    return impl_.lock()->make_dir(path, st, parent, mapping);
   }
 
-  entry_id make_other(fs::path const& path, file_stat const& st,
-                      dir_id const parent) override {
-    return impl_.lock()->make_other(path, st, parent);
+  entry_id
+  make_link(fs::path const& path, file_stat const& st, dir_id const parent,
+            physical_mapping_type const& mapping) override {
+    return impl_.lock()->make_link(path, st, parent, mapping);
+  }
+
+  entry_id
+  make_device(fs::path const& path, file_stat const& st, dir_id const parent,
+              physical_mapping_type const& mapping) override {
+    return impl_.lock()->make_device(path, st, parent, mapping);
+  }
+
+  entry_id
+  make_other(fs::path const& path, file_stat const& st, dir_id const parent,
+             physical_mapping_type const& mapping) override {
+    return impl_.lock()->make_other(path, st, parent, mapping);
+  }
+
+  std::size_t physical_mapping_id(entry_id id) const override {
+    return impl_.lock()->physical_mapping_id(id);
   }
 
   void create_packed_file_data(file_id id) override {
     impl_.lock()->create_packed_file_data(id);
   }
 
-  void set_entry_index(entry_id id, std::size_t index) override {
+  void set_entry_index(dir_id id, std::size_t index) override {
     impl_.lock()->set_entry_index(id, index);
   }
 
-  std::optional<std::size_t> get_entry_index(entry_id id) const override {
+  std::optional<std::size_t> get_entry_index(dir_id id) const override {
     return impl_.lock()->get_entry_index(id);
   }
 
@@ -3010,7 +3488,7 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     impl_.lock()->set_link_target(id, std::move(link_target), prog);
   }
 
-  std::string get_link_target(link_id id) const override {
+  std::string_view get_link_target(link_id id) const override {
     return impl_.lock()->get_link_target(id);
   }
 
@@ -3030,8 +3508,16 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     return impl_.lock()->get_path(id);
   }
 
+  fs::path get_logical_fs_path(entry_id const id) const override {
+    return impl_.lock()->get_logical_fs_path(id);
+  }
+
   std::string get_unix_dpath(entry_id const id) const override {
     return impl_.lock()->get_unix_dpath(id);
+  }
+
+  std::string get_logical_path(entry_id const id) const override {
+    return impl_.lock()->get_logical_path(id);
   }
 
   std::string get_name(entry_id const id) const override {
@@ -3086,8 +3572,8 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     impl_.lock()->pack_entry(id, entry_v2, data, timeres);
   }
 
-  unique_inode_id get_unique_inode_id(entry_id id) const override {
-    return impl_.lock()->get_unique_inode_id(id);
+  inode_identity get_inode_identity(entry_id id) const override {
+    return impl_.lock()->get_inode_identity(id);
   }
 
   file_stat::nlink_type get_nlink(entry_id id) const override {
@@ -3111,13 +3597,16 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     return impl_.lock()->is_file_invalid(id);
   }
 
-  std::span<std::byte>
-  get_file_hash_buffer(file_id id, std::size_t buffer_size) override {
-    return impl_.lock()->get_file_hash_buffer(id, buffer_size);
+  void set_file_digest(file_id id, std::span<std::byte const> digest) override {
+    impl_.lock()->set_file_digest(id, digest);
   }
 
-  std::string_view get_file_hash(file_id id) const override {
-    return impl_.lock()->get_file_hash(id);
+  std::span<std::byte const> get_file_digest(file_id id) const override {
+    return impl_.lock()->get_file_digest(id);
+  }
+
+  std::optional<std::size_t> get_file_digest_index(file_id id) const override {
+    return impl_.lock()->get_file_digest_index(id);
   }
 
   file_size_t get_entry_size(entry_id id) const override {
@@ -3126,10 +3615,6 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
 
   file_size_info get_entry_size_info(entry_id id) const override {
     return impl_.lock()->get_entry_size_info(id);
-  }
-
-  void set_entry_empty(entry_id id) override {
-    impl_.lock()->set_entry_empty(id);
   }
 
   void set_inode_num_for_entry(entry_id id, std::uint64_t ino) override {
@@ -3141,7 +3626,7 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     return impl_.lock()->get_inode_num_for_entry(id);
   }
 
-  file_stat::dev_type get_represented_device(device_id id) const override {
+  device_number get_represented_device(device_id id) const override {
     return impl_.lock()->get_represented_device(id);
   }
 
@@ -3156,7 +3641,11 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
     impl_.lock()->sort_file_id_vector(fv);
   }
 
-  void drop_file_hashes() override { impl_.lock()->drop_file_hashes(); }
+  void compress_path_components(logger& lgr, progress& prog) override {
+    impl_.lock()->compress_path_components(lgr, prog);
+  }
+
+  void drop_file_digests() override { impl_.lock()->drop_file_digests(); }
 
   std::unique_ptr<entry_impl> freeze(logger& lgr, progress& prog) override {
     return impl_.lock()->freeze(lgr, prog);
@@ -3264,6 +3753,10 @@ class synchronized_inode_storage_ final : public entry_storage::inode_impl {
     impl_.lock()->dump_events(os);
   }
 
+  void drop_similarity_data() override { impl_.lock()->drop_similarity_data(); }
+
+  void drop_inode_payload() override { impl_.lock()->drop_inode_payload(); }
+
   std::unique_ptr<inode_impl> freeze() override {
     return impl_.lock()->freeze();
   }
@@ -3283,6 +3776,28 @@ entry_storage::entry_storage(metadata_options const& options)
 entry_storage::~entry_storage() = default;
 entry_storage::entry_storage(entry_storage&&) noexcept = default;
 entry_storage& entry_storage::operator=(entry_storage&&) noexcept = default;
+
+entry_handle entry_storage::find_entry(dir_handle root, fs::path const& path) {
+  if (!root || path.empty() || path.has_root_path()) {
+    return {};
+  }
+
+  entry_handle current = root;
+
+  for (auto const& part : path) {
+    if (part.empty() || part == "." || part == ".." || !current.is_dir()) {
+      return {};
+    }
+
+    current = current.as_dir().find(part.string());
+
+    if (!current) {
+      return {};
+    }
+  }
+
+  return current;
+}
 
 void entry_storage::dump(std::ostream& os) const {
   entry_impl_->dump(os);
@@ -3328,41 +3843,54 @@ void entry_storage::freeze_inodes() noexcept {
 }
 
 dir_handle
-entry_storage::create_root_dir(fs::path const& path, file_stat const& st) {
+entry_storage::create_root_dir(fs::path const& path, file_stat const& st,
+                               std::size_t physical_mapping) {
   DWARFS_CHECK(empty(), "entry_storage root already set");
-  return {*this, entry_impl_->make_dir(path, st, dir_id{})};
+  return {*this, entry_impl_->make_dir(path, st, dir_id{}, physical_mapping)};
+}
+
+file_handle
+entry_storage::create_hardlinked_file(fs::path const& path, dir_handle parent,
+                                      file_handle source) {
+  assert(!empty());
+  return {*this,
+          entry_impl_->make_hardlinked_file(path, parent.id(), source.id())};
 }
 
 file_handle entry_storage::create_file(fs::path const& path, dir_handle parent,
-                                       file_stat const& st) {
+                                       file_stat const& st,
+                                       physical_mapping_type const& mapping) {
   assert(!empty());
-  return {*this, entry_impl_->make_file(path, st, parent.id())};
+  return {*this, entry_impl_->make_file(path, st, parent.id(), mapping)};
 }
 
 dir_handle entry_storage::create_dir(fs::path const& path, dir_handle parent,
-                                     file_stat const& st) {
+                                     file_stat const& st,
+                                     physical_mapping_type const& mapping) {
   assert(!empty());
-  return {*this, entry_impl_->make_dir(path, st, parent.id())};
+  return {*this, entry_impl_->make_dir(path, st, parent.id(), mapping)};
 }
 
 link_handle entry_storage::create_link(fs::path const& path, dir_handle parent,
-                                       file_stat const& st) {
+                                       file_stat const& st,
+                                       physical_mapping_type const& mapping) {
   assert(!empty());
-  return {*this, entry_impl_->make_link(path, st, parent.id())};
+  return {*this, entry_impl_->make_link(path, st, parent.id(), mapping)};
 }
 
 device_handle
 entry_storage::create_device(fs::path const& path, dir_handle parent,
-                             file_stat const& st) {
+                             file_stat const& st,
+                             physical_mapping_type const& mapping) {
   assert(!empty());
-  return {*this, entry_impl_->make_device(path, st, parent.id())};
+  return {*this, entry_impl_->make_device(path, st, parent.id(), mapping)};
 }
 
-other_handle
-entry_storage::create_other(fs::path const& path, dir_handle parent,
-                            file_stat const& st) {
+other_handle entry_storage::create_other(fs::path const& path,
+                                         dir_handle parent, file_stat const& st,
+                                         physical_mapping_type const& mapping) {
   assert(!empty());
-  return {*this, entry_impl_->make_other(path, st, parent.id())};
+  return {*this, entry_impl_->make_other(path, st, parent.id(), mapping)};
 }
 
 inode_handle entry_storage::create_inode() {

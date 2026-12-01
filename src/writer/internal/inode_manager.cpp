@@ -62,18 +62,15 @@
 namespace dwarfs::writer::internal {
 
 using namespace dwarfs::internal;
-namespace fs = std::filesystem;
 
 template <typename LoggerPolicy>
 class inode_manager_ final : public inode_manager::impl {
  public:
   inode_manager_(logger& lgr, entry_storage& storage, progress& prog,
-                 fs::path const& root_path, inode_options const& opts,
-                 bool list_mode)
+                 inode_options const& opts, bool list_mode)
       : LOG_PROXY_INIT(lgr)
       , storage_(storage)
       , prog_(prog)
-      , root_path_{root_path}
       , opts_{opts}
       , inodes_need_scanning_{inodes_need_scanning(opts_)}
       , list_mode_{list_mode} {}
@@ -83,8 +80,21 @@ class inode_manager_ final : public inode_manager::impl {
   void
   for_each_inode_in_order(inode_manager::inode_cb const& fn) const override {
     auto span = sortable_span();
-    span.all();
-    inode_ordering(LOG_GET_LOGGER, prog_, opts_).by_inode_number(span);
+    auto& index = span.index();
+    auto const n = span.raw_size();
+
+    if (n == 0) {
+      return;
+    }
+
+    index.reset(index.required_bits(n - 1), n);
+
+    for (size_t i = 0; i < n; ++i) {
+      auto const num = span.raw_handle(i).num();
+      assert(num < n);
+      index[num] = i;
+    }
+
     for (auto const& i : span) {
       fn(i);
     }
@@ -138,8 +148,8 @@ class inode_manager_ final : public inode_manager::impl {
     return rv;
   }
 
-  void scan_background(worker_group& wg, os_access const& os, inode_handle ino,
-                       file_handle p) const override;
+  void scan(os_access const& os, inode_handle ino, file_handle p,
+            dwarfs::internal::worker_group* wg) const override;
 
   bool has_invalid_inodes() const override;
 
@@ -195,7 +205,6 @@ class inode_manager_ final : public inode_manager::impl {
   LOG_PROXY_DECL(LoggerPolicy);
   entry_storage& storage_;
   progress& prog_;
-  fs::path const root_path_;
   inode_options opts_;
   bool const inodes_need_scanning_;
   bool const list_mode_;
@@ -203,17 +212,16 @@ class inode_manager_ final : public inode_manager::impl {
 };
 
 template <typename LoggerPolicy>
-void inode_manager_<LoggerPolicy>::scan_background(worker_group& wg,
-                                                   os_access const& os,
-                                                   inode_handle ino,
-                                                   file_handle p) const {
+void inode_manager_<LoggerPolicy>::scan(
+    os_access const& os, inode_handle ino, file_handle p,
+    dwarfs::internal::worker_group* wg) const {
   // TODO: I think the size check makes everything more complex.
   //       If we don't check the size, we get the code to run
   //       that ensures `fragments_` is updated. Also, there
   //       should only ever be one empty inode, so the check
   //       doesn't actually make much of a difference.
   if (inodes_need_scanning_ /* && p->size() > 0 */) {
-    wg.add_job([this, &os, p, ino] mutable {
+    auto scan_job = [this, &os, ino, p] mutable {
       auto const size = p.size();
       file_view mm;
 
@@ -241,9 +249,15 @@ void inode_manager_<LoggerPolicy>::scan_background(worker_group& wg,
         }
       }
 
-      ino.scan(mm, opts_, prog_);
+      ino.scan(mm, p, opts_, prog_);
       update_prog(ino, p);
-    });
+    };
+
+    if (wg) {
+      wg->add_job(std::move(scan_job));
+    } else {
+      scan_job();
+    }
   } else {
     ino.populate(p.size());
     update_prog(ino, p);
@@ -277,7 +291,7 @@ void inode_manager_<LoggerPolicy>::try_scan_invalid(worker_group& wg,
 
           // TODO: p = p is a workaround for older Clang versions
           wg.add_job([this, p = p, ino, mm = std::move(mm)] mutable {
-            ino.scan(mm, opts_, prog_);
+            ino.scan(mm, p, opts_, prog_);
             update_prog(ino, p);
           });
 
@@ -289,7 +303,7 @@ void inode_manager_<LoggerPolicy>::try_scan_invalid(worker_group& wg,
 
       assert(ino.any().is_invalid());
 
-      ino.scan({}, opts_, prog_);
+      ino.scan({}, ino.any(), opts_, prog_);
       update_prog(ino, ino.any());
 
       errors.emplace_back(scan_err.value());
@@ -319,7 +333,7 @@ auto inode_manager_<LoggerPolicy>::ordered_span(fragment_category cat,
   auto span = sortable_span();
   span.select([cat](const_inode_handle v) { return v.has_category(cat); });
 
-  inode_ordering order(LOG_GET_LOGGER, prog_, opts_);
+  inode_ordering order(LOG_GET_LOGGER, opts_);
 
   switch (opts.mode) {
   case fragment_order_mode::NONE:
@@ -363,8 +377,11 @@ auto inode_manager_<LoggerPolicy>::ordered_span(fragment_category cat,
                 << " inodes using nilsimsa similarity...";
     similarity_ordering_options soo;
     soo.context = prefix;
-    soo.max_children = opts.nilsimsa_max_children;
-    soo.max_cluster_size = opts.nilsimsa_max_cluster_size;
+    soo.prog = &prog_;
+    soo.passes = opts.nilsimsa_passes;
+    soo.window = opts.nilsimsa_window;
+    soo.offset_bits = opts.nilsimsa_offset_bits;
+    soo.seed = opts.nilsimsa_seed;
     auto tv = LOG_TIMED_VERBOSE;
     order.by_nilsimsa(wg, soo, span, cat);
     tv << prefix << span.size() << " inodes ordered";
@@ -374,7 +391,7 @@ auto inode_manager_<LoggerPolicy>::ordered_span(fragment_category cat,
     LOG_VERBOSE << prefix << "ordering " << span.size()
                 << " inodes by explicit order...";
     auto tv = LOG_CPU_TIMED_VERBOSE;
-    order.by_explicit_order(span, root_path_, opts);
+    order.by_explicit_order(span, opts);
     tv << prefix << span.size() << " inodes ordered";
   } break;
   }
@@ -400,10 +417,10 @@ size_t inode_manager_<LoggerPolicy>::get_max_data_chunk_size() const {
 }
 
 inode_manager::inode_manager(logger& lgr, entry_storage& storage,
-                             progress& prog, fs::path const& root_path,
-                             inode_options const& opts, bool list_mode)
+                             progress& prog, inode_options const& opts,
+                             bool list_mode)
     : impl_(make_unique_logging_object<impl, internal::inode_manager_,
-                                       logger_policies>(
-          lgr, storage, prog, root_path, opts, list_mode)) {}
+                                       default_logger_policy>(
+          lgr, storage, prog, opts, list_mode)) {}
 
 } // namespace dwarfs::writer::internal

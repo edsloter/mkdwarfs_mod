@@ -29,6 +29,10 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
+
+#include <dwarfs/file_stat.h>
+#include <dwarfs/writer/input_entry_reader.h>
 
 namespace dwarfs {
 
@@ -47,6 +51,34 @@ class filesystem_writer;
 class writer_progress;
 class segmenter_factory;
 
+// Whether a directory contributes its contents to the image root, or
+// appears as a named entry below the image root.
+enum class scan_source_mode { contents, entry };
+
+// A physical input root. When input_entries is set, only the listed entries
+// are included, otherwise the directory is traversed recursively.
+struct scan_source {
+  std::filesystem::path path;
+  std::unique_ptr<input_entry_reader> input_entries{};
+  scan_source_mode mode{scan_source_mode::contents};
+  std::optional<file_stat::time_type> synthetic_time{};
+};
+
+struct scan_root_attributes {
+  std::optional<file_stat::mode_type> mode{};
+  std::optional<file_stat::uid_type> uid{};
+  std::optional<file_stat::gid_type> gid{};
+  std::optional<file_stat::time_type> time{};
+};
+
+struct scan_request {
+  std::vector<scan_source> sources;
+  std::shared_ptr<file_access const> fa{};
+  std::function<void(library_dependencies&)> extra_deps{};
+  std::optional<file_stat> root_metadata{};
+  scan_root_attributes root_attributes{};
+};
+
 class scanner {
  public:
   scanner(logger& lgr, thread_pool& pool, segmenter_factory& sf,
@@ -56,13 +88,9 @@ class scanner {
     impl_->add_filter(std::move(filter));
   }
 
-  void scan(
-      filesystem_writer& fsw, std::filesystem::path const& path,
-      writer_progress& prog,
-      std::optional<std::span<std::filesystem::path const>> list = std::nullopt,
-      std::shared_ptr<file_access const> fa = nullptr,
-      std::function<void(library_dependencies&)> const& extra_deps = {}) {
-    impl_->scan(fsw, path, prog, list, std::move(fa), extra_deps);
+  void scan(filesystem_writer& fsw, scan_request const& request,
+            writer_progress& prog) {
+    impl_->scan(fsw, request, prog);
   }
 
   class impl {
@@ -71,12 +99,8 @@ class scanner {
 
     virtual void add_filter(std::unique_ptr<entry_filter>&& filter) = 0;
 
-    virtual void
-    scan(filesystem_writer& fsw, std::filesystem::path const& path,
-         writer_progress& prog,
-         std::optional<std::span<std::filesystem::path const>> list,
-         std::shared_ptr<file_access const> fa,
-         std::function<void(library_dependencies&)> const& extra_deps) = 0;
+    virtual void scan(filesystem_writer& fsw, scan_request const& request,
+                      writer_progress& prog) = 0;
   };
 
  private:

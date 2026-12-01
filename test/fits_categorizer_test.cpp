@@ -34,7 +34,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <dwarfs/endian.h>
+#include <dwarfs/container/endian.h>
 #include <dwarfs/writer/categorizer.h>
 
 #include "mmap_mock.h"
@@ -130,12 +130,14 @@ TEST_F(fits_categorizer, unused_lsb_count_test) {
   for (size_t offset = 0; offset < 64; offset += 2) {
     std::span<uint8_t> fits{data.data() + offset, 2 * 2880};
     fill_fits_header(fits);
-    std::span<uint16_t> image{reinterpret_cast<uint16_t*>(fits.data() + 2880),
-                              8 * 16};
+    std::span<uint16_t> image{
+        reinterpret_cast<uint16_t*>(static_cast<void*>(fits.data() + 2880)),
+        8 * 16};
     for (auto& pixel : image) {
       for (unsigned unused_lsb_count = 0; unused_lsb_count <= 8;
            ++unused_lsb_count) {
-        pixel = convert<std::endian::big, uint16_t>(1 << unused_lsb_count);
+        pixel = container::convert<std::endian::big, uint16_t>(
+            1 << unused_lsb_count);
 
         auto job = catmgr->job(
             fmt::format("test-{}-{}-{}", offset, pixel, unused_lsb_count));

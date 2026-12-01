@@ -35,6 +35,7 @@
 
 #include <dwarfs/checksum.h>
 #include <dwarfs/error.h>
+#include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
 #include <dwarfs/internal/fs_section_checker.h>
@@ -42,6 +43,14 @@
 namespace dwarfs::internal {
 
 namespace {
+
+#ifdef DWARFS_WITH_FUZZ
+bool checksums_disabled_for_fuzzing() {
+  static bool const disabled =
+      getenv_is_enabled("DWARFS_DISABLE_CHECKSUMS_FOR_FUZZING");
+  return disabled;
+}
+#endif
 
 template <typename T>
 void read_section_header_common(T& header, file_off_t& start,
@@ -56,7 +65,7 @@ void read_section_header_common(T& header, file_off_t& start,
                              image_end, sizeof(T), mm.size()));
   }
 
-  if (std::cmp_greater(offset, image_end - sizeof(T))) {
+  if (offset < 0 || std::cmp_greater(offset, image_end - sizeof(T))) {
     DWARFS_THROW(
         runtime_error,
         fmt::format("truncated section header: {} > {} - {} [mm.size() = {}]",
@@ -67,17 +76,11 @@ void read_section_header_common(T& header, file_off_t& start,
 
   offset += sizeof(T);
 
-  file_off_t section_end = offset + header.length;
-
-  if (section_end < offset) {
-    DWARFS_THROW(runtime_error, fmt::format("offset/length overflow: {} < {}",
-                                            section_end, offset));
-  }
-
-  if (section_end > image_end) {
-    DWARFS_THROW(runtime_error,
-                 fmt::format("truncated section data: {} > {} [mm.size() = {}]",
-                             section_end, image_end, mm.size()));
+  if (std::cmp_greater(header.length.load(), image_end - offset)) {
+    DWARFS_THROW(
+        runtime_error,
+        fmt::format("truncated section data: {} + {} > {} [mm.size() = {}]",
+                    offset, header.length.load(), image_end, mm.size()));
   }
 
   start = offset;
@@ -125,6 +128,8 @@ class fs_section_v1 final : public fs_section::impl {
   std::string description() const override {
     return fmt::format("{}, offset={}", hdr_.to_string(), start());
   }
+
+  std::optional<uint8_t> minor_version() const override { return std::nullopt; }
 
   bool check_fast_mm(file_view const&) const override { return true; }
   bool check_fast(file_segment const&) const override { return true; }
@@ -213,6 +218,8 @@ class fs_section_v2 final : public fs_section::impl {
                        start());
   }
 
+  std::optional<uint8_t> minor_version() const override { return hdr_.minor; }
+
   bool check_fast_mm(file_view const& mm) const override {
     if (auto state = check_state_.load(); state != check_state::unknown) {
       return state == check_state::passed;
@@ -229,6 +236,12 @@ class fs_section_v2 final : public fs_section::impl {
     }
 
     auto ok = fs_section_checker(seg).check(*this);
+
+#ifdef DWARFS_WITH_FUZZ
+    if (checksums_disabled_for_fuzzing()) {
+      ok = true;
+    }
+#endif
 
     if (auto state = check_state_.load(); state == check_state::failed) {
       ok = false;
@@ -310,6 +323,10 @@ class fs_section_v2_lazy final : public fs_section::impl {
   std::string name() const override { return get_section_name(type_); }
 
   std::string description() const override { return section().description(); }
+
+  std::optional<uint8_t> minor_version() const override {
+    return section().minor_version();
+  }
 
   bool check_fast_mm(file_view const& mm) const override {
     return section().check_fast_mm(mm);
@@ -425,7 +442,11 @@ fs_section_v2_lazy::fs_section_v2_lazy(file_view const& mm,
     , type_{type}
     , offset_{offset}
     , size_{size}
-    , image_end_{image_end} {}
+    , image_end_{image_end} {
+  DWARFS_CHECK(size_ >= sizeof(section_header_v2),
+               fmt::format("lazy section too small for header: {} < {}", size_,
+                           sizeof(section_header_v2)));
+}
 
 fs_section::impl const& fs_section_v2_lazy::section() const {
   std::lock_guard lock(mx_);
@@ -433,6 +454,18 @@ fs_section::impl const& fs_section_v2_lazy::section() const {
   if (!sec_) {
     sec_ = std::make_unique<fs_section_v2>(*mm_, offset_, image_end_);
     mm_.reset();
+    if (sec_->type() != type_) [[unlikely]] {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("section type mismatch: expected {} from index, got {}",
+                      get_section_name(type_), get_section_name(sec_->type())));
+    }
+    if (sec_->length() != this->length()) [[unlikely]] {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("section length mismatch: expected {} from index, got {}",
+                      this->length(), sec_->length()));
+    }
   }
 
   return *sec_;

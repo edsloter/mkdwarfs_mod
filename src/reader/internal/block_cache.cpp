@@ -43,6 +43,7 @@
 
 #include <parallel_hashmap/phmap.h>
 
+#include <dwarfs/error.h>
 #include <dwarfs/file_view.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/performance_monitor.h>
@@ -219,6 +220,23 @@ class block_request_set {
   size_t const block_no_;
 };
 
+// Keep block stats separate from the cache itself
+struct block_decompression_stats {
+  void update(cached_block const& cb) {
+    if (cb.range_end() < cb.uncompressed_size()) {
+      partially_decompressed.fetch_add(1, std::memory_order_relaxed);
+    }
+    total_decompressed_bytes.fetch_add(cb.range_end(),
+                                       std::memory_order_relaxed);
+    total_block_bytes.fetch_add(cb.uncompressed_size(),
+                                std::memory_order_relaxed);
+  }
+
+  std::atomic<size_t> partially_decompressed{0};
+  std::atomic<size_t> total_block_bytes{0};
+  std::atomic<size_t> total_decompressed_bytes{0};
+};
+
 // multi-threaded block cache
 template <typename LoggerPolicy>
 class block_cache_ final : public block_cache::impl {
@@ -272,7 +290,18 @@ class block_cache_ final : public block_cache::impl {
       LOG_DEBUG << "  block " << cb.first << ", decompression ratio = "
                 << static_cast<double>(cb.second->range_end()) /
                        static_cast<double>(cb.second->uncompressed_size());
-      update_block_stats(*cb.second);
+      block_stats_->update(*cb.second);
+    }
+
+    LOG_DEBUG << "evicted blocks:";
+
+    for (auto const& cb : evicted_blocks_) {
+      if (auto block = cb.second.lock()) {
+        LOG_DEBUG << "  block " << cb.first << ", decompression ratio = "
+                  << static_cast<double>(block->range_end()) /
+                         static_cast<double>(block->uncompressed_size());
+        block_stats_->update(*block);
+      }
     }
 
     double fast_hit_rate =
@@ -280,8 +309,8 @@ class block_cache_ final : public block_cache::impl {
     double slow_hit_rate =
         100.0 * (active_hits_slow_ + cache_hits_slow_) / range_requests_;
     double miss_rate = 100.0 - (fast_hit_rate + slow_hit_rate);
-    double avg_decompression =
-        100.0 * total_decompressed_bytes_ / total_block_bytes_;
+    double avg_decompression = 100.0 * block_stats_->total_decompressed_bytes /
+                               block_stats_->total_block_bytes;
 
     // The same block can be evicted multiple times. Active requests may hold
     // on to a block that has been evicted from the cache and re-insert the
@@ -289,6 +318,7 @@ class block_cache_ final : public block_cache::impl {
     // number of evicted blocks outgrow the number of created blocks.
     LOG_VERBOSE << "blocks created: " << blocks_created_.load();
     LOG_VERBOSE << "blocks evicted: " << blocks_evicted_.load();
+    LOG_VERBOSE << "blocks reinserted: " << blocks_reinserted_.load();
     LOG_VERBOSE << "blocks tidied: " << blocks_tidied_.load();
     LOG_VERBOSE << "request sets merged: " << sets_merged_.load();
     LOG_VERBOSE << "total requests: " << range_requests_.load();
@@ -298,7 +328,8 @@ class block_cache_ final : public block_cache::impl {
     LOG_VERBOSE << "cache hits (fast): " << cache_hits_fast_.load();
     LOG_VERBOSE << "cache hits (slow): " << cache_hits_slow_.load();
 
-    LOG_VERBOSE << "total bytes decompressed: " << total_decompressed_bytes_;
+    LOG_VERBOSE << "total bytes decompressed: "
+                << block_stats_->total_decompressed_bytes;
     LOG_VERBOSE << "average block decompression: "
                 << fmt::format("{:.1f}", avg_decompression) << "%";
 
@@ -338,13 +369,12 @@ class block_cache_ final : public block_cache::impl {
   }
 
   void set_num_workers(size_t num) override {
-    std::unique_lock lock(mx_wg_);
-
-    if (wg_) {
-      wg_.stop();
+    auto tmp =
+        worker_group(LOG_GET_LOGGER, os_, "blkcache", {.num_workers = num});
+    {
+      std::unique_lock lock(mx_wg_);
+      std::swap(wg_, tmp);
     }
-
-    wg_ = worker_group(LOG_GET_LOGGER, os_, "blkcache", {.num_workers = num});
   }
 
   void set_tidy_config(cache_tidy_config const& cfg) override {
@@ -379,6 +409,8 @@ class block_cache_ final : public block_cache::impl {
       if (auto next = seq_access_detector_->prefetch()) {
         std::lock_guard lock(mx_);
 
+        try_reinsert_evicted_block(*next);
+
         if (cache_.find(*next, false) == cache_.end() &&
             active_.find(*next) == active_.end()) {
           sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
@@ -411,13 +443,21 @@ class block_cache_ final : public block_cache::impl {
         if (section.compression() == compression_type::NONE) {
           LOG_TRACE << "block " << block_no
                     << " is uncompressed, bypassing cache";
-          promise.set_value(
-              block_range(section.raw_bytes(mm_).data(), offset, size));
+          promise.set_value(block_range(section.raw_bytes(mm_), offset, size));
           return future;
         }
       }
     } catch (...) {
       promise.set_exception(std::current_exception());
+      return future;
+    }
+
+    if (size == 0 || size > std::numeric_limits<size_t>::max() - offset) {
+      try {
+        DWARFS_THROW(runtime_error, "invalid block request range");
+      } catch (...) {
+        promise.set_exception(std::current_exception());
+      }
       return future;
     }
 
@@ -504,6 +544,10 @@ class block_cache_ final : public block_cache::impl {
       LOG_TRACE << "block " << block_no << " not found in active set";
     }
 
+    // If this block was previously evicted, but isn't yet expired,
+    // we can just reinsert it into the cache.
+    try_reinsert_evicted_block(block_no);
+
     // See if it's cached (fully or partially decompressed)
     auto ic = cache_.find(block_no);
 
@@ -539,6 +583,8 @@ class block_cache_ final : public block_cache::impl {
 
     LOG_TRACE << "block " << block_no << " not found";
 
+    cleanup_evicted_blocks();
+
     create_cached_block(block_no, std::move(promise), offset, range_end);
 
     return future;
@@ -553,7 +599,38 @@ class block_cache_ final : public block_cache::impl {
               << " from cache, decompression ratio = "
               << static_cast<double>(block->range_end()) /
                      static_cast<double>(block->uncompressed_size());
-    update_block_stats(*block);
+    std::weak_ptr<cached_block> weak_block(block);
+    block.reset();
+    if (!weak_block.expired()) {
+      LOG_TRACE << "block " << block_no << " still has "
+                << weak_block.use_count()
+                << " references, keeping weak pointer";
+      evicted_blocks_.emplace(block_no, std::move(weak_block));
+    }
+  }
+
+  void cleanup_evicted_blocks() const {
+    auto const before = evicted_blocks_.size();
+    erase_if(evicted_blocks_, [](auto const& p) { return p.second.expired(); });
+    auto const after = evicted_blocks_.size();
+    if (before != after) {
+      LOG_TRACE << "cleaned up " << (before - after)
+                << " expired evicted blocks";
+    }
+  }
+
+  void try_reinsert_evicted_block(size_t block_no) const {
+    if (auto it = evicted_blocks_.find(block_no); it != evicted_blocks_.end()) {
+      if (auto block = it->second.lock()) {
+        LOG_TRACE << "re-inserting previously evicted block " << block_no
+                  << " into cache";
+        // Erase before re-adding, since the cache will likely evict another
+        // block, invalidating the iterator.
+        evicted_blocks_.erase(it);
+        cache_.set(block_no, std::move(block));
+        blocks_reinserted_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
   }
 
   static std::unique_ptr<sequential_access_detector>
@@ -570,9 +647,20 @@ class block_cache_ final : public block_cache::impl {
     try {
       auto const& section = DWARFS_NOTHROW(block_.at(block_no));
 
-      std::shared_ptr<cached_block> block = cached_block::create(
+      auto unique = cached_block::create(
           LOG_GET_LOGGER, section, section.segment(mm_), buffer_factory_,
           options_.disable_block_integrity_check);
+
+      std::shared_ptr<cached_block> block{
+          unique.release(),
+          [stats = std::weak_ptr<block_decompression_stats>{block_stats_},
+           deleter = std::move(unique.get_deleter())](auto* p) {
+            if (auto locked = stats.lock()) {
+              locked->update(*p);
+            }
+            deleter(p);
+          }};
+
       blocks_created_.fetch_add(1, std::memory_order_relaxed);
 
       // Make a new set for the block
@@ -589,16 +677,6 @@ class block_cache_ final : public block_cache::impl {
     } catch (...) {
       promise.set_exception(std::current_exception());
     }
-  }
-
-  void update_block_stats(cached_block const& cb) {
-    if (cb.range_end() < cb.uncompressed_size()) {
-      partially_decompressed_.fetch_add(1, std::memory_order_relaxed);
-    }
-    total_decompressed_bytes_.fetch_add(cb.range_end(),
-                                        std::memory_order_relaxed);
-    total_block_bytes_.fetch_add(cb.uncompressed_size(),
-                                 std::memory_order_relaxed);
   }
 
   void init_worker_group() const {
@@ -620,9 +698,8 @@ class block_cache_ final : public block_cache::impl {
     std::shared_lock lock(mx_wg_);
 
     // Lambda needs to be mutable so we can actually move out of it
-    wg_.add_job([this, brs = std::move(brs)]() mutable {
-      process_job(std::move(brs));
-    });
+    wg_.add_job(
+        [this, brs = std::move(brs)] mutable { process_job(std::move(brs)); });
   }
 
   void process_job(std::shared_ptr<block_request_set> brs) const {
@@ -776,6 +853,7 @@ class block_cache_ final : public block_cache::impl {
 
   mutable std::mutex mx_;
   mutable lru_type cache_;
+  mutable fast_map_type<size_t, std::weak_ptr<cached_block>> evicted_blocks_;
   mutable fast_map_type<size_t, std::vector<std::weak_ptr<block_request_set>>>
       active_;
   periodic_executor tidy_runner_;
@@ -786,15 +864,15 @@ class block_cache_ final : public block_cache::impl {
 
   mutable std::atomic<size_t> blocks_created_{0};
   mutable std::atomic<size_t> blocks_evicted_{0};
+  mutable std::atomic<size_t> blocks_reinserted_{0};
   mutable std::atomic<size_t> sets_merged_{0};
   mutable std::atomic<size_t> range_requests_{0};
   mutable std::atomic<size_t> active_hits_fast_{0};
   mutable std::atomic<size_t> active_hits_slow_{0};
   mutable std::atomic<size_t> cache_hits_fast_{0};
   mutable std::atomic<size_t> cache_hits_slow_{0};
-  mutable std::atomic<size_t> partially_decompressed_{0};
-  mutable std::atomic<size_t> total_block_bytes_{0};
-  mutable std::atomic<size_t> total_decompressed_bytes_{0};
+  std::shared_ptr<block_decompression_stats> block_stats_{
+      std::make_shared<block_decompression_stats>()};
   mutable std::atomic<size_t> blocks_tidied_{0};
   mutable std::atomic<size_t> active_expired_{0};
   mutable std::atomic<size_t> sequential_prefetches_{0};
@@ -824,7 +902,8 @@ block_cache::block_cache(
     logger& lgr, os_access const& os, file_view const& mm,
     block_cache_options const& options,
     std::shared_ptr<performance_monitor const> const& perfmon)
-    : impl_(make_unique_logging_object<impl, block_cache_, logger_policies>(
-          lgr, os, mm, options, perfmon)) {}
+    : impl_{
+          make_unique_logging_object<impl, block_cache_, default_logger_policy>(
+              lgr, os, mm, options, perfmon)} {}
 
 } // namespace dwarfs::reader::internal

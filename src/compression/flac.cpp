@@ -404,7 +404,7 @@ class flac_block_compressor final : public block_compressor::impl {
 
 class flac_block_decompressor final : public block_decompressor_base {
  public:
-  flac_block_decompressor(std::span<uint8_t const> data)
+  explicit flac_block_decompressor(std::span<uint8_t const> data)
       : uncompressed_size_{varint::decode(data)}
       , header_{decode_header(data)}
       , decoder_{std::make_unique<dwarfs_flac_stream_decoder>(data, header_)} {
@@ -442,17 +442,26 @@ class flac_block_decompressor final : public block_decompressor_base {
   bool decompress_frame(size_t frame_size) override {
     DWARFS_CHECK(decompressed_, "decompression not started");
 
-    size_t pos = decompressed_.size();
+    size_t const pos = decompressed_.size();
 
     if (pos + frame_size > uncompressed_size_) {
-      assert(uncompressed_size_ >= pos);
+      if (pos > uncompressed_size_) {
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format("[FLAC] decompressed size {} exceeds expected size {}",
+                        pos, uncompressed_size_));
+      }
       frame_size = uncompressed_size_ - pos;
     }
 
-    size_t wanted = pos + frame_size;
+    if (frame_size == 0) {
+      DWARFS_THROW(runtime_error,
+                   "[FLAC] frame size must be greater than zero");
+    }
+
+    size_t const wanted = pos + frame_size;
 
     assert(wanted <= uncompressed_size_);
-    assert(frame_size > 0);
 
     while (decompressed_.size() < wanted) {
       if (!decoder_->process_single()) {
@@ -480,6 +489,15 @@ class flac_block_decompressor final : public block_decompressor_base {
     thrift_lite::compact_reader r(std::as_bytes(span));
     hdr.read(r);
     span = span.subspan(r.consumed_bytes());
+    auto const bytes_per_sample =
+        (hdr.flags().value() & kBytesPerSampleMask) + 1;
+    auto const bits_per_sample = hdr.bits_per_sample().value();
+    if (bits_per_sample > bytes_per_sample * 8) {
+      DWARFS_THROW(
+          runtime_error,
+          fmt::format("[FLAC] bits per sample {} exceeds bytes per sample {}",
+                      bits_per_sample, bytes_per_sample));
+    }
     return hdr;
   }
 

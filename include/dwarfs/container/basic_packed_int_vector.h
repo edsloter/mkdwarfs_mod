@@ -35,14 +35,15 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <ranges>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
-
-#include <dwarfs/ranges.h>
 
 #include <dwarfs/container/detail/index_based_iterator.h>
 #include <dwarfs/container/detail/index_based_value_proxy.h>
@@ -53,6 +54,7 @@
 #include <dwarfs/container/detail/packed_vector_layout.h>
 #include <dwarfs/container/detail/vector_growth_policy.h>
 #include <dwarfs/container/packed_value_traits.h>
+#include <dwarfs/container/ranges.h>
 
 namespace dwarfs::container {
 
@@ -152,6 +154,7 @@ class basic_packed_int_vector {
   using init_mode = typename storage_type::initialization;
   using layout_type =
       detail::packed_vector_layout<policy_type, value_type, underlying_type>;
+  using width_ops = detail::basic_width_ops<field_descriptor>;
 
   template <packed_vector_bit_width_strategy OtherStrategy,
             typename OtherPolicy, typename OtherGrowthPolicy>
@@ -174,7 +177,10 @@ class basic_packed_int_vector {
   friend class basic_packed_int_vector;
 
   static constexpr auto max_size() noexcept -> size_type {
-    return layout_type::max_heap_size;
+    return std::min(
+        static_cast<size_type>(
+            std::numeric_limits<typename iterator::difference_type>::max()),
+        layout_type::max_heap_size);
   }
 
   static void dump_layout(std::ostream& os) { layout_type::dump(os); }
@@ -184,13 +190,12 @@ class basic_packed_int_vector {
   }
 
   static constexpr auto max_widths() noexcept -> widths_type {
-    return max_widths_impl(std::make_index_sequence<field_count>{});
+    return width_ops::max_widths();
   }
 
   static constexpr auto
   required_widths(value_type const& value) noexcept -> widths_type {
-    widths_type widths{};
-    widths.fill(0);
+    widths_type widths;
 
     field_descriptor::encode_with(value, [&]<size_type I>(auto encoded) {
       widths[I] = static_cast<std::uint8_t>(required_bits_encoded<I>(encoded));
@@ -333,23 +338,27 @@ class basic_packed_int_vector {
     layout_.swap(other.layout_);
   }
 
-  [[nodiscard]] iterator begin() noexcept { return iterator{this, 0}; }
-  [[nodiscard]] iterator end() noexcept { return iterator{this, size()}; }
+  [[nodiscard]] iterator begin() noexcept {
+    return iterator::from_index(*this, 0);
+  }
+  [[nodiscard]] iterator end() noexcept {
+    return iterator::from_index(*this, size());
+  }
 
   [[nodiscard]] const_iterator begin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator end() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] const_iterator cbegin() const noexcept {
-    return const_iterator{this, 0};
+    return const_iterator::from_index(*this, 0);
   }
 
   [[nodiscard]] const_iterator cend() const noexcept {
-    return const_iterator{this, size()};
+    return const_iterator::from_index(*this, size());
   }
 
   [[nodiscard]] auto rbegin() noexcept {
@@ -378,10 +387,10 @@ class basic_packed_int_vector {
 
   [[nodiscard]] auto required_widths() const -> widths_type {
     auto const cur_size = size();
-    auto result = zero_widths();
+    auto result = width_ops::zero_widths();
 
     for (size_type i = 0; i < cur_size; ++i) {
-      for_each_field([&]<size_type I>() {
+      for_each_field([&]<size_type I> {
         result[I] = std::max<std::uint8_t>(
             result[I], static_cast<std::uint8_t>(required_bits_encoded<I>(
                            layout_.template read_field<I>(i))));
@@ -397,7 +406,8 @@ class basic_packed_int_vector {
     return required_widths()[0];
   }
 
-  void reset(widths_type const& widths = zero_widths(), size_type sz = 0) {
+  void reset(widths_type const& widths = width_ops::zero_widths(),
+             size_type sz = 0) {
     check_size_limit(sz);
     destroy_heap_storage();
     initialize(checked_widths(widths), sz);
@@ -415,13 +425,8 @@ class basic_packed_int_vector {
     auto const old_size = size();
 
     if (new_size > old_size) {
-      auto const old_widths = widths();
-
-      if constexpr (auto_bit_width) {
-        ensure_widths(required_widths(value), new_size, old_size, old_widths);
-      } else {
-        ensure_capacity_for(new_size, old_widths, old_size);
-      }
+      ensure_storage_for(new_size, old_size,
+                         [&] { return required_widths(value); });
 
       field_descriptor::encode_with(value, [&]<size_type I>(auto encoded) {
         layout_.template fill_field<I>(old_size, new_size, encoded);
@@ -433,7 +438,7 @@ class basic_packed_int_vector {
 
   void reserve(size_type sz) {
     check_size_limit(sz);
-    ensure_capacity_for(sz, widths(), size());
+    ensure_storage_for(sz, size(), [] {});
   }
 
   void shrink_to_fit() { repack_exact(widths(), size()); }
@@ -475,7 +480,7 @@ class basic_packed_int_vector {
   }
 
   [[nodiscard]] auto bits() const noexcept -> size_type {
-    return total_bits(widths());
+    return width_ops::total_bits_for(widths());
   }
 
   void clear() noexcept { layout_.set_size(0); }
@@ -488,19 +493,22 @@ class basic_packed_int_vector {
     return used_blocks() * sizeof(underlying_type);
   }
 
+  [[nodiscard]] auto capacity_in_bytes() const noexcept -> size_type {
+    return layout_.capacity_blocks() * sizeof(underlying_type);
+  }
+
   [[nodiscard]] auto empty() const noexcept -> bool { return size() == 0; }
 
-  auto operator[](size_type i) const -> const_reference { return get(i); }
+  auto operator[](size_type i) const -> const_reference { return get_value(i); }
 
   auto at(size_type i) const -> const_reference {
     if (i >= size()) {
       throw std::out_of_range("basic_packed_int_vector::at");
     }
-    return get(i);
+    return get_value(i);
   }
 
   [[nodiscard]] auto get(size_type i) const -> const_reference {
-    assert(i < size());
     return get_value(i);
   }
 
@@ -542,13 +550,9 @@ class basic_packed_int_vector {
     }
 
     auto const new_size = old_size + 1;
-    auto const old_widths = widths();
 
-    if constexpr (auto_bit_width) {
-      ensure_widths(required_widths(value), new_size, old_size, old_widths);
-    } else {
-      ensure_capacity_for(new_size, old_widths, old_size);
-    }
+    ensure_storage_for(new_size, old_size,
+                       [&] { return required_widths(value); });
 
     write_value(old_size, value);
     layout_.set_size(new_size);
@@ -561,7 +565,7 @@ class basic_packed_int_vector {
 
   [[nodiscard]] auto back() const -> const_reference {
     assert(!empty());
-    return get(size() - 1);
+    return get_value(size() - 1);
   }
 
   [[nodiscard]] auto back() -> reference {
@@ -571,7 +575,7 @@ class basic_packed_int_vector {
 
   [[nodiscard]] auto front() const -> const_reference {
     assert(!empty());
-    return get(0);
+    return get_value(0);
   }
 
   [[nodiscard]] auto front() -> reference {
@@ -580,9 +584,10 @@ class basic_packed_int_vector {
   }
 
   [[nodiscard]] auto unpack() const -> std::vector<value_type> {
-    std::vector<value_type> result(size());
-    for (size_type i = 0; i < size(); ++i) {
-      result[i] = get(i);
+    auto const n = size();
+    std::vector<value_type> result(n);
+    for (size_type i = 0; i < n; ++i) {
+      result[i] = get_value(i);
     }
     return result;
   }
@@ -590,7 +595,7 @@ class basic_packed_int_vector {
   iterator erase(const_iterator pos) {
     auto const index = pos.get_index();
     auto const sz = size();
-    assert(pos.vec_ == this);
+    assert(pos.belongs_to(*this));
     assert(index < sz);
 
     for (size_type i = index + 1; i < sz; ++i) {
@@ -598,7 +603,7 @@ class basic_packed_int_vector {
     }
 
     layout_.set_size(sz - 1);
-    return iterator{this, index};
+    return iterator::from_index(*this, index);
   }
 
   iterator erase(const_iterator first, const_iterator last) {
@@ -606,8 +611,8 @@ class basic_packed_int_vector {
     auto const last_index = last.get_index();
     auto const sz = size();
 
-    assert(first.vec_ == this);
-    assert(last.vec_ == this);
+    assert(first.belongs_to(*this));
+    assert(last.belongs_to(*this));
     assert(first_index <= last_index);
     assert(last_index <= sz);
 
@@ -617,29 +622,16 @@ class basic_packed_int_vector {
     }
 
     layout_.set_size(sz - num_to_erase);
-    return iterator{this, first_index};
-  }
-
-  iterator erase(iterator pos) {
-    return erase(const_iterator{this, pos.get_index()});
-  }
-
-  iterator erase(iterator first, iterator last) {
-    return erase(const_iterator{this, first.get_index()},
-                 const_iterator{this, last.get_index()});
+    return iterator::from_index(*this, first_index);
   }
 
   iterator insert(const_iterator pos, size_type count, value_type value) {
     auto const index = pos.get_index();
-    assert(pos.vec_ == this);
+    assert(pos.belongs_to(*this));
 
-    auto req_widths = widths();
-    if constexpr (auto_bit_width) {
-      req_widths = required_widths(value);
-    }
-
-    return insert_known_n(index, count, req_widths,
-                          [value]() { return value; });
+    return insert_known_n(
+        index, count, [&] { return required_widths(value); },
+        [value] { return value; });
   }
 
   iterator insert(const_iterator pos, value_type value) {
@@ -649,7 +641,7 @@ class basic_packed_int_vector {
   template <std::input_iterator InputIt>
   iterator insert(const_iterator pos, InputIt first, InputIt last) {
     auto const index = pos.get_index();
-    assert(pos.vec_ == this);
+    assert(pos.belongs_to(*this));
 
     if constexpr (std::forward_iterator<InputIt>) {
       auto req_widths = widths();
@@ -662,11 +654,12 @@ class basic_packed_int_vector {
           ++count;
         }
       } else {
-        count = std::distance(first, last);
+        count = std::ranges::distance(first, last);
       }
 
-      return insert_known_n(index, count, req_widths,
-                            [first]() mutable { return *first++; });
+      return insert_known_n(
+          index, count, [&] { return req_widths; },
+          [first] mutable { return *first++; });
     } else {
       return insert_single_pass(index, first, last);
     }
@@ -742,31 +735,12 @@ class basic_packed_int_vector {
     }
 
     for (size_type i = 0; i < n; ++i) {
-      if (get(i) != other.get(i)) {
+      if (get_value(i) != other.get_value(i)) {
         return false;
       }
     }
 
     return true;
-  }
-
-  template <size_type I>
-  static constexpr auto max_field_bits() noexcept -> size_type {
-    using encoded_type_i = field_encoded_type<I>;
-    using unsigned_encoded_type_i = std::make_unsigned_t<encoded_type_i>;
-    return std::numeric_limits<unsigned_encoded_type_i>::digits;
-  }
-
-  template <size_type... I>
-  static constexpr auto
-  max_widths_impl(std::index_sequence<I...>) noexcept -> widths_type {
-    return widths_type{static_cast<std::uint8_t>(max_field_bits<I>())...};
-  }
-
-  [[nodiscard]] static constexpr auto zero_widths() noexcept -> widths_type {
-    widths_type widths{};
-    widths.fill(0);
-    return widths;
   }
 
   [[nodiscard]] static constexpr auto
@@ -776,22 +750,9 @@ class basic_packed_int_vector {
     return widths_type{static_cast<std::uint8_t>(bits)};
   }
 
-  [[nodiscard]] static constexpr auto
-  total_bits(widths_type const& widths) noexcept -> size_type {
-    size_type total = 0;
-    for (auto const bits : widths) {
-      total += bits;
-    }
-    return total;
-  }
-
   [[nodiscard]] static auto checked_widths(widths_type widths) -> widths_type {
-    auto const max = max_widths();
-    for (size_type i = 0; i < field_count; ++i) {
-      if (widths[i] > max[i]) {
-        throw std::invalid_argument(
-            "basic_packed_int_vector: invalid bit width");
-      }
+    if (!width_ops::widths_fit(widths)) {
+      throw std::invalid_argument("basic_packed_int_vector: invalid bit width");
     }
     return widths;
   }
@@ -805,33 +766,20 @@ class basic_packed_int_vector {
     return lhs;
   }
 
-  template <typename F, size_type... I>
-  static constexpr void for_each_field_impl(F&& f, std::index_sequence<I...>) {
-    auto&& func = std::forward<F>(f);
-    (func.template operator()<I>(), ...);
-  }
-
   template <typename F>
   static constexpr void for_each_field(F&& f) {
-    for_each_field_impl(std::forward<F>(f),
-                        std::make_index_sequence<field_count>{});
-  }
-
-  template <typename DstLayout, typename SrcLayout, size_type... I>
-  static void
-  copy_encoded_fields_impl(DstLayout& dst, size_type dst_index,
-                           SrcLayout const& src, size_type src_index,
-                           std::index_sequence<I...>) {
-    (dst.template write_field<I>(dst_index,
-                                 src.template read_field<I>(src_index)),
-     ...);
+    auto&& fn = std::forward<F>(f);
+    [&fn]<size_type... I>(std::index_sequence<I...>) {
+      (fn.template operator()<I>(), ...);
+    }(std::make_index_sequence<field_count>{});
   }
 
   template <typename DstLayout, typename SrcLayout>
-  static void copy_encoded_fields(DstLayout& dst, size_type dst_index,
-                                  SrcLayout const& src, size_type src_index) {
-    copy_encoded_fields_impl(dst, dst_index, src, src_index,
-                             std::make_index_sequence<field_count>{});
+  static void copy_encoded_fields(DstLayout& dst, size_type di,
+                                  SrcLayout const& src, size_type si) {
+    for_each_field([&]<size_type I> {
+      dst.template write_field<I>(di, src.template read_field<I>(si));
+    });
   }
 
   template <size_type I>
@@ -861,7 +809,7 @@ class basic_packed_int_vector {
   template <std::ranges::forward_range R>
     requires std::convertible_to<std::ranges::range_reference_t<R>, value_type>
   static auto required_widths_for(R&& r) -> widths_type {
-    auto widths = zero_widths();
+    auto widths = width_ops::zero_widths();
     auto const max = max_widths();
 
     for (auto&& v : std::forward<R>(r)) {
@@ -886,7 +834,7 @@ class basic_packed_int_vector {
   [[nodiscard]] auto get_value(size_type i) const -> value_type {
     assert(i < size());
     return field_descriptor::decode_with(
-        [&]<size_type I>() { return get_encoded_field<I>(i); });
+        [&]<size_type I> { return get_encoded_field<I>(i); });
   }
 
   template <size_type I>
@@ -900,7 +848,7 @@ class basic_packed_int_vector {
   [[nodiscard]] static auto required_widths_for_field_value(
       typename field_descriptor::template field_value_type<I> const& value)
       -> widths_type {
-    auto req = zero_widths();
+    auto req = width_ops::zero_widths();
     auto const encoded = field_traits_type<I>::encode(value);
     req[I] = static_cast<std::uint8_t>(required_bits_encoded<I>(encoded));
     return req;
@@ -912,7 +860,7 @@ class basic_packed_int_vector {
       auto const old_widths = widths();
       auto const new_widths = widened_widths(required, old_widths);
       if (new_widths != old_widths) {
-        ensure_widths(new_widths, cur_size, cur_size, old_widths);
+        ensure_storage_for(cur_size, cur_size, [&] { return new_widths; });
       }
     }
   }
@@ -941,14 +889,14 @@ class basic_packed_int_vector {
     write_value(i, value);
   }
 
-  template <typename Producer>
+  template <typename NeededWidthsFn, typename Producer>
   iterator insert_known_n(size_type index, size_type count,
-                          widths_type const& req_widths, Producer&& produce) {
+                          NeededWidthsFn&& needed_widths, Producer&& produce) {
     auto const old_size = size();
     assert(index <= old_size);
 
     if (count == 0) {
-      return iterator{this, index};
+      return iterator::from_index(*this, index);
     }
 
     if (count > max_size() || old_size > max_size() - count) {
@@ -956,13 +904,9 @@ class basic_packed_int_vector {
     }
 
     auto const new_size = old_size + count;
-    auto const old_widths = widths();
 
-    if constexpr (auto_bit_width) {
-      ensure_widths(req_widths, new_size, old_size, old_widths);
-    } else {
-      ensure_capacity_for(new_size, old_widths, old_size);
-    }
+    ensure_storage_for(new_size, old_size,
+                       std::forward<NeededWidthsFn>(needed_widths));
 
     for (size_type i = old_size; i > index; --i) {
       copy_encoded_fields(layout_, i + count - 1, layout_, i - 1);
@@ -974,7 +918,7 @@ class basic_packed_int_vector {
     }
 
     layout_.set_size(new_size);
-    return iterator{this, index};
+    return iterator::from_index(*this, index);
   }
 
   template <std::input_iterator I>
@@ -985,8 +929,9 @@ class basic_packed_int_vector {
       push_back(static_cast<value_type>(*first));
     }
 
-    std::rotate(iterator{this, idx}, iterator{this, old_size}, end());
-    return iterator{this, idx};
+    std::rotate(iterator::from_index(*this, idx),
+                iterator::from_index(*this, old_size), end());
+    return iterator::from_index(*this, idx);
   }
 
   [[nodiscard]] auto
@@ -1054,7 +999,7 @@ class basic_packed_int_vector {
       }
     }
 
-    if (!copy_heap_blocks && total_bits(src_widths) > 0) {
+    if (!copy_heap_blocks && width_ops::total_bits_for(src_widths) > 0) {
       for (size_type i = 0; i < src_size; ++i) {
         copy_encoded_fields(new_layout, i, other.layout_, i);
       }
@@ -1100,15 +1045,28 @@ class basic_packed_int_vector {
     }
   }
 
+  template <bool CheckOverflow>
   [[nodiscard]] static constexpr auto
-  min_data_size(size_type sz, widths_type const& widths) noexcept -> size_type {
-    auto const stride_bits = total_bits(widths);
+  min_data_size(size_type sz, widths_type const& widths)
+      noexcept(!CheckOverflow) -> size_type {
+    auto const stride_bits = width_ops::total_bits_for(widths);
+
     if (stride_bits == 0) {
       return 0;
     }
 
     auto const q = sz / bits_per_block;
     auto const r = sz % bits_per_block;
+
+    if constexpr (CheckOverflow) {
+      constexpr auto limit = std::numeric_limits<size_type>::max() -
+                             layout_type::capacity_granularity_blocks;
+
+      if (q >= limit / stride_bits) {
+        throw_size_limit();
+      }
+    }
+
     return q * stride_bits + detail::ceil_div(r * stride_bits, bits_per_block);
   }
 
@@ -1119,9 +1077,8 @@ class basic_packed_int_vector {
   }
 
   [[nodiscard]] static constexpr auto
-  exact_capacity_blocks(size_type sz, widths_type const& widths) noexcept
-      -> size_type {
-    return normalize_capacity_blocks(min_data_size(sz, widths));
+  exact_capacity_blocks(size_type sz, widths_type const& widths) -> size_type {
+    return normalize_capacity_blocks(min_data_size<true>(sz, widths));
   }
 
   [[nodiscard]] static auto
@@ -1136,7 +1093,7 @@ class basic_packed_int_vector {
   }
 
   [[nodiscard]] auto used_blocks() const noexcept -> size_type {
-    return min_data_size(size(), widths());
+    return min_data_size<false>(size(), widths());
   }
 
   static constexpr void check_size_limit(size_type n) {
@@ -1153,12 +1110,24 @@ class basic_packed_int_vector {
   }
 
   [[nodiscard]] static auto
-  select_heap_capacity_blocks(size_type current, size_type minimum)
+  select_heap_capacity_blocks(size_type current, size_type minimum,
+                              widths_type const& widths [[maybe_unused]])
       -> size_type {
     assert(minimum <= layout_type::max_capacity_blocks_value);
 
-    auto const blocks = std::min(grown_capacity_blocks(current, minimum),
-                                 layout_type::max_capacity_blocks_value);
+    auto max_capacity = layout_type::max_capacity_blocks_value;
+
+    if constexpr (requires { growth_policy_type::max_growth_elements; }) {
+      auto const growth_limit = exact_capacity_blocks(
+          static_cast<size_type>(growth_policy_type::max_growth_elements),
+          widths);
+
+      max_capacity =
+          std::min(max_capacity, std::max({growth_limit, minimum, current}));
+    }
+
+    auto const blocks =
+        std::min(grown_capacity_blocks(current, minimum), max_capacity);
 
     assert(blocks >= minimum);
     return blocks;
@@ -1184,41 +1153,40 @@ class basic_packed_int_vector {
     layout_.set_heap_state(data, widths);
   }
 
-  void ensure_capacity_for(size_type new_size, widths_type const& new_widths,
-                           size_type old_size) {
-    if (new_size <= layout_.usable_capacity(new_widths)) {
-      return;
+  template <typename NeededWidthsFn>
+  void ensure_storage_for(size_type reserve_size, size_type cur_size,
+                          NeededWidthsFn&& needed_widths) {
+    using needed_result = std::invoke_result_t<NeededWidthsFn>;
+    constexpr bool has_needed_widths =
+        std::is_same_v<std::decay_t<needed_result>, widths_type>;
+    static_assert(has_needed_widths || std::is_void_v<needed_result>,
+                  "needed_widths generator must return widths_type or void");
+
+    auto const old_widths = widths();
+
+    if constexpr (auto_bit_width && has_needed_widths) {
+      auto const new_widths = widened_widths(
+          std::forward<NeededWidthsFn>(needed_widths)(), old_widths);
+      bool const must_grow = reserve_size > layout_.usable_capacity(new_widths);
+
+      if (must_grow || new_widths != old_widths) {
+        auto target_blocks = layout_.capacity_blocks();
+
+        if (must_grow) {
+          target_blocks = select_heap_capacity_blocks(
+              target_blocks, exact_capacity_blocks(reserve_size, new_widths),
+              new_widths);
+        }
+
+        rebuild_storage(new_widths, cur_size, reserve_size, target_blocks);
+      }
+    } else if (reserve_size > layout_.usable_capacity(old_widths)) {
+      rebuild_storage(old_widths, cur_size, reserve_size,
+                      select_heap_capacity_blocks(
+                          layout_.capacity_blocks(),
+                          exact_capacity_blocks(reserve_size, old_widths),
+                          old_widths));
     }
-
-    auto const min_blocks = exact_capacity_blocks(new_size, new_widths);
-    auto const new_blocks =
-        select_heap_capacity_blocks(layout_.capacity_blocks(), min_blocks);
-
-    rebuild_storage(new_widths, old_size, new_size, new_blocks);
-  }
-
-  void ensure_widths(widths_type const& needed_widths, size_type reserve_size,
-                     size_type cur_size, widths_type const& old_widths)
-    requires auto_bit_width
-  {
-    auto const new_widths = widened_widths(needed_widths, old_widths);
-
-    if (new_widths == old_widths) {
-      ensure_capacity_for(reserve_size, new_widths, cur_size);
-      return;
-    }
-
-    if (reserve_size <= layout_.usable_capacity(new_widths)) {
-      rebuild_storage(new_widths, cur_size, reserve_size,
-                      layout_.capacity_blocks());
-      return;
-    }
-
-    auto const min_blocks = exact_capacity_blocks(reserve_size, new_widths);
-    auto const new_blocks =
-        select_heap_capacity_blocks(layout_.capacity_blocks(), min_blocks);
-
-    rebuild_storage(new_widths, cur_size, reserve_size, new_blocks);
   }
 
   [[nodiscard]] auto
@@ -1255,8 +1223,8 @@ class basic_packed_int_vector {
                   size_type reserved_size, size_type target_capacity_blocks) {
     auto const copy_size = std::min(size(), logical_size);
     auto const old_widths = widths();
-    auto const old_total_bits = total_bits(old_widths);
-    auto const new_total_bits = total_bits(new_widths);
+    auto const old_total_bits = width_ops::total_bits_for(old_widths);
+    auto const new_total_bits = width_ops::total_bits_for(new_widths);
 
     auto const must_materialize_zero_prefix =
         copy_size > 0 && old_total_bits == 0 && new_total_bits > 0;

@@ -49,22 +49,26 @@ option(ENABLE_RICEPP "build with RICEPP compression support" ON)
 option(TRY_ENABLE_BROTLI "build with BROTLI compression support" ON)
 option(TRY_ENABLE_LZ4 "build with LZ4 compression support" ON)
 option(TRY_ENABLE_LZMA "build with LZMA compression support" ON)
+option(TRY_ENABLE_LIBMAGIC "build with libmagic support" ON)
 option(WITH_UNIVERSAL_BINARY "build with universal binary" OFF)
 option(WITH_FUSE_EXTRACT_BINARY "build with fuse-extract binary" OFF)
 option(WITH_PXATTR "build with pxattr binary" OFF)
 option(WITH_EXAMPLE "build with example binary" OFF)
 option(WITH_DEV_TOOLS "build with developer tools" OFF)
 option(ENABLE_STACKTRACE "build with stack trace support" OFF)
+option(ENABLE_DEBUG_LOGGING "enable debug/trace log levels in all tools" ON)
 option(DISABLE_FILESYSTEM_EXTRACTOR_FORMAT "disable filesystem extractor format support" OFF)
+option(DISABLE_CXA_DEMANGLE "disable cxa_demangle support" OFF)
 option(BUILD_FSST_MAIN "build fsst_main application (dev-only)" OFF)
 option(USE_SUBDIR_LIBARCHIVE "use local libarchive subdir (dev-only)" OFF)
 option(ENABLE_BUILD_TIME_TRACE "enable Clang -ftime-trace" OFF)
+option(FORCE_BUNDLED_BLAKE3 "always use the bundled BLAKE3 copy" OFF)
 if(APPLE)
   option(USE_HOMEBREW_LIBARCHIVE "use libarchive from homebrew" ON)
 endif()
 if(NOT WIN32)
   option(WITH_LEGACY_FUSE "build fuse2 driver even if we have fuse3" OFF)
-  option(WITH_MAN_PAGES "build man pages using ronn" ON)
+  option(WITH_MAN_PAGES "build man pages" ON)
   option(ENABLE_ASAN "enable address sanitizer" OFF)
   option(ENABLE_TSAN "enable thread sanitizer" OFF)
   option(ENABLE_UBSAN "enable undefined behaviour sanitizer" OFF)
@@ -108,6 +112,8 @@ set(DWARFS_CXX_STANDARD 23)
 #
 # We only use these libraries for building the binary targets, we won't
 # install them.
+
+set(BLAKE3_REQUIRED_VERSION 1.5.1)
 
 set(GOOGLETEST_REQUIRED_VERSION 1.13.0)
 set(GOOGLETEST_PREFERRED_VERSION 1.17.0)
@@ -200,12 +206,17 @@ if(STATIC_BUILD_DO_NOT_USE)
   if(NOT MSVC)
     add_link_options(-Wl,--start-group -lstdc++ -lgcc_eh -lgcc -lm -lpthread -Wl,--end-group)
   endif()
+
+  if(DISABLE_CXA_DEMANGLE)
+    add_library(wrap_cxa_demangle STATIC ${CMAKE_SOURCE_DIR}/cmake/wrap_cxa_demangle.c)
+    target_link_options(wrap_cxa_demangle INTERFACE -Wl,--wrap=__cxa_demangle)
+  endif()
 endif()
 
 if(WITH_MAN_PAGES)
   include("${CMAKE_SOURCE_DIR}/cmake/manpage.cmake")
   if(WITH_LIBDWARFS)
-    list(APPEND DWARFS_MANPAGES dwarfs-format.5 dwarfs-env.7)
+    list(APPEND DWARFS_MANPAGES dwarfs-format.5 dwarfs-frozen-format.5 dwarfs-env.7)
   endif()
   if(WITH_TOOLS)
     list(APPEND DWARFS_MANPAGES mkdwarfs.1)
@@ -226,6 +237,7 @@ if(WITH_TESTS)
   include(${CMAKE_SOURCE_DIR}/cmake/need_gtest.cmake)
 endif()
 
+include(${CMAKE_SOURCE_DIR}/cmake/need_blake3.cmake)
 include(${CMAKE_SOURCE_DIR}/cmake/need_range_v3.cmake)
 
 find_package(fmt 9.1 REQUIRED CONFIG)
@@ -320,7 +332,9 @@ if(WITH_LIBDWARFS)
     pkg_check_modules(LIBBROTLIDEC IMPORTED_TARGET libbrotlidec>=${LIBBROTLI_REQUIRED_VERSION})
     pkg_check_modules(LIBBROTLIENC IMPORTED_TARGET libbrotlienc>=${LIBBROTLI_REQUIRED_VERSION})
   endif()
-  # pkg_check_modules(LIBMAGIC IMPORTED_TARGET libmagic>=${LIBMAGIC_REQUIRED_VERSION})
+  if(TRY_ENABLE_LIBMAGIC)
+    pkg_check_modules(LIBMAGIC IMPORTED_TARGET libmagic>=${LIBMAGIC_REQUIRED_VERSION})
+  endif()
   if(TRY_ENABLE_FLAC)
     pkg_check_modules(FLAC IMPORTED_TARGET flac++>=${FLAC_REQUIRED_VERSION})
   endif()
@@ -338,6 +352,27 @@ if(WITH_LIBDWARFS)
   if(ENABLE_RICEPP)
     # TODO: support FetchContent
     add_subdirectory(ricepp)
+  endif()
+
+  if(LIBMAGIC_FOUND AND (STATIC_BUILD_DO_NOT_USE OR WIN32))
+    find_program(XZ_EXECUTABLE NAMES xz)
+    if(NOT XZ_EXECUTABLE)
+      message(FATAL_ERROR "xz executable not found, required to embed magic.mgc")
+    endif()
+    pkg_get_variable(LIBMAGIC_PREFIX libmagic prefix)
+    message(STATUS "libmagic prefix: ${LIBMAGIC_PREFIX}")
+    find_file(DWARFS_MAGIC_MGC magic.mgc
+      PATHS "${LIBMAGIC_PREFIX}"
+      PATH_SUFFIXES share/misc
+                    share/file/misc
+                    share/libmagic/misc
+                    ../share/libmagic/misc
+                    lib/file
+                    misc
+      NO_DEFAULT_PATH
+      REQUIRED)
+    message(STATUS "Found magic.mgc: ${DWARFS_MAGIC_MGC}")
+    set(EMBED_MAGIC_MGC ON)
   endif()
 
   include(${CMAKE_SOURCE_DIR}/cmake/libdwarfs.cmake)
@@ -358,6 +393,7 @@ if(WITH_LIBDWARFS)
   set(DWARFS_PERFMON_ENABLED ${ENABLE_PERFMON})
   set(DWARFS_STACKTRACE_ENABLED ${ENABLE_STACKTRACE})
   set(DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT ${DISABLE_FILESYSTEM_EXTRACTOR_FORMAT})
+  set(DWARFS_DEBUG_LOGGING_ENABLED ${ENABLE_DEBUG_LOGGING})
 
   configure_file(cmake/config.h.in include/dwarfs/config.h @ONLY)
 else()
@@ -589,7 +625,10 @@ if(WITH_TESTS OR WITH_BENCHMARKS OR WITH_FUZZ OR WITH_DEV_TOOLS)
 endif()
 
 if(WITH_TESTS AND WITH_TOOLS)
-  add_library(dwarfs_tool_main_tester test/test_tool_main_tester.cpp)
+  add_library(dwarfs_tool_main_tester
+    test/test_tool_main_checks.cpp
+    test/test_tool_main_tester.cpp
+  )
   target_link_libraries(dwarfs_tool_main_tester PUBLIC dwarfs_test_helpers GTest::gtest)
   target_link_libraries(dwarfs_tool_main_tester PRIVATE mkdwarfs_main dwarfsck_main dwarfsextract_main)
   if(USE_JEMALLOC AND JEMALLOC_FOUND)
@@ -619,7 +658,6 @@ if(WITH_TESTS)
       test/activity_barrier_test.cpp
       test/align_advise_range_test.cpp
       test/associative_vector_types_test.cpp
-      test/badfs_test.cpp
       test/bits_test.cpp
       test/bit_view_test.cpp
       test/block_merger_test.cpp
@@ -630,22 +668,29 @@ if(WITH_TESTS)
       test/chmod_transformer_test.cpp
       test/chunked_append_only_vector_test.cpp
       test/compare_directories_test.cpp
+      test/compile_time_sort_test.cpp
       test/conv_test.cpp
+      test/dense_map_index_test.cpp
       test/dense_value_index_test.cpp
+      test/device_number_test.cpp
+      test/directory_walker_test.cpp
       test/endian_test.cpp
       test/entry_test.cpp
       test/error_test.cpp
       $<$<BOOL:${ENABLE_STACKTRACE}>:test/event_tracer_test.cpp>
       test/file_access_test.cpp
       test/file_range_utils_test.cpp
+      test/file_reader_test.cpp
       test/file_utils_test.cpp
       test/file_view_test.cpp
       test/filesystem_test.cpp
       test/filesystem_writer_test.cpp
       test/fragment_category_test.cpp
+      test/fsst_library_test.cpp
       test/fsst_test.cpp
       test/glob_matcher_test.cpp
       test/global_metadata_test.cpp
+      test/input_entry_reader_test.cpp
       test/integral_value_parser_test.cpp
       test/lazy_value_test.cpp
       test/lru_cache_test.cpp
@@ -656,17 +701,26 @@ if(WITH_TESTS)
       test/metadata_test.cpp
       test/nilsimsa_test.cpp
       test/options_test.cpp
+      test/ordered_preparation_queue_test.cpp
       test/option_map_test.cpp
       test/os_access_generic_test.cpp
       test/packed_ptr_test.cpp
       test/pcm_sample_transformer_test.cpp
       test/pinned_byte_span_store_test.cpp
+      test/scoped_env_test.cpp
       test/scoped_output_capture_test.cpp
+      test/semver_test.cpp
+      test/small_fifo_test.cpp
       test/sorted_array_map_test.cpp
+      test/sorted_array_set_test.cpp
+      test/sparse_chunk_codec_test.cpp
       test/sparse_file_seeker_test.cpp
       test/speedometer_test.cpp
+      test/stable_jagged_vector_test.cpp
       test/string_test.cpp
+      test/superblock_editor_test.cpp
       test/synchronized_test.cpp
+      test/console_writer_test.cpp
       test/terminal_test.cpp
       test/test_iolayer_test.cpp
       test/test_logger_test.cpp
@@ -680,7 +734,10 @@ if(WITH_TESTS)
       test/zstd_compressor_test.cpp
     )
 
+    target_include_directories(dwarfs_unit_tests SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
+
     add_executable(dwarfs_packed_int_vector_tests
+      test/index_based_span_test.cpp
       test/packed_int_vec_auto_typed_test.cpp
       test/packed_int_vec_core_typed_test.cpp
       test/packed_int_vec_tmpl_typed_test.cpp
@@ -694,10 +751,12 @@ if(WITH_TESTS)
       test/fits_categorizer_test.cpp
       test/incompressible_categorizer_test.cpp
       test/pcmaudio_categorizer_test.cpp
+      $<$<BOOL:${LIBMAGIC_FOUND}>:test/libmagic_categorizer_test.cpp>
     )
 
     add_executable(dwarfs_expensive_tests
       test/compat_test.cpp
+      test/compute_fs_digests_test.cpp
       test/dwarfs_test.cpp
     )
 
@@ -723,9 +782,12 @@ if(WITH_TESTS)
     add_executable(frozen_tests
       frozen/thrift/lib/cpp2/frozen/test/CompatibilityTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenAssociativeTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenDataValidationTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenEndianTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenHintTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenIntegralTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenRangeTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenSchemaTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenUtilTest.cpp
       frozen/thrift/lib/cpp2/frozen/test/FrozenVectorAssociativeTest.cpp
@@ -762,11 +824,17 @@ if(WITH_TESTS)
       test/tool_main_perfmon_test.cpp
       test/tool_mkdwarfs_main_basic_test.cpp
       test/tool_mkdwarfs_main_build_test.cpp
+      test/tool_dwarfsck_main_badfs_test.cpp
+      test/tool_dwarfsck_main_basic_test.cpp
+      test/tool_dwarfsextract_main_basic_test.cpp
+      test/tool_mkdwarfs_main_dereference_test.cpp
       test/tool_mkdwarfs_main_global_dedup_test.cpp
+      test/tool_mkdwarfs_main_input_list_test.cpp
       test/tool_mkdwarfs_main_metadata_test.cpp
       test/tool_mkdwarfs_main_rebuild_test.cpp
       test/tool_mkdwarfs_main_recompress_test.cpp
       test/tool_mkdwarfs_main_sparse_test.cpp
+      test/tool_mkdwarfs_main_superblock_test.cpp
       test/tool_mkdwarfs_main_time_resolution_test.cpp
     )
 
@@ -783,9 +851,11 @@ if(WITH_TESTS)
       find_program(DWARFSEXTRACT_EXE NAMES dwarfsextract dwarfsextract.exe)
     endif()
     if(WITH_TOOLS OR (MKDWARFS_EXE AND DWARFSCK_EXE AND DWARFSEXTRACT_EXE))
-      list(APPEND DWARFS_TESTS
-        tools_test
-      )
+      list(APPEND DWARFS_TESTS tools_test)
+      if(WITH_MAN_OPTION)
+        list(APPEND DWARFS_TESTS pager_test)
+        add_executable(pager_test_helper test/pager_test_helper.cpp)
+      endif()
     endif()
   endif()
 
@@ -826,6 +896,10 @@ if(WITH_TESTS)
     if(WIN32)
       target_compile_options(${test} PRIVATE /bigobj)
     endif()
+
+    target_compile_definitions(${test} PRIVATE
+      $<$<BOOL:${CMAKE_CROSSCOMPILING}>:DWARFS_CROSSCOMPILING_EMULATOR=\"${CMAKE_CROSSCOMPILING_EMULATOR}\">
+    )
 
     list(APPEND TEST_TARGETS ${test})
   endforeach()
@@ -873,6 +947,12 @@ if(WITH_TESTS)
     endif()
   endif()
 
+  if(TARGET pager_test)
+    target_compile_definitions(pager_test PRIVATE
+      $<$<BOOL:${CMAKE_CROSSCOMPILING}>:DWARFS_CROSSCOMPILING_EMULATOR=\"${CMAKE_CROSSCOMPILING_EMULATOR}\">
+    )
+  endif()
+
   if(TARGET block_cache_test)
     target_link_libraries(block_cache_test PRIVATE mkdwarfs_main)
   endif()
@@ -894,9 +974,12 @@ if(WITH_TESTS)
          "ENVIRONMENT" "TSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/tsan.supp")
   endif()
 
+  if(CMAKE_VERSION VERSION_EQUAL 4.4.0)
+    set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
+  endif()
+
   foreach(tgt ${TEST_TARGETS})
     gtest_discover_tests(${tgt}
-      DISCOVERY_MODE PRE_TEST
       DISCOVERY_TIMEOUT 120
       PROPERTIES ${GTEST_COMMON_PROPERTIES}
     )
@@ -905,14 +988,12 @@ if(WITH_TESTS)
   foreach(tgt dwarfs_categorizer_tests tools_test)
     if(TARGET ${tgt})
       gtest_discover_tests(${tgt}
-        DISCOVERY_MODE PRE_TEST
         DISCOVERY_TIMEOUT 120
         TEST_SUFFIX ".iolayer-read"
         PROPERTIES ${GTEST_COMMON_PROPERTIES}
                    ENVIRONMENT "DWARFS_IOLAYER_OPTS=open_mode=read"
       )
       gtest_discover_tests(${tgt}
-        DISCOVERY_MODE PRE_TEST
         DISCOVERY_TIMEOUT 120
         TEST_SUFFIX ".iolayer-map-size"
         PROPERTIES ${GTEST_COMMON_PROPERTIES}
@@ -945,6 +1026,14 @@ if(WITH_LIBDWARFS AND WITH_BENCHMARKS)
       target_link_libraries(converter_benchmark PRIVATE dwarfs_test_helpers benchmark::benchmark)
       list(APPEND BENCHMARK_TARGETS converter_benchmark)
 
+      add_executable(dense_map_index_benchmark test/dense_map_index_benchmark.cpp)
+      target_link_libraries(dense_map_index_benchmark PRIVATE dwarfs_common benchmark::benchmark phmap)
+      list(APPEND BENCHMARK_TARGETS dense_map_index_benchmark)
+
+      add_executable(dense_value_index_benchmark test/dense_value_index_benchmark.cpp)
+      target_link_libraries(dense_value_index_benchmark PRIVATE dwarfs_common benchmark::benchmark phmap)
+      list(APPEND BENCHMARK_TARGETS dense_value_index_benchmark)
+
       add_executable(packed_int_vector_benchmark test/packed_int_vector_benchmark.cpp)
       target_link_libraries(packed_int_vector_benchmark PRIVATE dwarfs_common benchmark::benchmark)
       list(APPEND BENCHMARK_TARGETS packed_int_vector_benchmark)
@@ -955,7 +1044,7 @@ if(WITH_LIBDWARFS AND WITH_BENCHMARKS)
 
       add_executable(nilsimsa_benchmark test/nilsimsa_benchmark.cpp)
       target_link_libraries(nilsimsa_benchmark PRIVATE benchmark::benchmark)
-      target_link_libraries(nilsimsa_benchmark PRIVATE dwarfs_writer)
+      target_link_libraries(nilsimsa_benchmark PRIVATE dwarfs_writer dwarfs_metadata_thrift)
       list(APPEND BENCHMARK_TARGETS nilsimsa_benchmark)
 
       add_executable(frozen_benchmark frozen/thrift/lib/cpp2/frozen/test/FrozenBench.cpp)
@@ -965,6 +1054,10 @@ if(WITH_LIBDWARFS AND WITH_BENCHMARKS)
       add_executable(frozen_serialization_benchmark frozen/thrift/lib/cpp2/frozen/test/FrozenSerializationBench.cpp)
       target_link_libraries(frozen_serialization_benchmark PRIVATE benchmark::benchmark frozen_example_thrift)
       list(APPEND BENCHMARK_TARGETS frozen_serialization_benchmark)
+
+      add_executable(checksum_benchmark test/checksum_benchmark.cpp)
+      target_link_libraries(checksum_benchmark PRIVATE dwarfs_common benchmark::benchmark)
+      list(APPEND BENCHMARK_TARGETS checksum_benchmark)
     endif()
 
     list(APPEND BINARY_TARGETS ${BENCHMARK_TARGETS})
@@ -1155,7 +1248,7 @@ foreach(tgt ${LIBDWARFS_TARGETS} ${LIBDWARFS_OBJECT_TARGETS}
   endif()
 
   if(WIN32)
-    target_link_libraries(${tgt} PRIVATE ntdll.lib dbghelp.lib psapi.lib)
+    target_link_libraries(${tgt} PRIVATE ntdll.lib dbghelp.lib psapi.lib shlwapi.lib)
   endif()
 endforeach()
 
@@ -1172,6 +1265,9 @@ if(ENABLE_COVERAGE)
     COMMAND llvm-cov export -instr-profile=${CMAKE_BINARY_DIR}/coverage/dwarfs.profdata
                 -skip-branches -ignore-filename-regex="\(fsst\|build[^/]*\)/"
                 -format=lcov ${_PROFILE_OBJECTS} > ${CMAKE_BINARY_DIR}/coverage/coverage.info
+    COMMAND llvm-cov export -instr-profile=${CMAKE_BINARY_DIR}/coverage/dwarfs.profdata
+                -skip-branches -ignore-filename-regex="\(fsst\|build[^/]*\)/"
+                -format=text ${_PROFILE_OBJECTS} > ${CMAKE_BINARY_DIR}/coverage/coverage.json
     COMMAND genhtml -o ${CMAKE_BINARY_DIR}/coverage/html
                 --no-branch-coverage --missed --show-details
                 --rc derive_function_end_line=1
@@ -1223,6 +1319,9 @@ foreach(tgt ${MAIN_TARGETS} ${BINARY_TARGETS} ${TEST_TARGETS})
   if(STATIC_BUILD_DO_NOT_USE AND USE_MIMALLOC)
     target_link_options(${tgt} BEFORE PRIVATE -lmimalloc)
   endif()
+  if(STATIC_BUILD_DO_NOT_USE AND DISABLE_CXA_DEMANGLE)
+    target_link_libraries(${tgt} PRIVATE wrap_cxa_demangle)
+  endif()
 endforeach()
 
 foreach(tgt ${TEST_TARGETS})
@@ -1237,7 +1336,13 @@ if(STATIC_BUILD_DO_NOT_USE)
 
     add_executable(sfxstub_zstd_minimal sfx/stub.c)
     target_compile_options(sfxstub_zstd_minimal PRIVATE -Oz)
-    target_compile_definitions(sfxstub_zstd_minimal PRIVATE DYNAMIC_BMI2=0)
+    target_compile_definitions(sfxstub_zstd_minimal PRIVATE
+      DYNAMIC_BMI2=0
+      HUF_FORCE_DECOMPRESS_X1=1
+      ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1
+      # ZSTD_NO_INLINE=1
+      # HUF_DISABLE_FAST_DECODE=1
+    )
 
     if(LIBLZ4_FOUND)
       add_executable(sfxstub_lz4 sfx/stub.c)

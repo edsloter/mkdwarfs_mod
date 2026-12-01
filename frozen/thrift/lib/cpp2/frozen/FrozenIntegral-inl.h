@@ -29,9 +29,10 @@ template <std::integral T>
 template <class T>
 struct PackedIntegerLayout : public LayoutBase {
   using Base = LayoutBase;
-  PackedIntegerLayout() : LayoutBase(typeid(T)) {}
-  explicit PackedIntegerLayout(const std::type_info& _type)
-      : LayoutBase(_type) {}
+
+  static constexpr bool kMayRequirePerItemInspection = false;
+
+  PackedIntegerLayout() = default;
 
   FieldPosition maximize() {
     FieldPosition pos = startFieldPosition();
@@ -54,7 +55,7 @@ struct PackedIntegerLayout : public LayoutBase {
     if (!bits) {
       return;
     }
-    dwarfs::bit_view(self.start).write({self.bitOffset, bits}, x);
+    dwarfs::container::bit_view(self.start).write({self.bitOffset, bits}, x);
   }
 
   void thaw(ViewPosition self, T& out) const {
@@ -62,13 +63,39 @@ struct PackedIntegerLayout : public LayoutBase {
       out = 0;
       return;
     }
-    out = dwarfs::bit_view(self.start).template read<T>({self.bitOffset, bits});
+    out = dwarfs::container::bit_view(self.start)
+              .template read<T>({self.bitOffset, bits});
   }
 
-  void print(std::ostream& os, int level) const override {
-    LayoutBase::print(os, level);
-    os << "packed " << (std::is_signed_v<T> ? "signed" : "unsigned") << " "
-       << dwarfs::thrift_lite::demangle(type.name());
+  std::string_view type_name() const override {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    LayoutBase::print(os, options, level);
+    os << "packed " << dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void validate(LoadRoot& root) const override {
+    Base::validate(root);
+    if (empty()) {
+      return;
+    }
+    if (bits == 0 || bits > sizeof(T) * 8 ||
+        (size != 0 && size != (bits + 7) / 8)) {
+      throw schema::SchemaValidationException("invalid packed integer layout");
+    }
+  }
+
+  void inspectData(
+      DataInspectionContext& context, DataPosition position) const override {
+    Base::inspectData(context, position);
+    if (!empty()) {
+      context.requirePackedRead(position, bits, sizeof(T), "packed integer");
+    }
   }
 
   using View = T;
@@ -86,5 +113,7 @@ struct PackedIntegerLayout : public LayoutBase {
 
 template <class T>
 struct Layout<T, std::enable_if_t<std::is_integral_v<T>>>
-    : apache::thrift::frozen::detail::PackedIntegerLayout<T> {};
+    : apache::thrift::frozen::detail::PackedIntegerLayout<T> {
+  static constexpr bool kCanReuseItemLayoutAfterFirstPass = true;
+};
 } // namespace apache::thrift::frozen

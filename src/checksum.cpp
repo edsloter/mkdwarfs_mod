@@ -29,12 +29,15 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <mutex>
 #include <ostream>
 #include <ranges>
 #include <string_view>
+
+#include <blake3.h>
 
 #include <openssl/evp.h>
 
@@ -54,6 +57,7 @@ namespace {
 using namespace std::string_view_literals;
 
 constexpr std::array supported_algorithms{
+    "blake3-256"sv,
     "xxh3-64"sv,
     "xxh3-128"sv,
 };
@@ -62,6 +66,15 @@ constexpr std::array unsupported_algorithms{
     "shake128"sv,
     "shake256"sv,
 };
+
+std::string make_digest(checksum::impl& cs) {
+  auto dig_size = cs.digest_size();
+  std::string result(dig_size, '\0');
+  if (!cs.finalize(result.data())) {
+    throw std::runtime_error("failed to finalize digest");
+  }
+  return result;
+}
 
 std::string make_hexdigest(checksum::impl& cs) {
   std::array<char, EVP_MAX_MD_SIZE> tmp;
@@ -80,20 +93,23 @@ std::string make_hexdigest(checksum::impl& cs) {
 class checksum_evp : public checksum::impl {
  public:
   explicit checksum_evp(::EVP_MD const* evp)
-      : context_{::EVP_MD_CTX_new(), &::EVP_MD_CTX_free}
+      : evp_{evp}
+      , context_{::EVP_MD_CTX_new(), &::EVP_MD_CTX_free}
       , dig_size_(::EVP_MD_size(evp)) {
-    DWARFS_CHECK(::EVP_DigestInit(context_.get(), evp),
-                 "EVP_DigestInit() failed");
+    DWARFS_CHECK(context_, "EVP_MD_CTX_new() failed");
+    init();
   }
 
   void update(void const* data, size_t size) override {
-    assert(context_);
+    assert(!finalized_);
     DWARFS_CHECK(::EVP_DigestUpdate(context_.get(), data, size),
                  "EVP_DigestUpdate() failed");
   }
 
+  void reset() override { init(); }
+
   bool finalize(void* digest) override {
-    if (!context_) {
+    if (finalized_) {
       return false;
     }
 
@@ -101,7 +117,9 @@ class checksum_evp : public checksum::impl {
     bool rv = ::EVP_DigestFinal_ex(
         context_.get(), reinterpret_cast<unsigned char*>(digest), &dig_size);
 
-    context_.reset();
+    // EVP_DigestFinal_ex() leaves the context reusable, but it must be
+    // re-initialized via EVP_DigestInit_ex() before any further update().
+    finalized_ = true;
 
     if (rv) {
       DWARFS_CHECK(
@@ -112,6 +130,7 @@ class checksum_evp : public checksum::impl {
     return rv;
   }
 
+  std::string digest() override { return make_digest(*this); }
   std::string hexdigest() override { return make_hexdigest(*this); }
 
   static std::vector<std::string> available_algorithms() {
@@ -146,8 +165,16 @@ class checksum_evp : public checksum::impl {
   size_t digest_size() override { return dig_size_; }
 
  private:
+  void init() {
+    DWARFS_CHECK(::EVP_DigestInit_ex(context_.get(), evp_, nullptr),
+                 "EVP_DigestInit_ex() failed");
+    finalized_ = false;
+  }
+
+  ::EVP_MD const* const evp_;
   std::unique_ptr<::EVP_MD_CTX, decltype(&::EVP_MD_CTX_free)> context_;
   size_t const dig_size_;
+  bool finalized_{false};
 };
 
 struct xxh3_64_policy {
@@ -172,30 +199,34 @@ template <typename Policy>
 class checksum_xxh3 : public checksum::impl {
  public:
   checksum_xxh3()
-      : state_{get_state()} {
-    DWARFS_CHECK(Policy::reset(state_) == XXH_OK, "XXH3 reset failed");
+      : state_{XXH3_createState(), &XXH3_freeState} {
+    DWARFS_CHECK(state_, "XXH3_createState() failed");
+    init();
   }
 
   void update(void const* data, size_t size) override {
-    assert(state_);
-    auto err = Policy::update(state_, data, size);
+    assert(!finalized_);
+    auto err = Policy::update(state_.get(), data, size);
     DWARFS_CHECK(err == XXH_OK,
                  fmt::format("XXH3 update failed: {}", static_cast<int>(err)));
   }
 
+  void reset() override { init(); }
+
   bool finalize(void* digest) override {
-    if (!state_) {
+    if (finalized_) {
       return false;
     }
     typename Policy::canonical_type canonical;
-    Policy::canonical(&canonical, Policy::digest(state_));
-    state_ = nullptr;
+    Policy::canonical(&canonical, Policy::digest(state_.get()));
+    finalized_ = true;
     // compat: we always store the digest in little-endian order :/
     std::ranges::reverse(canonical.digest);
     ::memcpy(digest, &canonical, sizeof(canonical));
     return true;
   }
 
+  std::string digest() override { return make_digest(*this); }
   std::string hexdigest() override { return make_hexdigest(*this); }
 
   size_t digest_size() override {
@@ -206,17 +237,58 @@ class checksum_xxh3 : public checksum::impl {
   }
 
  private:
-  static XXH3_state_t* get_state() {
-    thread_local std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state{
-        XXH3_createState(), &XXH3_freeState};
-    return state.get();
+  void init() {
+    DWARFS_CHECK(Policy::reset(state_.get()) == XXH_OK, "XXH3 reset failed");
+    finalized_ = false;
   }
 
-  XXH3_state_t* state_;
+  std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state_;
+  bool finalized_{false};
 };
 
 using checksum_xxh3_64 = checksum_xxh3<xxh3_64_policy>;
 using checksum_xxh3_128 = checksum_xxh3<xxh3_128_policy>;
+
+// make_hexdigest() and verify_impl() both stage the digest in a buffer sized
+// for OpenSSL's largest digest, so BLAKE3's output has to fit in there too.
+static_assert(BLAKE3_OUT_LEN <= EVP_MAX_MD_SIZE,
+              "BLAKE3 digest does not fit into the shared digest buffer");
+
+class checksum_blake3 : public checksum::impl {
+ public:
+  checksum_blake3() { ::blake3_hasher_init(&hasher_); }
+
+  void update(void const* data, size_t size) override {
+    assert(!finalized_);
+    ::blake3_hasher_update(&hasher_, data, size);
+  }
+
+  void reset() override {
+    ::blake3_hasher_reset(&hasher_);
+    finalized_ = false;
+  }
+
+  bool finalize(void* digest) override {
+    if (finalized_) {
+      return false;
+    }
+    // BLAKE3 emits a byte string rather than a word, so unlike XXH3 there's
+    // no canonical form to convert and no byte order to fix up.
+    ::blake3_hasher_finalize(&hasher_, reinterpret_cast<uint8_t*>(digest),
+                             BLAKE3_OUT_LEN);
+    finalized_ = true;
+    return true;
+  }
+
+  std::string digest() override { return make_digest(*this); }
+  std::string hexdigest() override { return make_hexdigest(*this); }
+
+  size_t digest_size() override { return BLAKE3_OUT_LEN; }
+
+ private:
+  ::blake3_hasher hasher_;
+  bool finalized_{false};
+};
 
 template <typename T>
 bool verify_impl(T&& alg, void const* data, size_t size, void const* digest,
@@ -258,6 +330,11 @@ bool checksum::verify(sha2_512_256_tag, void const* data, size_t size,
   return verify_impl(sha2_512_256, data, size, digest, digest_size);
 }
 
+bool checksum::verify(blake3_256_tag, void const* data, size_t size,
+                      void const* digest, size_t digest_size) {
+  return verify_impl(blake3_256, data, size, digest, digest_size);
+}
+
 bool checksum::verify(std::string const& alg, void const* data, size_t size,
                       void const* digest, size_t digest_size) {
   return verify_impl(alg, data, size, digest, digest_size);
@@ -284,16 +361,46 @@ checksum::checksum(xxh3_64_tag)
 checksum::checksum(sha2_512_256_tag)
     : impl_{make_sha2_512_256()} {}
 
+checksum::checksum(blake3_256_tag)
+    : impl_{std::make_unique<checksum_blake3>()} {}
+
 checksum::checksum(std::string const& alg) {
   if (alg == "xxh3-64") {
     impl_ = std::make_unique<checksum_xxh3_64>();
   } else if (alg == "xxh3-128") {
     impl_ = std::make_unique<checksum_xxh3_128>();
+  } else if (alg == "blake3-256") {
+    impl_ = std::make_unique<checksum_blake3>();
   } else if (auto md = ::EVP_get_digestbyname(alg.c_str())) {
     impl_ = std::make_unique<checksum_evp>(md);
   } else {
     DWARFS_CHECK(false, "unknown algorithm");
   }
+}
+
+static_assert(checksum::digest_data::kMaxSize >= EVP_MAX_MD_SIZE);
+
+checksum::digest_data::digest_data(std::span<std::uint8_t const> data) {
+  DWARFS_CHECK(data.size() <= kMaxSize, "digest too large");
+  size_ = data.size();
+  std::copy(data.begin(), data.end(), data_.begin());
+}
+
+std::string checksum::digest_data::hex() const {
+  assert(size_ <= kMaxSize);
+  std::string result;
+  result.resize(size_ * 2);
+  boost::algorithm::hex_lower(data_.begin(), data_.begin() + size_,
+                              result.begin());
+  return result;
+}
+
+checksum::digest_data checksum::finalize() const {
+  digest_data d;
+  if (impl_->finalize(d.data_.data())) {
+    d.size_ = impl_->digest_size();
+  }
+  return d;
 }
 
 } // namespace dwarfs

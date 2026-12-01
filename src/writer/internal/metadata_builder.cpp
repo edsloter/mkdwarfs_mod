@@ -27,20 +27,25 @@
 #include <filesystem>
 #include <optional>
 #include <ranges>
+#include <utility>
 
 #include <parallel_hashmap/phmap.h>
 
 #include <dwarfs/container/packed_int_vector.h>
+#include <dwarfs/device_number.h>
 #include <dwarfs/file_stat.h>
+#include <dwarfs/fs_source_os.h>
 #include <dwarfs/fstypes.h>
+#include <dwarfs/history.h>
 #include <dwarfs/logger.h>
-#include <dwarfs/metadata_defs.h>
+#include <dwarfs/semver.h>
 #include <dwarfs/util.h>
 #include <dwarfs/version.h>
 #include <dwarfs/writer/metadata_options.h>
 
 #include <dwarfs/internal/features.h>
 #include <dwarfs/internal/metadata_utils.h>
+#include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/internal/string_table.h>
 #include <dwarfs/writer/internal/block_manager.h>
 #include <dwarfs/writer/internal/chmod_transformer.h>
@@ -51,6 +56,7 @@
 #include <dwarfs/writer/internal/metadata_builder.h>
 #include <dwarfs/writer/internal/time_resolution_converter.h>
 
+#include <dwarfs/gen-cpp-lite/history_types.h>
 #include <thrift/lib/thrift/gen-cpp-lite/frozen_types.h>
 
 namespace dwarfs::writer::internal {
@@ -58,6 +64,9 @@ namespace dwarfs::writer::internal {
 namespace {
 
 using namespace dwarfs::internal;
+
+constexpr std::string_view kLibdwarfsPrefix = "libdwarfs ";
+constexpr std::string_view kLibdwarfsPrefixV = "libdwarfs v";
 
 time_conversion_factors
 get_conversion_factors(thrift::metadata::fs_options const* fs_options) {
@@ -75,6 +84,127 @@ get_conversion_factors(thrift::metadata::fs_options const* fs_options) {
   return rv;
 }
 
+large_hole_size_view
+get_large_hole_sizes(thrift::metadata::metadata const& md) {
+  if (md.large_hole_size()) {
+    return large_hole_size_view::by_ref(md.large_hole_size().value());
+  }
+  return {};
+}
+
+std::optional<fs_source_os>
+try_detect_source_os(logger& lgr, thrift::metadata::metadata const& md,
+                     history const& hist, metadata_options const& opts) {
+  LOG_PROXY(debug_logger_policy, lgr);
+
+  // If we have a filesystem history, try to go back to the first entry
+
+  auto const& hent = hist.raw().entries().value();
+
+  if (!hent.empty()) {
+    auto const& first = hent.front();
+    auto const& fv = first.version().value();
+    semver const first_ver(*fv.major(), *fv.minor(), *fv.patch());
+    bool first_is_initial = false;
+
+    if (first_ver < semver{0, 13, 0}) {
+      // Versions before 0.13.0 could not rebuild metadata
+      first_is_initial = true;
+    } else if (first.arguments().has_value() && !first.arguments()->empty()) {
+      // If this is *not* a metadata rebuild
+      first_is_initial =
+          std::ranges::none_of(*first.arguments(), [](auto const& arg) {
+            return arg == "--rebuild-metadata" || arg == "--change-block-size";
+          });
+    }
+
+    if (first_is_initial) {
+      auto const& system_id = *first.system_id();
+
+      if (system_id.starts_with("Windows")) {
+        return fs_source_os::os_windows;
+      }
+
+      if (system_id.starts_with("Linux")) {
+        return fs_source_os::os_linux;
+      }
+
+      if (system_id.starts_with("Darwin")) {
+        return fs_source_os::os_macos;
+      }
+
+      if (system_id.starts_with("FreeBSD")) {
+        return fs_source_os::os_freebsd;
+      }
+
+      LOG_WARN << "could not determine source OS from system_id: " << system_id;
+    }
+  }
+
+  // The version is unconditionally written since v0.5.0.
+  // If it's missing, the filesystem was written on Linux.
+
+  if (!md.dwarfs_version().has_value()) {
+    return fs_source_os::os_linux;
+  }
+
+  // Windows support: v0.7.0
+  // macOS support: v0.9.0
+  // FreeBSD support: v0.13.0
+
+  auto const kMinRebuildVersion = semver{0, 13, 0};
+
+  auto const current_version =
+      semver::parse(*md.dwarfs_version(), kLibdwarfsPrefixV);
+  bool const was_never_rebuilt =
+      current_version && *current_version < kMinRebuildVersion;
+  std::optional<semver> initial_version;
+
+  if (was_never_rebuilt) {
+    initial_version = *current_version;
+  } else if (auto mvh = md.metadata_version_history();
+             mvh.has_value() && !mvh->empty() &&
+             mvh->front().dwarfs_version().has_value()) {
+    if (auto const ver =
+            semver::parse(*mvh->front().dwarfs_version(), kLibdwarfsPrefixV);
+        ver && *ver < kMinRebuildVersion) {
+      initial_version = *ver;
+    }
+  }
+
+  if (initial_version.has_value()) {
+    if (*initial_version < semver{0, 7, 0}) {
+      return fs_source_os::os_linux;
+    }
+
+    if (was_never_rebuilt && md.preferred_path_separator().has_value()) {
+      switch (*md.preferred_path_separator()) {
+      case '/':
+        // After v0.9.0, this could also be macOS or FreeBSD
+        if (*initial_version < semver{0, 9, 0}) {
+          return fs_source_os::os_linux;
+        }
+        break;
+
+      case '\\':
+        return fs_source_os::os_windows;
+
+      default:
+        LOG_WARN << "unexpected preferred path separator: "
+                 << *md.preferred_path_separator();
+        break;
+      }
+    }
+  }
+
+  if (opts.source_os_hint) {
+    LOG_INFO << "using source OS hint: " << *opts.source_os_hint;
+    return *opts.source_os_hint;
+  }
+
+  return std::nullopt;
+}
+
 class inode_size_provider {
  public:
   struct inode_size_info {
@@ -83,16 +213,15 @@ class inode_size_provider {
     uint64_t allocated_size;
   };
 
-  explicit inode_size_provider(thrift::metadata::metadata const& md)
+  inode_size_provider(thrift::metadata::metadata const& md,
+                      feature_set const& features)
       : chunk_table_{md.chunk_table().value()}
       , chunks_{md.chunks().value()}
-      , block_size_{md.block_size().value()}
-      , hole_ix_{md.hole_block_index().value_or(UINT32_MAX)} {
-    if (md.large_hole_size()) {
-      large_hole_size_ = &md.large_hole_size().value();
-    }
-    assert(std::has_single_bit(block_size_));
-  }
+      , codec_{md.block_size().value(),
+               md.hole_block_index().has_value()
+                   ? std::optional<uint32_t>{md.hole_block_index().value()}
+                   : std::nullopt,
+               features, get_large_hole_sizes(md)} {}
 
   inode_size_info get(size_t index) const {
     assert(index + 1 < chunk_table_.size());
@@ -100,31 +229,13 @@ class inode_size_provider {
     auto const begin = chunk_table_[index];
     auto const end = chunk_table_[index + 1];
     auto const num_chunks = end - begin;
-    uint64_t size{0};
-    uint64_t allocated_size{0};
+    sparse_chunk_size_accumulator sizes;
 
     for (uint32_t ix = begin; ix < end; ++ix) {
-      auto const& chunk = chunks_[ix];
-      auto const b = chunk.block().value();
-      auto const o = chunk.offset().value();
-      auto const s = chunk.size().value();
-
-      if (b == hole_ix_) {
-        if (o == kChunkOffsetIsLargeHole) {
-          assert(large_hole_size_);
-          assert(s < large_hole_size_->size());
-          size += large_hole_size_->at(s);
-        } else {
-          assert(o < block_size_);
-          size += s * block_size_ + o;
-        }
-      } else {
-        size += s;
-        allocated_size += s;
-      }
+      sizes.add(codec_.decode(chunks_[ix]));
     }
 
-    return inode_size_info{num_chunks, size, allocated_size};
+    return inode_size_info{num_chunks, sizes.size(), sizes.allocated_size()};
   }
 
  private:
@@ -132,14 +243,9 @@ class inode_size_provider {
       decltype(std::declval<thrift::metadata::metadata>().chunks())::value_type;
   using chunk_table_t = decltype(std::declval<thrift::metadata::metadata>()
                                      .chunk_table())::value_type;
-  using large_hole_size_t = decltype(std::declval<thrift::metadata::metadata>()
-                                         .large_hole_size())::value_type;
-
   chunk_table_t const& chunk_table_;
   chunks_t const& chunks_;
-  uint64_t block_size_;
-  uint32_t hole_ix_;
-  large_hole_size_t const* large_hole_size_{nullptr};
+  sparse_chunk_codec codec_;
 };
 
 template <typename LoggerPolicy>
@@ -151,34 +257,59 @@ class metadata_builder_ final : public metadata_builder::impl {
   metadata_builder_(logger& lgr, metadata_options const& options)
       : LOG_PROXY_INIT(lgr)
       , options_{options}
-      , timeres_{options.time_resolution} {}
+      , timeres_{options.time_resolution} {
+    DWARFS_CHECK(!options.source_os_hint.has_value(),
+                 "source OS hint is only allowed when rebuilding metadata");
+  }
 
   template <typename T>
     requires(std::same_as<std::decay_t<T>, thrift::metadata::metadata>)
   metadata_builder_(logger& lgr, T&& md,
                     thrift::metadata::fs_options const* orig_fs_options,
                     filesystem_version const& orig_fs_version,
-                    metadata_options const& options)
+                    history const& hist, metadata_options const& options)
       : LOG_PROXY_INIT(lgr)
       , md_{std::forward<T>(md)}
       , options_{options}
+      , history_{&hist}
       , old_block_size_{md_.block_size().value()}
       , timeres_{options.time_resolution,
-                 get_conversion_factors(orig_fs_options)} {
+                 get_conversion_factors(orig_fs_options)}
+      , detected_source_os_{try_detect_source_os(lgr, md_, hist, options)} {
     if (auto const feat = md_.features()) {
       features_.set(*feat);
       bool const non_sparse_image = !features_.has(feature::sparsefiles);
       DWARFS_CHECK(
           non_sparse_image || options_.enable_sparse_files,
           "image uses sparse files but sparse files support is disabled");
+
+      if (features_.has(feature::sparsefiles) &&
+          md_.large_hole_size().has_value() &&
+          !features_.has(feature::sparsefiles_new_lhm)) {
+        holes_need_remapping_ = true;
+      }
     }
 
     upgrade_metadata(orig_fs_options, orig_fs_version);
     update_inodes();
   }
 
-  void set_devices(std::vector<uint64_t> devices) override {
-    md_.devices() = std::move(devices);
+  void set_devices(std::vector<device_number> devices) override {
+    if (devices.empty()) {
+      md_.devices().reset();
+      return;
+    }
+
+    std::vector<thrift::metadata::device_id> tmp;
+    tmp.reserve(devices.size());
+
+    for (auto const& id : devices) {
+      auto& dev = tmp.emplace_back();
+      dev.major_id() = id.major_id();
+      dev.minor_id() = id.minor_id();
+    }
+
+    md_.devices() = std::move(tmp);
   }
 
   void set_symlink_table_size(size_t size) override {
@@ -230,7 +361,7 @@ class metadata_builder_ final : public metadata_builder::impl {
   void remap_blocks(std::span<block_mapping const> mapping,
                     size_t new_block_count) override;
 
-  thrift::metadata::metadata const& build() override;
+  thrift::metadata::metadata build() override;
 
  private:
   using chunks_t =
@@ -249,38 +380,15 @@ class metadata_builder_ final : public metadata_builder::impl {
                                        .block())::value_type>::max();
 
   void remap_holes(chunks_t& new_chunks, size_t new_hole_index,
-                   size_t max_data_chunk_size);
+                   size_t max_data_chunk_size, size_t old_hole_index);
   void upgrade_metadata(thrift::metadata::fs_options const* orig_fs_options,
                         filesystem_version const& orig_fs_version);
+  void try_repair_metadata();
+  void try_repair_path_separator();
   void upgrade_from_pre_v2_2();
+  void upgrade_devices();
 
-  uint32_t get_time_resolution() const {
-    uint32_t resolution = 1;
-    if (md_.options()) {
-      if (auto res = md_.options()->time_resolution_sec()) {
-        resolution = *res;
-      }
-    }
-    return resolution;
-  }
-
-  uint32_t get_subsec_mult() const {
-    uint32_t mult = 0;
-    if (md_.options()) {
-      if (auto res = md_.options()->subsecond_resolution_nsec_multiplier()) {
-        mult = *res;
-      }
-    }
-    return mult;
-  }
-
-  std::chrono::nanoseconds get_chrono_time_resolution() const {
-    if (auto subsec = get_subsec_mult(); subsec > 0) {
-      assert(subsec < 1'000'000'000);
-      return std::chrono::nanoseconds{subsec};
-    }
-    return std::chrono::seconds{get_time_resolution()};
-  }
+  bool is_rebuild() const { return history_ != nullptr; }
 
   void update_inodes();
   void update_nlink();
@@ -291,10 +399,13 @@ class metadata_builder_ final : public metadata_builder::impl {
   thrift::metadata::metadata md_;
   feature_set features_;
   metadata_options const& options_;
+  history const* history_{nullptr};
   std::optional<size_t> old_block_size_;
   time_resolution_converter timeres_;
   std::optional<dwarfs::internal::fsst_encoder::bulk_compression_result>
       compressed_names_;
+  bool holes_need_remapping_{false};
+  std::optional<fs_source_os> const detected_source_os_;
 };
 
 template <typename LoggerPolicy>
@@ -313,23 +424,38 @@ void metadata_builder_<LoggerPolicy>::gather_chunks(inode_manager const& im,
                         im.get_max_data_chunk_size());
   }
 
+  std::size_t inode_num = 0;
   im.for_each_inode_in_order([&](const_inode_handle ino) {
+    assert(ino.num() == inode_num);
     auto const total_chunks = md_.chunks()->size();
-    DWARFS_NOTHROW(md_.chunk_table()->at(ino.num())) = total_chunks;
+    DWARFS_NOTHROW(md_.chunk_table()->at(inode_num++)) = total_chunks;
     if (!ino.append_chunks_to(md_.chunks().value(), hole_mapper)) {
       std::ostringstream oss;
+      bool all_files_are_invalid{true};
       for (auto fp : ino.all()) {
-        oss << "\n  " << fp.path_as_string();
+        auto const is_invalid = fp.is_invalid();
+        oss << "\n  " << fp.path_as_string() << " ("
+            << (is_invalid ? "invalid" : "valid") << ")";
+        if (!is_invalid) {
+          all_files_are_invalid = false;
+        }
       }
-      LOG_ERROR << "inconsistent fragments in inode " << ino.num()
-                << ", the following files will be empty:" << oss.str();
+      if (all_files_are_invalid) {
+        // we've logged an error already, so keep this at debug level
+        LOG_DEBUG << "inconsistent fragments in inode " << ino.num()
+                  << ", the following files will be empty:" << oss.str();
+      } else {
+        LOG_ERROR << "inconsistent fragments in inode " << ino.num()
+                  << ", the following files will be empty:" << oss.str();
+      }
     }
   });
 
   bm.map_logical_blocks(md_.chunks().value(), hole_mapper);
 
   // insert sentinel inode to help determine number of chunks per inode
-  DWARFS_NOTHROW(md_.chunk_table()->at(im.count())) = md_.chunks()->size();
+  assert(inode_num == im.count());
+  DWARFS_NOTHROW(md_.chunk_table()->at(inode_num)) = md_.chunks()->size();
 
   if (hole_mapper && hole_mapper->has_holes()) {
     md_.hole_block_index() = hole_mapper->hole_block_index();
@@ -388,14 +514,13 @@ void metadata_builder_<LoggerPolicy>::gather_global_entry_data(
   md_.modes() = ge_data.get_modes();
 
   md_.timestamp_base() = timeres_.convert_offset(ge_data.get_timestamp_base());
-
-  apply_chmod();
 }
 
 template <typename LoggerPolicy>
 void metadata_builder_<LoggerPolicy>::remap_holes(chunks_t& new_chunks,
                                                   size_t new_hole_index,
-                                                  size_t max_data_chunk_size) {
+                                                  size_t max_data_chunk_size,
+                                                  size_t old_hole_index) {
   LOG_DEBUG << "remapping holes (hole index: " << md_.hole_block_index().value()
             << " -> " << new_hole_index << ")";
 
@@ -405,26 +530,27 @@ void metadata_builder_<LoggerPolicy>::remap_holes(chunks_t& new_chunks,
   inode_hole_mapper hole_mapper(new_hole_index, new_block_size,
                                 max_data_chunk_size);
 
-  for (auto&& c : new_chunks) {
-    if (c.block().value() == kTmpHoleIx) {
-      auto const offset = c.offset().value();
-      auto const size = c.size().value();
-      file_size_t hole_size{0};
+  {
+    // Keep this in a scope since old_codec borrows md_.large_hole_sizes(),
+    // which we re-assign below.
+    sparse_chunk_codec const old_codec{static_cast<uint32_t>(old_block_size),
+                                       static_cast<uint32_t>(old_hole_index),
+                                       features_, get_large_hole_sizes(md_)};
 
-      if (offset == kChunkOffsetIsLargeHole) {
-        assert(md_.large_hole_size());
-        assert(size < md_.large_hole_size()->size());
-        hole_size = md_.large_hole_size()->at(size);
-      } else {
-        hole_size = static_cast<file_size_t>(size) * old_block_size + offset;
+    for (auto&& c : new_chunks) {
+      if (c.block().value() == old_hole_index) {
+        auto const chunk = old_codec.classify(c);
+        DWARFS_CHECK(chunk.has_value(), "failed to classify chunk");
+        DWARFS_CHECK(chunk->is_hole(), "expected hole chunk");
+        hole_mapper.map_hole(c, chunk->size());
       }
-
-      hole_mapper.map_hole(c, hole_size);
     }
   }
 
   md_.hole_block_index() = hole_mapper.hole_block_index();
   md_.large_hole_size() = hole_mapper.large_hole_sizes();
+
+  holes_need_remapping_ = false;
 }
 
 template <typename LoggerPolicy>
@@ -512,7 +638,7 @@ void metadata_builder_<LoggerPolicy>::remap_blocks(
   }
 
   if (old_hole_ix) {
-    remap_holes(new_chunks, new_block_count, max_data_chunk_size);
+    remap_holes(new_chunks, new_block_count, max_data_chunk_size, kTmpHoleIx);
   }
 
   auto const& old_categories = md_.block_categories();
@@ -669,6 +795,7 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
   uint64_t total_fs_size{0};
   uint64_t total_allocated_fs_size{0};
   uint64_t total_hardlink_size{0};
+  uint64_t total_allocated_hardlink_size{0};
 
   auto const dev_offset = find_inode_rank_offset(md_, inode_rank::INO_DEV);
   auto const reg_offset = find_inode_rank_offset(md_, inode_rank::INO_REG);
@@ -678,6 +805,8 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
          reg_offset - find_inode_rank_offset(md_, inode_rank::INO_LNK));
 
   if (!symlink_table.empty()) {
+    // The metadata builder *always* works on thawed metadata, so we don't
+    // need to consider packed symlinks here.
     auto const& symlinks = md_.symlinks().value();
 
     for (auto const ix : symlink_table) {
@@ -710,14 +839,14 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
 
     auto const& shared = md_.shared_files_table();
     auto const num_unique_files = (dev_offset - reg_offset) - shared->size();
-    inode_size_provider isp(md_);
+
+    DWARFS_CHECK(!holes_need_remapping_,
+                 "inode_size_provider requires remapped holes");
+
+    inode_size_provider isp(md_, features_);
 
     for (auto inode_num = reg_offset; inode_num < dev_offset;) {
       auto const reg_inode_num = inode_num - reg_offset;
-      auto const nlink =
-          options_.no_hardlink_table
-              ? nlink_table[reg_inode_num]
-              : md_.inodes()->at(inode_num).nlink_minus_one().value() + 1;
       std::optional<uint32_t> const shared_index =
           reg_inode_num >= num_unique_files
               ? std::optional<uint32_t>{shared->at(reg_inode_num -
@@ -743,23 +872,43 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
           cache.allocated_size_lookup()->emplace(chunk_table_index,
                                                  info.allocated_size);
         }
-      }
+      } else if (auto const it = cache.size_lookup()->find(chunk_table_index);
+                 it != cache.size_lookup()->end()) {
+        LOG_DEBUG << "removing cached size for chunk table index "
+                  << chunk_table_index;
+        cache.size_lookup()->erase(it);
 
-      size_t shared_count{1};
-      ++inode_num;
-
-      if (shared_index.has_value()) {
-        while (inode_num < dev_offset &&
-               shared->at(inode_num - reg_offset - num_unique_files) ==
-                   *shared_index) {
-          ++shared_count;
-          ++inode_num;
+        if (auto const ait =
+                cache.allocated_size_lookup()->find(chunk_table_index);
+            ait != cache.allocated_size_lookup()->end()) {
+          LOG_DEBUG << "removing cached allocated size for chunk table index "
+                    << chunk_table_index;
+          cache.allocated_size_lookup()->erase(ait);
         }
       }
 
-      total_fs_size += shared_count * info.size;
-      total_allocated_fs_size += shared_count * info.allocated_size;
-      total_hardlink_size += shared_count * info.size * (nlink - 1);
+      uint32_t shared_count = 1;
+
+      if (shared_index.has_value()) {
+        for (auto i = reg_inode_num - num_unique_files + 1;
+             i < shared->size() && shared->at(i) == *shared_index; ++i) {
+          ++shared_count;
+        }
+      }
+
+      for (uint32_t i = 0; i < shared_count; ++i) {
+        auto const nlink =
+            options_.no_hardlink_table
+                ? nlink_table[inode_num - reg_offset]
+                : md_.inodes()->at(inode_num).nlink_minus_one().value() + 1;
+
+        total_fs_size += info.size;
+        total_allocated_fs_size += info.allocated_size;
+        total_hardlink_size += info.size * (nlink - 1);
+        total_allocated_hardlink_size += info.allocated_size * (nlink - 1);
+
+        ++inode_num;
+      }
     }
   }
 
@@ -814,6 +963,24 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
     md_.total_hardlink_size() = total_hardlink_size;
   }
 
+  if (md_.total_allocated_hardlink_size().has_value() &&
+      md_.total_allocated_hardlink_size().value() !=
+          total_allocated_hardlink_size) {
+    if (total_allocated_hardlink_size == 0) {
+      LOG_WARN << "clearing total allocated hardlink size";
+      md_.total_allocated_hardlink_size().reset();
+    } else {
+      LOG_WARN << "correcting total allocated hardlink size: was "
+               << md_.total_allocated_hardlink_size().value() << ", now "
+               << total_allocated_hardlink_size;
+      md_.total_allocated_hardlink_size() = total_allocated_hardlink_size;
+    }
+  } else if (total_allocated_hardlink_size != 0) {
+    LOG_DEBUG << "setting total allocated hardlink size to "
+              << total_allocated_hardlink_size;
+    md_.total_allocated_hardlink_size() = total_allocated_hardlink_size;
+  }
+
   tv << "updating total sizes and inode size cache...";
 }
 
@@ -831,47 +998,78 @@ void metadata_builder_<LoggerPolicy>::update_nlink() {
     return;
   }
 
+  auto const reg_offset = find_inode_rank_offset(md_, inode_rank::INO_REG);
+  auto const dev_offset = find_inode_rank_offset(md_, inode_rank::INO_DEV);
+  bool has_non_regular_file_hardlinks = false;
+
   auto td = LOG_TIMED_DEBUG;
 
   if (options_.no_hardlink_table) {
     LOG_DEBUG << "hardlink table disabled, clearing nlink fields";
 
-    // simply set nlink_minus_one to 0 for all inodes
-    for (auto&& inode : md_.inodes().value()) {
-      inode.nlink_minus_one() = 0;
+    if (is_rebuild()) {
+      // simply set nlink_minus_one to 0 for all inodes
+      for (auto&& inode : md_.inodes().value()) {
+        inode.nlink_minus_one() = 0;
+      }
+    } else {
+      auto const end_offset = md_.inodes()->size();
+      auto const num_reg = dev_offset - reg_offset;
+
+      dwarfs::container::auto_packed_int_vector<std::size_t> nlinks(
+          1, end_offset - num_reg);
+
+      for (auto const& de : md_.dir_entries().value()) {
+        auto const inode_num = de.inode_num().value();
+        assert(inode_num < md_.inodes()->size());
+
+        if (reg_offset <= inode_num && inode_num < dev_offset) {
+          continue; // skip regular files
+        }
+
+        auto const index =
+            inode_num >= dev_offset ? inode_num - num_reg : inode_num;
+
+        if (++nlinks[index] > 1) {
+          has_non_regular_file_hardlinks = true;
+          break;
+        }
+      }
     }
   } else {
-    auto const dev_offset = find_inode_rank_offset(md_, inode_rank::INO_DEV);
-    auto const reg_offset = find_inode_rank_offset(md_, inode_rank::INO_REG);
-
     assert(std::ranges::all_of(md_.inodes().value(), [](auto const& inode) {
       return inode.nlink_minus_one().value() == 0;
     }));
 
-    if (dev_offset > reg_offset) {
-      for (auto&& de : md_.dir_entries().value()) {
-        auto const inode_num = de.inode_num().value();
-        assert(inode_num < md_.inodes()->size());
-        // only need to update regular files
-        if (reg_offset <= inode_num && inode_num < dev_offset) {
-          auto&& inode = md_.inodes()->at(inode_num);
-          ++inode.nlink_minus_one();
-        }
-      }
+    for (auto&& de : md_.dir_entries().value()) {
+      auto const inode_num = de.inode_num().value();
+      assert(inode_num < md_.inodes()->size());
+      auto&& inode = md_.inodes()->at(inode_num);
+      ++inode.nlink_minus_one();
 
-      for (auto inode_num = reg_offset; inode_num < dev_offset; ++inode_num) {
-        auto&& inode = md_.inodes()->at(inode_num);
-        assert(inode.nlink_minus_one().value() >= 1);
-        --inode.nlink_minus_one();
+      if (!has_non_regular_file_hardlinks &&
+          (inode_num < reg_offset || inode_num >= dev_offset) &&
+          inode.nlink_minus_one().value() > 1) {
+        has_non_regular_file_hardlinks = true;
       }
+    }
+
+    for (auto&& inode : md_.inodes().value()) {
+      assert(inode.nlink_minus_one().value() >= 1);
+      --inode.nlink_minus_one();
     }
   }
 
   td << "updating inode nlink fields...";
+
+  if (!is_rebuild() && has_non_regular_file_hardlinks) {
+    LOG_VERBOSE << "file system has non-regular file hardlinks";
+    features_.add(feature::non_regfile_hardlinks);
+  }
 }
 
 template <typename LoggerPolicy>
-thrift::metadata::metadata const& metadata_builder_<LoggerPolicy>::build() {
+thrift::metadata::metadata metadata_builder_<LoggerPolicy>::build() {
   LOG_VERBOSE << "building metadata";
 
   thrift::metadata::fs_options fsopts;
@@ -893,6 +1091,35 @@ thrift::metadata::metadata const& metadata_builder_<LoggerPolicy>::build() {
   fsopts.packed_directories() = options_.pack_directories;
   fsopts.packed_shared_files_table() = options_.pack_shared_files_table;
   fsopts.inodes_have_nlink() = !options_.no_hardlink_table;
+
+  if (holes_need_remapping_) {
+    auto& chunks = md_.chunks().value();
+    auto const hole_block_ix = md_.hole_block_index();
+    size_t max_data_chunk_size{0};
+
+    assert(hole_block_ix.has_value());
+
+    // We could optimize this by looking up the number of bits used to store
+    // the chunk size, but this is hardly ever going to be used...
+    for (auto const& chunk : chunks) {
+      max_data_chunk_size =
+          std::max<size_t>(max_data_chunk_size, chunk.size().value());
+    }
+
+    remap_holes(chunks, *hole_block_ix, max_data_chunk_size, *hole_block_ix);
+  }
+
+  if (md_.large_hole_size()) {
+    if (md_.large_hole_size()->empty()) {
+      md_.large_hole_size().reset();
+    } else {
+      features_.add(feature::sparsefiles_new_lhm);
+    }
+  }
+
+  if (md_.devices()) {
+    features_.add(feature::device_major_minor);
+  }
 
   update_nlink();
   update_totals_and_size_cache();
@@ -1005,16 +1232,20 @@ thrift::metadata::metadata const& metadata_builder_<LoggerPolicy>::build() {
   md_.options() = fsopts;
   md_.features() = features_.get();
 
-  md_.dwarfs_version() = std::string("libdwarfs ") + DWARFS_GIT_ID;
+  md_.dwarfs_version() = std::string(kLibdwarfsPrefix) + DWARFS_GIT_ID;
   if (options_.no_create_timestamp) {
     md_.create_timestamp().reset();
   } else {
-    md_.create_timestamp() = std::time(nullptr);
+    md_.create_timestamp() =
+        options_.create_timestamp.value_or(std::time(nullptr));
   }
-  md_.preferred_path_separator() =
-      static_cast<uint32_t>(std::filesystem::path::preferred_separator);
 
-  return md_;
+  if (!md_.preferred_path_separator().has_value()) {
+    md_.preferred_path_separator() =
+        static_cast<uint32_t>(std::filesystem::path::preferred_separator);
+  }
+
+  return std::move(md_);
 }
 
 template <typename LoggerPolicy>
@@ -1195,10 +1426,58 @@ void metadata_builder_<LoggerPolicy>::upgrade_from_pre_v2_2() {
   newmd.timestamp_base().copy_from(md_.timestamp_base());
   newmd.block_size().copy_from(md_.block_size());
   newmd.total_fs_size().copy_from(md_.total_fs_size());
+  newmd.devices_v1().copy_from(md_.devices_v1());
   newmd.devices().copy_from(md_.devices());
   newmd.options().copy_from(md_.options());
 
   md_ = std::move(newmd);
+}
+
+template <typename LoggerPolicy>
+void metadata_builder_<LoggerPolicy>::upgrade_devices() {
+  device_number_layout layout = device_number_layout::unknown;
+
+  switch (detected_source_os_.value()) {
+  case fs_source_os::os_linux:
+    layout = device_number_layout::linux_dev_t;
+    break;
+  case fs_source_os::os_macos:
+    layout = device_number_layout::macos_dev_t;
+    break;
+  case fs_source_os::os_freebsd:
+    layout = device_number_layout::freebsd_dev_t;
+    break;
+  default:
+    LOG_WARN << "unsupported source OS for device number upgrade ("
+             << std::to_underlying(detected_source_os_.value()) << ")";
+    return;
+  }
+
+  std::vector<thrift::metadata::device_id> tmp;
+  tmp.reserve(md_.devices_v1()->size());
+
+  for (auto const& old : md_.devices_v1().value()) {
+    std::error_code ec;
+    device_number id(layout, old, ec);
+
+    if (ec) {
+      LOG_ERROR << "failed to convert device number " << old << ": "
+                << ec.message() << " (layout: " << std::to_underlying(layout)
+                << ")";
+      return;
+    }
+
+    LOG_DEBUG << "upgrading device number " << old << " -> " << id.major_id()
+              << ":" << id.minor_id()
+              << " (layout: " << std::to_underlying(layout) << ")";
+
+    auto& dev = tmp.emplace_back();
+    dev.major_id() = id.major_id();
+    dev.minor_id() = id.minor_id();
+  }
+
+  md_.devices() = std::move(tmp);
+  md_.devices_v1().reset();
 }
 
 template <typename LoggerPolicy>
@@ -1223,13 +1502,104 @@ void metadata_builder_<LoggerPolicy>::upgrade_metadata(
     upgrade_from_pre_v2_2();
   }
 
+  if (md_.devices_v1()) {
+    if (md_.devices_v1()->empty()) {
+      md_.devices_v1().reset();
+    } else if (!md_.devices()) {
+      if (detected_source_os_) {
+        upgrade_devices();
+      } else {
+        LOG_WARN << "detected source OS is unknown, cannot upgrade devices";
+      }
+    }
+  }
+
   tv << "upgrading metadata...";
+
+  // Do this *before* potentially erasing the version history,
+  // but *after* upgrading from pre-v2.2 metadata.
+  try_repair_metadata();
 
   if (options_.no_metadata_version_history) {
     md_.metadata_version_history().reset();
   } else {
     md_.metadata_version_history().ensure();
     md_.metadata_version_history()->push_back(std::move(histent));
+  }
+}
+
+template <typename LoggerPolicy>
+void metadata_builder_<LoggerPolicy>::try_repair_metadata() {
+  try_repair_path_separator();
+}
+
+template <typename LoggerPolicy>
+void metadata_builder_<LoggerPolicy>::try_repair_path_separator() {
+  // Check if the preferred path separator has been altered during
+  // a previous metadata rebuild.
+
+  if (!md_.preferred_path_separator().has_value()) {
+    // This is an old image that *must* originate from Linux.
+    LOG_INFO << "setting preferred path separator to '/' for legacy image";
+    md_.preferred_path_separator() = static_cast<uint32_t>('/');
+    return;
+  }
+
+  auto const ver =
+      semver::parse(md_.dwarfs_version().value(), kLibdwarfsPrefixV);
+
+  if (ver && *ver >= semver{0, 16, 0}) {
+    // This was written by a version that already repairs the preferred path
+    // separator if possible.
+    return;
+  }
+
+  if (md_.symlink_table().value().empty()) {
+    // There are no symlinks, so the preferred path separator is irrelevant.
+    return;
+  }
+
+  std::optional<uint32_t> determined_sep;
+
+  if (detected_source_os_) {
+    determined_sep = static_cast<uint32_t>(
+        *detected_source_os_ == fs_source_os::os_windows ? '\\' : '/');
+  } else {
+    std::size_t num_posix_sep{0};
+    std::size_t num_win_sep{0};
+
+    // The metadata builder *always* works on thawed metadata, so we don't
+    // need to consider packed symlinks here.
+    for (auto const& path : md_.symlinks().value()) {
+      for (auto const c : path) {
+        if (c == '/') {
+          ++num_posix_sep;
+        } else if (c == '\\') {
+          ++num_win_sep;
+        }
+      }
+    }
+
+    LOG_DEBUG << "found " << num_posix_sep << " POSIX separators and "
+              << num_win_sep << " Windows separators in symlinks";
+
+    if ((num_posix_sep == 0) != (num_win_sep == 0)) {
+      determined_sep = num_win_sep > 0 ? '\\' : '/';
+    }
+  }
+
+  if (!determined_sep.has_value()) {
+    LOG_WARN << "unable to determine preferred path separator, keeping "
+                "existing value";
+    return;
+  }
+
+  if (md_.preferred_path_separator().value() != *determined_sep) {
+    LOG_WARN << "preferred path separator is inconsistent with symlink table, "
+             << "changing from '"
+             << static_cast<char>(md_.preferred_path_separator().value())
+             << "' to '" << static_cast<char>(*determined_sep) << "'";
+    md_.preferred_path_separator() = *determined_sep;
   }
 }
 
@@ -1263,25 +1633,27 @@ block_mapping::map_chunk(size_t offset, size_t size) const {
 }
 
 metadata_builder::metadata_builder(logger& lgr, metadata_options const& options)
-    : impl_{
-          make_unique_logging_object<impl, metadata_builder_, logger_policies>(
-              lgr, options)} {}
+    : impl_{make_unique_logging_object<impl, metadata_builder_,
+                                       default_logger_policy>(lgr, options)} {}
 
 metadata_builder::metadata_builder(
     logger& lgr, thrift::metadata::metadata const& md,
     thrift::metadata::fs_options const* orig_fs_options,
-    filesystem_version const& orig_fs_version, metadata_options const& options)
-    : impl_{
-          make_unique_logging_object<impl, metadata_builder_, logger_policies>(
-              lgr, md, orig_fs_options, orig_fs_version, options)} {}
+    filesystem_version const& orig_fs_version, history const& hist,
+    metadata_options const& options)
+    : impl_{make_unique_logging_object<impl, metadata_builder_,
+                                       default_logger_policy>(
+          lgr, md, orig_fs_options, orig_fs_version, hist, options)} {}
 
 metadata_builder::metadata_builder(
     logger& lgr, thrift::metadata::metadata&& md,
     thrift::metadata::fs_options const* orig_fs_options,
-    filesystem_version const& orig_fs_version, metadata_options const& options)
-    : impl_{
-          make_unique_logging_object<impl, metadata_builder_, logger_policies>(
-              lgr, std::move(md), orig_fs_options, orig_fs_version, options)} {}
+    filesystem_version const& orig_fs_version, history const& hist,
+    metadata_options const& options)
+    : impl_{make_unique_logging_object<impl, metadata_builder_,
+                                       default_logger_policy>(
+          lgr, std::move(md), orig_fs_options, orig_fs_version, hist,
+          options)} {}
 
 metadata_builder::~metadata_builder() = default;
 

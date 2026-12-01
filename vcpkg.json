@@ -1,5 +1,5 @@
 {
-  "builtin-baseline": "62159a45e18f3a9ac0548628dcaf74fcb60c6ff9",
+  "builtin-baseline": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
   "dependencies": [
     {"name": "benchmark", "version>=": "1.9.5"},
     {"name": "boost-accumulators", "version>=": "1.90.0"},
@@ -18,6 +18,7 @@
     {"name": "libarchive", "version>=": "3.8.5", "default-features": false, "features": []},
     {"name": "libflac", "version>=": "1.5.0"},
     {"name": "liblzma", "version>=": "5.8.2"},
+    {"name": "libmagic", "version>=": "5.46"},
     {"name": "lz4", "version>=": "1.10.0"},
     {"name": "nlohmann-json", "version>=": "3.12.0"},
     {"name": "libressl", "version>=": "4.2.1"},

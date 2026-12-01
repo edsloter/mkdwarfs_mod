@@ -45,6 +45,7 @@ class variables_map;
 namespace dwarfs {
 
 class file_access;
+class library_dependencies;
 class logger;
 
 namespace writer {
@@ -76,9 +77,11 @@ class categorizer {
 class file_path_info {
  public:
   file_path_info(std::filesystem::path const& root_path,
-                 std::filesystem::path const& full_path)
+                 std::filesystem::path const& full_path,
+                 std::filesystem::path const* logical_path = nullptr)
       : root_path_{root_path}
-      , full_path_{full_path} {}
+      , full_path_{full_path}
+      , logical_path_{logical_path} {}
 
   std::filesystem::path const& root_path() const { return root_path_; }
   std::filesystem::path const& full_path() const { return full_path_; }
@@ -87,6 +90,7 @@ class file_path_info {
  private:
   std::filesystem::path const& root_path_;
   std::filesystem::path const& full_path_;
+  std::filesystem::path const* logical_path_;
 };
 
 class random_access_categorizer : public categorizer {
@@ -119,7 +123,7 @@ class categorizer_job {
   class impl;
 
   categorizer_job();
-  categorizer_job(std::unique_ptr<impl> impl);
+  explicit categorizer_job(std::unique_ptr<impl> impl);
 
   void set_total_size(file_size_t total_size) {
     impl_->set_total_size(total_size);
@@ -159,14 +163,21 @@ class categorizer_job {
 
 class categorizer_manager : public category_resolver {
  public:
-  categorizer_manager(logger& lgr, std::filesystem::path root);
+  categorizer_manager(logger& lgr, std::filesystem::path const& root);
 
   static fragment_category default_category();
 
   void add(std::shared_ptr<categorizer> c) { impl_->add(std::move(c)); }
 
   categorizer_job job(std::filesystem::path const& path) const {
-    return impl_->job(path);
+    return impl_->job(path, nullptr);
+  }
+
+  // The logical path is the absolute path inside the image. The physical
+  // path remains available to categorizers that need it.
+  categorizer_job job(std::filesystem::path const& path,
+                      std::filesystem::path const& logical_path) const {
+    return impl_->job(path, &logical_path);
   }
 
   std::string_view
@@ -197,7 +208,9 @@ class categorizer_manager : public category_resolver {
     virtual ~impl() = default;
 
     virtual void add(std::shared_ptr<categorizer> c) = 0;
-    virtual categorizer_job job(std::filesystem::path const& path) const = 0;
+    virtual categorizer_job
+    job(std::filesystem::path const& path,
+        std::filesystem::path const* logical_path) const = 0;
     virtual std::string_view
     category_name(fragment_category::value_type c) const = 0;
     virtual std::optional<fragment_category::value_type>
@@ -225,6 +238,7 @@ class categorizer_info {
   virtual std::string_view name() const = 0;
   virtual std::shared_ptr<boost::program_options::options_description const>
   options() const = 0;
+  virtual void add_library_dependencies(library_dependencies& deps) const;
 };
 
 class categorizer_factory : public categorizer_info {
@@ -249,6 +263,8 @@ class categorizer_registry {
   std::vector<std::string> categorizer_names() const;
 
   void register_factory(std::unique_ptr<categorizer_factory const>&& factory);
+
+  void add_library_dependencies(library_dependencies& deps) const;
 
  private:
   std::map<std::string, std::unique_ptr<categorizer_factory const>> factories_;

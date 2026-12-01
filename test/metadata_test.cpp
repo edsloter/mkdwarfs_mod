@@ -67,6 +67,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
+using test::kNoRdev;
+
 auto const test_dir = fs::path(TEST_DATA_DIR).make_preferred();
 
 std::string make_fragmented_file(size_t fragment_size, size_t fragment_count) {
@@ -85,11 +87,13 @@ std::string make_fragmented_file(size_t fragment_size, size_t fragment_count) {
 
 auto rebuild_metadata(logger& lgr, thrift::metadata::metadata const& md,
                       thrift::metadata::fs_options const* fs_options,
-                      filesystem_version const& fs_version,
+                      reader::filesystem_v2 const& fs,
                       writer::metadata_options const& options) {
   using namespace writer::internal;
   return metadata_freezer(lgr).freeze(
-      metadata_builder(lgr, md, fs_options, fs_version, options).build());
+      metadata_builder(lgr, md, fs_options, fs.version(), fs.get_history(),
+                       options)
+          .build());
 }
 
 template <typename T>
@@ -111,12 +115,13 @@ class metadata_test : public ::testing::Test {
  protected:
   void SetUp() override {
     os = test::os_access_mock::create_test_instance();
-    os->add("lib", {333, posix_file_type::directory | 0755, 1, 1000, 100, 0, 0,
-                    100, 200, 300});
+    os->add("lib", {333, posix_file_type::directory | 0755, 1, 1000, 100, 0,
+                    kNoRdev, 100, 200, 300});
     auto libc = make_fragmented_file(1024, 130);
     os->add("lib/libc.so",
             {334, posix_file_type::regular | 0755, 1, 1000, 100,
-             static_cast<file_stat::off_type>(libc.size()), 0, 100, 200, 300},
+             static_cast<file_stat::off_type>(libc.size()), kNoRdev, 100, 200,
+             300},
             libc);
 
     writer::writer_progress prog;
@@ -141,7 +146,9 @@ class metadata_test : public ::testing::Test {
     writer::filesystem_writer fsw(oss, lgr, pool, prog, {});
     fsw.add_default_compressor(bc);
 
-    s.scan(fsw, std::filesystem::path("/"), prog);
+    writer::scan_request request;
+    request.sources.push_back({.path = "/"});
+    s.scan(fsw, request, prog);
 
     mm = test::make_mock_file_view(oss.str());
   }
@@ -165,7 +172,7 @@ TEST_F(metadata_test, basic) {
   {
     auto fsopts = fs.thawed_fs_options();
     auto [schema, data] = rebuild_metadata(
-        lgr, unpacked1, fsopts.get(), fs.version(),
+        lgr, unpacked1, fsopts.get(), fs,
         {.plain_names_table = true, .no_create_timestamp = true});
     reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
     using utils = reader::internal::metadata_v2_utils;

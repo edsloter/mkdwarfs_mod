@@ -29,6 +29,7 @@
 #pragma once
 
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -40,15 +41,36 @@
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_view.h>
 #include <dwarfs/memory_mapping.h>
+#include <dwarfs/open_file_options.h>
 #include <dwarfs/types.h>
 
 namespace dwarfs {
+
+enum class directory_metadata { none, full };
+
+struct directory_entry {
+  std::filesystem::path path;
+
+  // Metadata is only available if the reader was asked to provide it.
+  std::optional<std::expected<file_stat, std::error_code>> metadata;
+};
+
+/**
+ * The result of a directory read operation. This can be:
+ *
+ * - unexpected, in case of an error
+ * - expected, but `std::nullopt`, in case of end-of-directory
+ * - a valid directory entry
+ */
+using directory_read_result =
+    std::expected<std::optional<directory_entry>, std::error_code>;
 
 class dir_reader {
  public:
   virtual ~dir_reader() = default;
 
   virtual bool read(std::filesystem::path& name) = 0;
+  virtual directory_read_result read(directory_metadata);
 };
 
 // TODO: refactor this so we avoid all the smart pointers everywhere
@@ -61,12 +83,19 @@ class os_access {
   virtual file_stat symlink_info(std::filesystem::path const& path) const = 0;
   virtual std::filesystem::path
   read_symlink(std::filesystem::path const& path) const = 0;
-  virtual file_view open_file(std::filesystem::path const& path) const = 0;
+  file_view open_file(std::filesystem::path const& path) const {
+    return open_file_opts(path, {});
+  }
+  virtual file_view open_file_opts(std::filesystem::path const& path,
+                                   open_file_options const& options) const = 0;
   virtual readonly_memory_mapping map_empty_readonly(size_t size) const = 0;
   virtual memory_mapping map_empty(size_t size) const = 0;
   virtual int access(std::filesystem::path const& path, int mode) const = 0;
   virtual std::filesystem::path
   canonical(std::filesystem::path const& path) const = 0;
+  virtual std::filesystem::path
+  strict_canonical(std::filesystem::path const& path,
+                   std::error_code& ec) const = 0;
   virtual std::filesystem::path current_path() const = 0;
   virtual std::optional<std::string> getenv(std::string_view name) const = 0;
   virtual void

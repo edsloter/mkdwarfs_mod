@@ -28,6 +28,8 @@
 
 #include <fmt/format.h>
 
+#include <utility>
+
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/error.h>
 #include <dwarfs/malloc_byte_buffer.h>
@@ -53,14 +55,31 @@ std::any open_file(io_ops const& ops, std::filesystem::path const& path) {
   return hdl;
 }
 
+std::vector<detail::file_extent_info>
+file_extents(io_ops const& ops, std::any const& handle, file_extent_mode mode) {
+  if (mode == file_extent_mode::discover) {
+    return get_file_extents_noexcept(ops, handle);
+  }
+
+  std::error_code ec;
+  auto const size = ops.size(handle, ec);
+
+  if (!ec && size > 0) {
+    return {{extent_kind::data, file_range{0, size}}};
+  }
+
+  return {};
+}
+
 class read_file_view final
     : public detail::file_view_impl,
       public std::enable_shared_from_this<read_file_view> {
  public:
-  read_file_view(io_ops const& ops, std::filesystem::path const& path)
+  read_file_view(io_ops const& ops, std::filesystem::path const& path,
+                 file_extent_mode extents)
       : handle_{open_file(ops, path)}
       , path_{path}
-      , extents_{get_file_extents_noexcept(ops, handle_)}
+      , extents_{file_extents(ops, handle_, extents)}
       , ops_{ops} {}
 
   ~read_file_view() override {
@@ -96,6 +115,12 @@ class read_file_view final
   void
   release_until(file_off_t /*offset*/, std::error_code& /*ec*/) const override {
     // not implemented for read_file_view
+  }
+
+  void advise(io_advice /*adv*/, file_range /*range*/,
+              std::error_code& ec) const override {
+    // not implemented for read_file_view
+    ec.clear();
   }
 
   std::filesystem::path const& path() const override { return path_; }
@@ -143,8 +168,8 @@ file_segment read_file_view::segment_at(file_range range) const {
   auto const offset = range.offset();
   auto const size = range.size();
 
-  if (offset < 0 || size == 0 ||
-      std::cmp_greater(offset + size, this->size())) {
+  if (offset < 0 || size <= 0 || !std::in_range<size_t>(size) ||
+      offset > this->size() || size > this->size() - offset) {
     return {};
   }
 
@@ -169,16 +194,18 @@ void read_file_view::copy_bytes(void* dest, file_range range,
   auto const offset = range.offset();
   auto const size = range.size();
 
+  ec.clear();
   if (size == 0) {
     return;
   }
 
-  if (dest == nullptr || offset < 0) {
+  if (dest == nullptr || offset < 0 || size < 0) {
     ec = make_error_code(std::errc::invalid_argument);
     return;
   }
 
-  if (std::cmp_greater(offset + size, this->size())) {
+  if (offset > this->size() || size > this->size() - offset ||
+      !std::in_range<size_t>(size)) {
     ec = make_error_code(std::errc::result_out_of_range);
     return;
   }
@@ -193,8 +220,9 @@ void read_file_view::copy_bytes(void* dest, file_range range,
 } // namespace
 
 file_view
-create_read_file_view(io_ops const& ops, std::filesystem::path const& path) {
-  return file_view(std::make_shared<read_file_view>(ops, path));
+create_read_file_view(io_ops const& ops, std::filesystem::path const& path,
+                      file_extent_mode extents) {
+  return file_view(std::make_shared<read_file_view>(ops, path, extents));
 }
 
 } // namespace dwarfs::internal

@@ -129,7 +129,8 @@ struct inode_data {
    // subsecond part of btime
   13: UInt64 btime_subsec
 
-   // number of hard links; these are only valid
+   // number of hard links; these are only valid if `inodes_have_nlink`
+   // is true in `fs_options`, otherwise they're always 0
   14: UInt32 nlink_minus_one
 
    /**
@@ -162,6 +163,14 @@ struct dir_entry {
 
    // index into metadata.inodes
    2: UInt32 inode_num
+}
+
+/**
+ * Device ID, split into major and minor parts for portability
+ */
+struct device_id {
+   1: UInt32 major_id
+   2: UInt32 minor_id
 }
 
 /**
@@ -375,8 +384,14 @@ struct metadata {
   // fields added with dwarfs-0.3.0, file system version 2.1 //
   //=========================================================//
 
-   // device ids, for lookup by `inode - device_inode_offset`
-  17: optional list<UInt64>     devices
+  /************************ DEPRECATED **********************/
+   // This field stores the *native* device ids in legacy file
+   // system images. As of dwarfs-0.16.0, this field is superseded
+   // by the `devices` field (38) and is only used for reading
+   // legacy file system images.
+   // Lookup by `inode - device_inode_offset`.
+  17: optional list<UInt64>     devices_v1
+  /**********************************************************/
 
    // file system options
   18: optional fs_options       options
@@ -510,14 +525,26 @@ struct metadata {
   // stored efficiently in the chunk table, in bytes.
   35: optional list<UInt64>     large_hole_size
 
-   // Total allocated file system size in bytes.
+   // Total allocated file system size in bytes. Only set for
+   // file system images that contain sparse files.
   36: optional UInt64           total_allocated_fs_size
 
-  //-------------------------------------------------------------
-  // This field was never released, but someone may have built
-  // an image from a pre-release version, so we keep this here
-  // as a reminder not to reuse this field number.
-  //
-  // 37: optional UInt64           total_allocated_hardlink_size
-  //-------------------------------------------------------------
+   // Total allocated size of hardlinked files beyond the first
+   // link, in bytes. Only set for file system images that
+   // contain hardlinked sparse files.
+  37: optional UInt64           total_allocated_hardlink_size
+
+  //==========================================================//
+  // fields added with dwarfs-0.16.0, file system version 2.5 //
+  //==========================================================//
+
+   // Device major/minor numbers, this supersedes the `devices`
+   // field (17), which used to store non-portable native device
+   // ids. Major/minor numbers are still not guaranteed to be
+   // portable, but at least major/minor will now be preserved.
+   // If this field is used (i.e. there are devices in the file
+   // system image), the `device_major_minor` feature flag will
+   // be set to prevent older binaries from reading the image.
+   // Lookup by `inode - device_inode_offset`.
+  38: optional list<device_id>  devices
 }

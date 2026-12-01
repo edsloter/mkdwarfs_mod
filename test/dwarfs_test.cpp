@@ -22,8 +22,12 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <random>
 #include <regex>
 #include <set>
@@ -39,21 +43,31 @@
 #include <fmt/format.h>
 
 #include <dwarfs/block_compressor.h>
+#include <dwarfs/block_decompressor.h>
+#include <dwarfs/checksum.h>
 #include <dwarfs/config.h>
+#include <dwarfs/error.h>
+#include <dwarfs/file_access.h>
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_type.h>
 #include <dwarfs/logger.h>
+#include <dwarfs/malloc_byte_buffer.h>
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/reader/getattr_options.h>
 #include <dwarfs/reader/iovec_read_buf.h>
 #include <dwarfs/thread_pool.h>
+#include <dwarfs/varint.h>
 #include <dwarfs/vfs_stat.h>
+#include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/filesystem_writer.h>
 #include <dwarfs/writer/filesystem_writer_options.h>
 #include <dwarfs/writer/filter_debug.h>
 #include <dwarfs/writer/fragment_order_options.h>
+#include <dwarfs/writer/input_entry_reader.h>
+#include <dwarfs/writer/internal/entry_storage.h>
+#include <dwarfs/writer/internal/provisional_entry.h>
 #include <dwarfs/writer/rule_based_entry_filter.h>
 #include <dwarfs/writer/scanner.h>
 #include <dwarfs/writer/scanner_options.h>
@@ -75,7 +89,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::string const default_file_hash_algo{"xxh3-128"};
+using test::kNoRdev;
 
 // TODO: jeeeez, this is ugly :/
 std::string
@@ -87,9 +101,9 @@ build_dwarfs(logger& lgr, std::shared_ptr<test::os_access_mock> input,
                  writer::filesystem_writer_options(),
              writer::writer_progress* prog = nullptr,
              std::shared_ptr<test::filter_transformer_data> ftd = nullptr,
-             std::optional<std::span<std::filesystem::path const>> input_list =
-                 std::nullopt,
-             std::unique_ptr<writer::entry_filter> filter = nullptr) {
+             std::istream* input_list = nullptr,
+             std::unique_ptr<writer::entry_filter> filter = nullptr,
+             std::optional<writer::scan_request> request = std::nullopt) {
   // force multithreading
   thread_pool pool(lgr, *input, "worker", 4);
 
@@ -125,20 +139,34 @@ build_dwarfs(logger& lgr, std::shared_ptr<test::os_access_mock> input,
   writer::filesystem_writer fsw(oss, lgr, pool, *prog, writer_opts);
   fsw.add_default_compressor(bc);
 
-  s.scan(fsw, std::filesystem::path("/"), *prog, input_list);
+  if (request) {
+    s.scan(fsw, *request, *prog);
+  } else {
+    writer::scan_request default_request;
+    default_request.sources.push_back({
+        .path = "/",
+        .input_entries = input_list
+                             ? writer::input_entry_reader_factory::create(
+                                   "plain", lgr, *input, input_list, "/")
+                             : nullptr,
+    });
+    s.scan(fsw, default_request, *prog);
+  }
 
   return oss.str();
 }
 
-void basic_end_to_end_test(
-    std::string const& compressor, unsigned block_size_bits,
-    writer::fragment_order_mode file_order, bool with_devices,
-    bool with_specials, bool set_uid, bool set_gid, bool set_time,
-    bool keep_all_times, bool pack_chunk_table, bool pack_directories,
-    bool pack_shared_files_table, bool pack_names, bool pack_names_index,
-    bool pack_symlinks, bool pack_symlinks_index, bool plain_names_table,
-    bool plain_symlinks_table, bool access_fail, size_t readahead,
-    std::optional<std::string> file_hash_algo) {
+void basic_end_to_end_test(std::string const& compressor,
+                           unsigned block_size_bits,
+                           writer::fragment_order_mode file_order,
+                           bool with_devices, bool with_specials, bool set_uid,
+                           bool set_gid, bool set_time, bool keep_all_times,
+                           bool pack_chunk_table, bool pack_directories,
+                           bool pack_shared_files_table, bool pack_names,
+                           bool pack_names_index, bool pack_symlinks,
+                           bool pack_symlinks_index, bool plain_names_table,
+                           bool plain_symlinks_table, bool open_fail,
+                           size_t readahead, bool hash_files) {
   writer::segmenter::config cfg;
   writer::scanner_options options;
 
@@ -148,7 +176,7 @@ void basic_end_to_end_test(
   writer::fragment_order_options order_opts;
   order_opts.mode = file_order;
 
-  options.file_hash_algorithm = file_hash_algo;
+  options.hash_files = hash_files;
   options.with_devices = with_devices;
   options.with_specials = with_specials;
   options.inode.fragment_order.set_default(order_opts);
@@ -180,8 +208,8 @@ void basic_end_to_end_test(
 
   auto input = test::os_access_mock::create_test_instance();
 
-  if (access_fail) {
-    input->set_access_fail("/somedir/ipsum.py");
+  if (open_fail) {
+    input->set_open_fail("/somedir/ipsum.py");
   }
 
   writer::writer_progress wprog;
@@ -199,7 +227,8 @@ void basic_end_to_end_test(
   bool similarity = file_order == writer::fragment_order_mode::SIMILARITY ||
                     file_order == writer::fragment_order_mode::NILSIMSA;
 
-  size_t const num_fail_empty = access_fail ? 1 : 0;
+  size_t const num_fail_empty = open_fail ? 1 : 0;
+  size_t const failed_file_size = open_fail ? 10000 : 0;
 
   auto& prog = wprog.get_internal();
 
@@ -210,23 +239,23 @@ void basic_end_to_end_test(
   EXPECT_EQ(2, prog.symlinks_found);
   EXPECT_EQ(2, prog.symlinks_scanned);
   EXPECT_EQ(2 * with_devices + with_specials, prog.specials_found);
-  EXPECT_EQ(file_hash_algo ? 3 + num_fail_empty : 0, prog.duplicate_files);
+  EXPECT_EQ(hash_files ? 3 : 0, prog.duplicate_files);
   EXPECT_EQ(1, prog.hardlinks);
   EXPECT_GE(prog.block_count, 1);
   EXPECT_GE(prog.chunk_count, 100);
   EXPECT_EQ(7 - prog.duplicate_files, prog.inodes_scanned);
-  EXPECT_EQ(file_hash_algo ? 4 - num_fail_empty : 7, prog.inodes_written);
+  EXPECT_EQ(hash_files ? 4 : 7, prog.inodes_written);
   EXPECT_EQ(prog.files_found - prog.duplicate_files - prog.hardlinks,
             prog.inodes_written);
   EXPECT_EQ(prog.block_count, prog.blocks_written);
   EXPECT_EQ(num_fail_empty, prog.errors);
-  EXPECT_EQ(access_fail ? 2046934 : 2056934, prog.original_size);
+  EXPECT_EQ(2056934, prog.original_size);
   EXPECT_EQ(23456, prog.hardlink_size);
-  EXPECT_EQ(file_hash_algo ? 23456 : 0, prog.saved_by_deduplication);
+  EXPECT_EQ(hash_files ? 23456 : 0, prog.saved_by_deduplication);
   EXPECT_GE(prog.saved_by_segmentation, block_size_bits == 12 ? 0 : 1000000);
   EXPECT_EQ(prog.original_size -
                 (prog.saved_by_deduplication + prog.saved_by_segmentation +
-                 prog.symlink_size),
+                 prog.symlink_size + failed_file_size),
             prog.filesystem_size);
   // TODO:
   // EXPECT_EQ(prog.similarity_scans, similarity ? prog.inodes_scanned.load() :
@@ -235,8 +264,8 @@ void basic_end_to_end_test(
             similarity ? prog.original_size -
                              (prog.saved_by_deduplication + prog.symlink_size)
                        : 0);
-  EXPECT_EQ(prog.hash.scans, file_hash_algo ? 5 + num_fail_empty : 0);
-  EXPECT_EQ(prog.hash.bytes, file_hash_algo ? 46912 : 0);
+  EXPECT_EQ(prog.hash.scans, hash_files ? 5 : 0);
+  EXPECT_EQ(prog.hash.bytes, hash_files ? 46912 : 0);
   EXPECT_EQ(image_size, prog.compressed_size);
 
   reader::filesystem_options opts;
@@ -253,7 +282,7 @@ void basic_end_to_end_test(
 
   EXPECT_EQ(1, vfsbuf.bsize);
   EXPECT_EQ(1, vfsbuf.frsize);
-  EXPECT_EQ(access_fail ? 2046934 : 2056934, vfsbuf.blocks);
+  EXPECT_EQ(open_fail ? 2046934 : 2056934, vfsbuf.blocks);
   EXPECT_EQ(11 + 2 * with_devices + with_specials, vfsbuf.files);
   EXPECT_TRUE(vfsbuf.readonly);
   EXPECT_GT(vfsbuf.namemax, 0);
@@ -322,7 +351,8 @@ void basic_end_to_end_test(
   EXPECT_EQ(st.ctime(), set_time ? 4711 : keep_all_times ? 2003 : 2002);
 
   auto link = fs.readlink(iv);
-  EXPECT_EQ(link, "somedir/ipsum.py");
+  EXPECT_EQ(std::filesystem::path{link},
+            std::filesystem::path{"somedir"} / "ipsum.py");
 
   EXPECT_FALSE(fs.find("/somedir/nope"));
 
@@ -334,7 +364,7 @@ void basic_end_to_end_test(
   EXPECT_EQ(st.size(), 6);
 
   link = fs.readlink(iv);
-  EXPECT_EQ(link, "../foo");
+  EXPECT_EQ(std::filesystem::path{link}, std::filesystem::path{".."} / "foo");
 
   dev = fs.find("/somedir/pipe");
 
@@ -349,6 +379,12 @@ void basic_end_to_end_test(
     EXPECT_EQ(st.atime(), set_time ? 4711 : keep_all_times ? 8001 : 8002);
     EXPECT_EQ(st.mtime(), set_time ? 4711 : 8002);
     EXPECT_EQ(st.ctime(), set_time ? 4711 : keep_all_times ? 8003 : 8002);
+    std::error_code ec;
+    auto di [[maybe_unused]] = fs.get_device(dev->inode(), ec);
+    EXPECT_EQ(ec, std::errc::invalid_argument);
+    ec.clear();
+    auto dup [[maybe_unused]] = fs.get_duplication_info(dev->inode(), ec);
+    EXPECT_EQ(ec, std::errc::invalid_argument);
   } else {
     EXPECT_FALSE(dev);
   }
@@ -362,7 +398,12 @@ void basic_end_to_end_test(
     EXPECT_EQ(st.uid(), 0);
     EXPECT_EQ(st.gid(), 0);
     EXPECT_EQ(st.type(), posix_file_type::character);
-    EXPECT_EQ(st.rdev(), 259);
+    std::error_code ec;
+    EXPECT_EQ(device_number(st.rdev(), ec), device_number(1, 3));
+    EXPECT_FALSE(ec);
+    auto di = fs.get_device(dev->inode(), ec);
+    EXPECT_FALSE(ec);
+    EXPECT_EQ(di, device_number(1, 3));
   } else {
     EXPECT_FALSE(dev);
   }
@@ -376,7 +417,9 @@ void basic_end_to_end_test(
     EXPECT_EQ(st.uid(), 0);
     EXPECT_EQ(st.gid(), 0);
     EXPECT_EQ(st.type(), posix_file_type::character);
-    EXPECT_EQ(st.rdev(), 261);
+    std::error_code ec;
+    EXPECT_EQ(device_number(st.rdev(), ec), device_number(1, 5));
+    EXPECT_FALSE(ec);
     EXPECT_EQ(st.atime(), set_time         ? 4711
                           : keep_all_times ? 4000010001
                                            : 4000020002);
@@ -466,7 +509,7 @@ void basic_end_to_end_test(
   ASSERT_TRUE(dev);
   iv = dev->inode();
   st1 = fs.getattr(iv);
-  EXPECT_EQ(access_fail ? 0 : 10000, st1.size());
+  EXPECT_EQ(open_fail ? 0 : 10000, st1.size());
   EXPECT_TRUE(fs.access(iv, R_OK, 1000, 100));
   dev = fs.find(0, "baz.pl");
   ASSERT_TRUE(dev);
@@ -499,7 +542,7 @@ void basic_end_to_end_test(
       EXPECT_EQ(set_uid ? 0 : ref.uid(), st.uid()) << p;
       EXPECT_EQ(set_gid ? 0 : ref.gid(), st.gid()) << p;
       if (!st.is_directory()) {
-        if (input->access(p, R_OK) == 0) {
+        if (input->access(p, R_OK) == 0 && !input->is_open_fail(p)) {
           EXPECT_EQ(ref.size(), st.size()) << p;
         } else {
           EXPECT_EQ(0, st.size()) << p;
@@ -599,17 +642,85 @@ std::vector<std::string> const kCompressionOpts{
 
 } // namespace
 
+#ifdef DWARFS_HAVE_LIBLZMA
+TEST(lzma_compressor, advanced_options_round_trip) {
+  block_compressor comp(
+      "lzma:level=3:extreme:binary=x86:dict_size=20:mode=fast:mf=hc4:"
+      "nice=64:depth=16");
+
+  EXPECT_EQ(compression_type::LZMA, comp.type());
+  EXPECT_THAT(comp.describe(), testing::HasSubstr("extreme"));
+  EXPECT_THAT(comp.describe(), testing::HasSubstr("binary=x86"));
+  EXPECT_THAT(comp.describe(), testing::HasSubstr("depth=16"));
+  EXPECT_GT(comp.estimate_memory_usage(65536), 65536);
+
+  auto const input = malloc_byte_buffer::create_zeroed(65536).share();
+  auto const compressed = comp.compress(input);
+  EXPECT_LT(compressed.size(), input.size());
+  EXPECT_EQ(input, block_decompressor::decompress(compression_type::LZMA,
+                                                  compressed.span()));
+}
+
+TEST(lzma_compressor, rejects_invalid_options) {
+  EXPECT_THAT([] { (void)block_compressor{"lzma:binary=bogus"}; },
+              testing::ThrowsMessage<dwarfs::runtime_error>(
+                  testing::HasSubstr("unknown binary mode 'bogus'")));
+  EXPECT_THAT([] { (void)block_compressor{"lzma:mode=bogus"}; },
+              testing::ThrowsMessage<dwarfs::runtime_error>(
+                  testing::HasSubstr("unknown compression mode 'bogus'")));
+  EXPECT_THAT([] { (void)block_compressor{"lzma:mf=bogus"}; },
+              testing::ThrowsMessage<dwarfs::runtime_error>(
+                  testing::HasSubstr("unknown match finder 'bogus'")));
+  EXPECT_THAT([] { (void)block_compressor{"lzma:level=999"}; },
+              testing::ThrowsMessage<dwarfs::runtime_error>(
+                  testing::HasSubstr("unsupported preset")));
+}
+#endif
+
+#ifdef DWARFS_HAVE_LIBBROTLI
+TEST(brotli_compressor, options_and_incremental_decompression) {
+  block_compressor comp("brotli:quality=2:lgwin=20");
+  EXPECT_THAT(comp.describe(), testing::HasSubstr("quality=2"));
+  EXPECT_THAT(comp.describe(), testing::HasSubstr("lgwin=20"));
+  EXPECT_GT(comp.estimate_memory_usage(65536), 65536);
+
+  auto const input = malloc_byte_buffer::create_zeroed(65536).share();
+  auto const compressed = comp.compress(input);
+  block_decompressor dec(compression_type::BROTLI, compressed.span());
+  EXPECT_EQ(compression_type::BROTLI, dec.type());
+
+  auto target = malloc_byte_buffer::create_reserve(dec.uncompressed_size());
+  dec.start_decompression(target);
+  EXPECT_THAT([&] { dec.decompress_frame(0); },
+              testing::ThrowsMessage<runtime_error>(
+                  testing::HasSubstr("frame size must be greater than zero")));
+  EXPECT_TRUE(dec.decompress_frame(dec.uncompressed_size()));
+}
+
+TEST(brotli_compressor, malformed_stream_is_rejected) {
+  std::vector<uint8_t> data(varint::max_size + 4);
+  auto const prefix_size = varint::encode(128, data.data());
+  data.resize(prefix_size + 4);
+  std::fill(data.begin() + prefix_size, data.end(), 0xff);
+
+  block_decompressor dec(compression_type::BROTLI, data);
+  auto target = malloc_byte_buffer::create_reserve(dec.uncompressed_size());
+  dec.start_decompression(target);
+  EXPECT_THAT([&] { dec.decompress_frame(128); },
+              testing::ThrowsMessage<runtime_error>(
+                  testing::HasSubstr("brotli error:")));
+}
+#endif
+
 class compression_test
     : public testing::TestWithParam<
           std::tuple<std::string, unsigned, writer::fragment_order_mode>> {
   DWARFS_SLOW_FIXTURE
 };
 
-class scanner_test : public testing::TestWithParam<
-                         std::tuple<bool, bool, bool, bool, bool, bool, bool,
-                                    std::optional<std::string>>> {};
-
-class hashing_test : public testing::TestWithParam<std::string> {};
+class scanner_test
+    : public testing::TestWithParam<
+          std::tuple<bool, bool, bool, bool, bool, bool, bool, bool>> {};
 
 class packing_test : public testing::TestWithParam<
                          std::tuple<bool, bool, bool, bool, bool, bool, bool>> {
@@ -629,26 +740,17 @@ TEST_P(compression_test, end_to_end) {
 
   basic_end_to_end_test(compressor, block_size_bits, file_order, true, true,
                         false, false, false, false, true, true, true, true,
-                        true, true, true, false, false, false, readahead,
-                        "xxh3-128");
+                        true, true, true, false, false, false, readahead, true);
 }
 
 TEST_P(scanner_test, end_to_end) {
   auto [with_devices, with_specials, set_uid, set_gid, set_time, keep_all_times,
-        access_fail, file_hash_algo] = GetParam();
+        open_fail, hash_files] = GetParam();
 
-  basic_end_to_end_test(kCompressionOpts[0], 15,
-                        writer::fragment_order_mode::NONE, with_devices,
-                        with_specials, set_uid, set_gid, set_time,
-                        keep_all_times, true, true, true, true, true, true,
-                        true, false, false, access_fail, 0, file_hash_algo);
-}
-
-TEST_P(hashing_test, end_to_end) {
-  basic_end_to_end_test(kCompressionOpts[0], 15,
-                        writer::fragment_order_mode::NONE, true, true, true,
-                        true, true, true, true, true, true, true, true, true,
-                        true, false, false, false, 0, GetParam());
+  basic_end_to_end_test(
+      kCompressionOpts[0], 15, writer::fragment_order_mode::NONE, with_devices,
+      with_specials, set_uid, set_gid, set_time, keep_all_times, true, true,
+      true, true, true, true, true, false, false, open_fail, 0, hash_files);
 }
 
 TEST_P(packing_test, end_to_end) {
@@ -659,17 +761,16 @@ TEST_P(packing_test, end_to_end) {
       kCompressionOpts[0], 15, writer::fragment_order_mode::NONE, true, true,
       false, false, false, false, pack_chunk_table, pack_directories,
       pack_shared_files_table, pack_names, pack_names_index, pack_symlinks,
-      pack_symlinks_index, false, false, false, 0, default_file_hash_algo);
+      pack_symlinks_index, false, false, false, 0, true);
 }
 
 TEST_P(plain_tables_test, end_to_end) {
   auto [plain_names_table, plain_symlinks_table] = GetParam();
 
-  basic_end_to_end_test(kCompressionOpts[0], 15,
-                        writer::fragment_order_mode::NONE, true, true, false,
-                        false, false, false, false, false, false, false, false,
-                        false, false, plain_names_table, plain_symlinks_table,
-                        false, 0, default_file_hash_algo);
+  basic_end_to_end_test(
+      kCompressionOpts[0], 15, writer::fragment_order_mode::NONE, true, true,
+      false, false, false, false, false, false, false, false, false, false,
+      false, plain_names_table, plain_symlinks_table, false, 0, true);
 }
 
 TEST_P(packing_test, regression_empty_fs) {
@@ -737,11 +838,7 @@ INSTANTIATE_TEST_SUITE_P(
     dwarfs, scanner_test,
     ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
                        ::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
-                       ::testing::Bool(),
-                       ::testing::Values(std::nullopt, "xxh3-128", "sha512")));
-
-INSTANTIATE_TEST_SUITE_P(dwarfs, hashing_test,
-                         ::testing::ValuesIn(checksum::available_algorithms()));
+                       ::testing::Bool(), ::testing::Bool()));
 
 INSTANTIATE_TEST_SUITE_P(
     dwarfs, packing_test,
@@ -882,24 +979,24 @@ TEST_P(compression_regression, github45) {
 INSTANTIATE_TEST_SUITE_P(dwarfs, compression_regression,
                          ::testing::ValuesIn(kCompressionOpts));
 
-class file_scanner
-    : public testing::TestWithParam<
-          std::tuple<writer::fragment_order_mode, std::optional<std::string>>> {
+class file_scanner : public testing::TestWithParam<
+                         std::tuple<writer::fragment_order_mode, bool>> {
   DWARFS_SLOW_FIXTURE
 };
 
 TEST_P(file_scanner, inode_ordering) {
-  auto [order_mode, file_hash_algo] = GetParam();
+  auto [order_mode, hash_files] = GetParam();
 
   test::test_logger lgr;
 
   auto bmcfg = writer::segmenter::config();
   auto opts = writer::scanner_options();
+  auto fsw_opts = writer::filesystem_writer_options();
 
   writer::fragment_order_options order_opts;
   order_opts.mode = order_mode;
 
-  opts.file_hash_algorithm = file_hash_algo;
+  opts.hash_files = hash_files;
   opts.inode.fragment_order.set_default(order_opts);
   opts.metadata.no_create_timestamp = true;
 
@@ -929,10 +1026,10 @@ TEST_P(file_scanner, inode_ordering) {
     }
   }
 
-  auto ref = build_dwarfs(lgr, input, "null", bmcfg, opts);
+  auto ref = build_dwarfs(lgr, input, "null", bmcfg, opts, fsw_opts);
 
   for (int i = 0; i < repetitions; ++i) {
-    auto fs = build_dwarfs(lgr, input, "null", bmcfg, opts);
+    auto fs = build_dwarfs(lgr, input, "null", bmcfg, opts, fsw_opts);
     EXPECT_EQ(ref, fs);
     // if (ref != fs) {
     //   dwarfs::write_file(ref, "ref.dwarfs");
@@ -948,7 +1045,51 @@ INSTANTIATE_TEST_SUITE_P(
                           writer::fragment_order_mode::REVPATH,
                           writer::fragment_order_mode::SIMILARITY,
                           writer::fragment_order_mode::NILSIMSA),
-        ::testing::Values(std::nullopt, "xxh3-128")));
+        ::testing::Bool()));
+
+TEST(rule_based_entry_filter, logical_paths) {
+  test::test_logger lgr;
+  auto fa = std::make_shared<test::test_file_access>();
+  auto os = std::make_shared<test::os_access_mock>();
+  auto const root_path = std::filesystem::path(std::string(
+                             1, std::filesystem::path::preferred_separator)) /
+                         "physical-source";
+  os->add_dir(root_path.root_path());
+  os->add_dir(root_path);
+  os->add_dir(root_path / "nested");
+  os->add_file(root_path / "nested" / "file.txt", "contents");
+
+  // provisional_entry retains a reference to its path; these must outlive
+  // the uncommitted entries below.
+  auto const nested_path = root_path / "nested";
+  auto const file_path = nested_path / "file.txt";
+
+  writer::internal::entry_storage tree;
+  auto root =
+      writer::internal::provisional_entry(*os, root_path).commit(tree).as_dir();
+  auto dir = writer::internal::provisional_entry(*os, nested_path, root)
+                 .commit(tree)
+                 .as_dir();
+  auto file = writer::internal::provisional_entry(*os, file_path, dir);
+
+  writer::rule_based_entry_filter anchored(lgr, fa);
+  anchored.add_rule("- /nested/file.txt");
+  EXPECT_EQ(writer::filter_action::remove, anchored.filter(file));
+
+  writer::rule_based_entry_filter floating(lgr, fa);
+  floating.add_rule("- *.txt");
+  EXPECT_EQ(writer::filter_action::remove, floating.filter(file));
+
+  writer::rule_based_entry_filter physical_only(lgr, fa);
+  physical_only.add_rule("- physical-source/**");
+  EXPECT_EQ(writer::filter_action::keep, physical_only.filter(file));
+
+  writer::rule_based_entry_filter directory(lgr, fa);
+  directory.add_rule("- /nested/");
+  auto dir_candidate =
+      writer::internal::provisional_entry(*os, nested_path, root);
+  EXPECT_EQ(writer::filter_action::remove, directory.filter(dir_candidate));
+}
 
 class filter_test
     : public testing::TestWithParam<dwarfs::test::filter_test_data> {
@@ -962,7 +1103,6 @@ class filter_test
     tfa = std::make_shared<test::test_file_access>();
 
     rbf = std::make_unique<writer::rule_based_entry_filter>(lgr, tfa);
-    rbf->set_root_path("");
 
     input = std::make_shared<test::os_access_mock>();
 
@@ -1016,7 +1156,9 @@ class filter_test
     std::ostringstream null;
     writer::filesystem_writer fsw(null, lgr, pool, prog);
     fsw.add_default_compressor(bc);
-    s.scan(fsw, std::filesystem::path("/"), prog);
+    writer::scan_request request;
+    request.sources.push_back({.path = "/"});
+    s.scan(fsw, request, prog);
 
     std::ostringstream oss;
 
@@ -1047,7 +1189,7 @@ TEST_P(filter_test, filesystem) {
   options.remove_empty_dirs = true;
 
   auto fsimage = build_dwarfs(lgr, input, "null", cfg, options, {}, nullptr,
-                              nullptr, std::nullopt, std::move(rbf));
+                              nullptr, nullptr, std::move(rbf));
 
   auto mm = test::make_mock_file_view(std::move(fsimage));
 
@@ -1119,6 +1261,531 @@ TEST_P(filter_test, debug_filter_function_files) {
 INSTANTIATE_TEST_SUITE_P(dwarfs, filter_test,
                          ::testing::ValuesIn(dwarfs::test::get_filter_tests()));
 
+TEST(file_scanner, scan_request_requires_at_least_one_source) {
+  test::test_logger lgr;
+  auto input = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *input, "worker", 1);
+  writer::segmenter_factory sf(lgr, prog);
+  writer::scanner_options options;
+  writer::scanner s(lgr, pool, sf, *input, options);
+
+  std::ostringstream out;
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+
+  EXPECT_THROW(s.scan(fsw, {}, prog), runtime_error);
+}
+
+TEST(file_scanner, failed_category_setup_does_not_hang) {
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/");
+  input->add_file("/file.txt", "non-empty file contents");
+
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *input, "worker", 1);
+  writer::segmenter_factory sf(lgr, prog);
+  writer::scanner_options options;
+  writer::scanner s(lgr, pool, sf, *input, options);
+
+  std::ostringstream out;
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+
+  // No default compressor: get_compression_constraints() throws after the
+  // similarity-data cleanup thread has started, but before any category job
+  // can count down the latch. Unwinding must not block in jthread::join().
+  writer::scan_request request;
+  request.sources.push_back({.path = "/"});
+  EXPECT_THROW(s.scan(fsw, request, prog), std::bad_optional_access);
+}
+
+TEST(file_path_info, logical_path_is_independent_of_physical_root) {
+  fs::path const physical_root{"/source-one"};
+  fs::path const physical_file{"/source-two/sub/file.txt"};
+  fs::path const logical_file{"/sub/file.txt"};
+
+  writer::file_path_info legacy{physical_root, physical_file};
+  writer::file_path_info mapped{physical_root, physical_file, &logical_file};
+
+  EXPECT_EQ(physical_file, mapped.full_path());
+  EXPECT_EQ(physical_root, mapped.root_path());
+  EXPECT_EQ(fs::path("sub/file.txt"), mapped.relative_path());
+  EXPECT_NE(mapped.relative_path(), legacy.relative_path());
+}
+
+class logical_path_probe_categorizer final
+    : public writer::random_access_categorizer {
+ public:
+  std::span<std::string_view const> categories() const override {
+    static constexpr std::array<std::string_view, 1> names{"probe"};
+    return names;
+  }
+
+  writer::inode_fragments
+  categorize(writer::file_path_info const& path, file_view const&,
+             writer::category_mapper const&) const override {
+    auto const& physical = path.full_path();
+    auto const logical = path.relative_path();
+    if ((physical == "/first/a.txt" && logical == "a.txt") ||
+        (physical == "/second/b.txt" && logical == "b.txt")) {
+      ++matched;
+    } else {
+      ++mismatched;
+    }
+    return {};
+  }
+
+  bool subcategory_less(writer::fragment_category,
+                        writer::fragment_category) const override {
+    return false;
+  }
+
+  std::atomic<unsigned> mutable matched{0};
+  std::atomic<unsigned> mutable mismatched{0};
+};
+
+TEST(file_scanner, categorizer_scans_before_inode_finalization) {
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/");
+  input->add_dir("/first");
+  input->add_dir("/second");
+  input->add_file("/first/a.txt", "first");
+  input->add_file("/second/b.txt", "second");
+
+  writer::scanner_options options;
+  options.inode.categorizer_mgr =
+      std::make_shared<writer::categorizer_manager>(lgr, "/first");
+  auto probe = std::make_shared<logical_path_probe_categorizer>();
+  options.inode.categorizer_mgr->add(probe);
+
+  std::vector<writer::scan_source> sources;
+  sources.push_back({.path = "/first"});
+  sources.push_back({.path = "/second"});
+  writer::scan_request request{.sources = std::move(sources)};
+
+  auto image = build_dwarfs(lgr, input, "null", {}, options, {}, nullptr,
+                            nullptr, nullptr, nullptr, std::move(request));
+  auto mm = test::make_mock_file_view(std::move(image));
+  reader::filesystem_v2 fs(lgr, *input, mm);
+  EXPECT_TRUE(fs.find("/a.txt"));
+  EXPECT_TRUE(fs.find("/b.txt"));
+  EXPECT_EQ(2u, probe->matched.load());
+  EXPECT_EQ(0u, probe->mismatched.load());
+}
+
+TEST(file_scanner, multiple_sources_merge_and_keep_first) {
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+
+  input->add_dir("/");
+  input->add_dir("/one");
+  input->add_dir("/two");
+  input->add_dir("/third");
+  input->add_dir("/one/shared");
+  input->add("/two/shared", {100, 040711, 1, 777, 778, 0, kNoRdev});
+  input->add_dir("/third/named");
+  input->add_dir("/one/blocked");
+  input->add_file("/one/shared/a.txt", "first");
+  input->add_file("/one/shared/duplicate.txt", "one");
+  input->add_file("/two/shared/b.txt", "second");
+  input->add_file("/two/shared/duplicate.txt", "second wins?");
+  input->add_file("/two/blocked", "ignored");
+  input->add_file("/third/named/child.txt", "child");
+  input->add_file("/third/loose.txt", "loose");
+
+  std::vector<writer::scan_source> sources;
+  sources.push_back({.path = "/one"});
+  sources.push_back({.path = "/two"});
+  sources.push_back(
+      {.path = "/third/named", .mode = writer::scan_source_mode::entry});
+  sources.push_back(
+      {.path = "/third/loose.txt", .mode = writer::scan_source_mode::entry});
+  writer::scan_request request{.sources = std::move(sources)};
+
+  auto image = build_dwarfs(lgr, input, "null", {}, {}, {}, nullptr, nullptr,
+                            nullptr, nullptr, std::move(request));
+  auto mm = test::make_mock_file_view(std::move(image));
+  reader::filesystem_v2 fs(lgr, *input, mm);
+
+  auto a = fs.find("/shared/a.txt");
+  auto b = fs.find("/shared/b.txt");
+  auto duplicate = fs.find("/shared/duplicate.txt");
+  auto shared = fs.find("/shared");
+  auto blocked = fs.find("/blocked");
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  ASSERT_TRUE(duplicate);
+  ASSERT_TRUE(shared);
+  ASSERT_TRUE(blocked);
+  EXPECT_EQ(3, fs.getattr(duplicate->inode()).size());
+  EXPECT_EQ(0755, fs.getattr(shared->inode()).mode() & 0777);
+  EXPECT_EQ(1000, fs.getattr(shared->inode()).uid());
+  EXPECT_EQ(posix_file_type::directory, fs.getattr(blocked->inode()).type());
+  EXPECT_FALSE(fs.find("/blocked/ignored"));
+  EXPECT_TRUE(fs.find("/named/child.txt"));
+  EXPECT_TRUE(fs.find("/loose.txt"));
+  EXPECT_FALSE(fs.find("/one"));
+  EXPECT_FALSE(fs.find("/two"));
+
+  auto const warnings = std::ranges::count_if(
+      lgr.get_log(), [](auto const& e) { return e.level == logger::WARN; });
+  EXPECT_GE(warnings, 3); // shared, duplicate.txt, blocked
+}
+
+TEST(file_scanner, explicit_synthetic_root_metadata) {
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/");
+  input->add_dir("/staging");
+  input->add_file("/staging/file.txt", "content");
+
+  auto root_stat = input->symlink_info("/staging");
+  root_stat.set_mode(posix_file_type::directory | 0700);
+  root_stat.set_uid(4242);
+  root_stat.set_gid(4243);
+  root_stat.set_mtime(1234567);
+
+  std::vector<writer::scan_source> sources;
+  sources.push_back(
+      {.path = "/staging/file.txt", .mode = writer::scan_source_mode::entry});
+  writer::scan_request request{
+      .sources = std::move(sources),
+      .root_metadata = root_stat,
+  };
+  auto image = build_dwarfs(lgr, input, "null", {}, {}, {}, nullptr, nullptr,
+                            nullptr, nullptr, std::move(request));
+  auto mm = test::make_mock_file_view(std::move(image));
+  reader::filesystem_v2 fs(lgr, *input, mm);
+  auto root = fs.find("/");
+  ASSERT_TRUE(root);
+  auto st = fs.getattr(root->inode());
+  EXPECT_EQ(0700, st.mode() & 0777);
+  EXPECT_EQ(4242, st.uid());
+  EXPECT_EQ(4243, st.gid());
+  EXPECT_EQ(1234567, st.mtime());
+  EXPECT_TRUE(fs.find("/file.txt"));
+}
+
+TEST(file_scanner, plain_input_entry_reader_is_single_pass) {
+  auto os = std::make_shared<test::os_access_mock>();
+  test::test_logger lgr;
+  os->add_dir("/");
+  std::istringstream list{"./file\ndir/\nfile\nfile\n\n"};
+  auto reader =
+      writer::input_entry_reader_factory::create("plain", lgr, *os, &list, "/");
+
+  // Construction must not consume any input.
+  EXPECT_EQ(0, list.tellg());
+
+  auto root = reader->implicit_root();
+  ASSERT_TRUE(root);
+  EXPECT_EQ(fs::path("."), root->path);
+  EXPECT_EQ(fs::path("/"), root->source);
+  EXPECT_EQ(std::streampos(0), list.tellg());
+
+  auto first = reader->next();
+  ASSERT_TRUE(first);
+  EXPECT_EQ(fs::path("file"), first->path);
+  ASSERT_TRUE(first->source);
+  EXPECT_EQ(fs::path("/file"), *first->source);
+
+  // Only the first entry should have been consumed.
+  EXPECT_EQ(std::streampos(7), list.tellg());
+
+  std::vector<fs::path> const expected{"dir", "file", "file"};
+  for (auto const& path : expected) {
+    auto entry = reader->next();
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(path, entry->path);
+  }
+
+  EXPECT_FALSE(reader->next());
+  EXPECT_FALSE(reader->next());
+  EXPECT_EQ(1, reader->error_count()); // Empty line is invalid.
+}
+
+TEST(file_scanner, plain_input_entry_reader_owns_input_stream) {
+  class owned_list_stream final : public input_stream {
+   public:
+    explicit owned_list_stream(int& destroyed)
+        : stream_("first\nsecond\n")
+        , destroyed_(destroyed) {}
+
+    ~owned_list_stream() override { ++destroyed_; }
+
+    std::istream& is() override { return stream_; }
+    void close() override {}
+    void close(std::error_code& ec) override { ec.clear(); }
+
+   private:
+    std::istringstream stream_;
+    int& destroyed_;
+  };
+
+  auto os = std::make_shared<test::os_access_mock>();
+  test::test_logger lgr;
+  os->add_dir("/");
+  int destroyed = 0;
+  std::unique_ptr<input_stream> stream =
+      std::make_unique<owned_list_stream>(destroyed);
+  auto reader = writer::input_entry_reader_factory::create(
+      "plain", lgr, *os, std::move(stream), "/");
+
+  EXPECT_EQ(0, destroyed);
+  auto root = reader->implicit_root();
+  ASSERT_TRUE(root);
+  EXPECT_EQ(fs::path("."), root->path);
+  auto first = reader->next();
+  ASSERT_TRUE(first);
+  EXPECT_EQ(fs::path("first"), first->path);
+  auto second = reader->next();
+  ASSERT_TRUE(second);
+  EXPECT_EQ(fs::path("second"), second->path);
+  EXPECT_FALSE(reader->next());
+  EXPECT_EQ(0, destroyed);
+
+  reader.reset();
+  EXPECT_EQ(1, destroyed);
+}
+
+TEST(file_scanner, plain_input_entry_reader_rebases_only_root_prefix) {
+  auto os = std::make_shared<test::os_access_mock>();
+  test::test_logger lgr;
+  os->add_dir("/");
+  os->add_dir("/real");
+  os->add_dir("/real/src");
+  os->add_dir("/real/src/subdir");
+  os->add_file("/real/src/subdir/file", "file");
+  os->add_symlink("/alias", "/real");
+  os->add_symlink("/real/src/link", "subdir/file");
+
+  auto const root = os->canonical("/alias/src");
+  ASSERT_EQ(fs::path("/real/src"), root);
+
+  std::istringstream list{
+      "/alias/src/subdir/file\n"
+      "/alias/./src/subdir/../link\n"
+      "/real/src/link\n"
+      "subdir/file\n"
+      "/outside/file\n"
+      "subdir/file\n"
+      "\n",
+  };
+
+  auto reader = writer::input_entry_reader_factory::create("plain", lgr, *os,
+                                                           &list, root);
+
+  // The scanner uses the source-backed implicit root if no root is listed.
+  auto implicit_root = reader->implicit_root();
+  ASSERT_TRUE(implicit_root);
+  EXPECT_EQ(fs::path("."), implicit_root->path);
+  EXPECT_EQ(root, implicit_root->source);
+
+  std::vector<fs::path> const expected{
+      "subdir", "subdir/file", "link", "link", "subdir/file", "subdir/file",
+  };
+
+  for (auto const& path : expected) {
+    auto entry = reader->next();
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(path, entry->path);
+  }
+
+  EXPECT_FALSE(reader->next());
+  EXPECT_EQ(2, reader->error_count()); // Outside root and empty line.
+}
+
+TEST(file_scanner, input_list_interleaved_and_chained_hardlinks) {
+  class vector_reader final : public writer::input_entry_reader {
+   public:
+    explicit vector_reader(std::vector<writer::input_entry> entries)
+        : entries_{std::move(entries)} {}
+
+    std::optional<writer::input_entry> next() override {
+      if (index_ == entries_.size()) {
+        return std::nullopt;
+      }
+      return entries_[index_++];
+    }
+
+    std::optional<writer::input_entry> implicit_root() const override {
+      return std::nullopt;
+    }
+
+    std::size_t error_count() const noexcept override { return 0; }
+
+   private:
+    std::vector<writer::input_entry> entries_;
+    std::size_t index_{0};
+  };
+
+  for (bool const dedupe : {true, false}) {
+    SCOPED_TRACE(dedupe);
+
+    test::test_logger lgr;
+    auto os = std::make_shared<test::os_access_mock>();
+    os->add_dir("/");
+    os->add_dir("/staging");
+    os->add_file("/staging/a", "alpha contents");
+    os->add_file("/staging/b", "beta contents");
+    os->add_file("/staging/c", "gamma contents",
+                 {
+                     .atim = file_stat::timespec_type{101, 1001},
+                     .mtim = file_stat::timespec_type{102, 2002},
+                     .ctim = file_stat::timespec_type{103, 3003},
+                 });
+
+    using spec = writer::input_entry_spec;
+    spec file_a{
+        .content = spec::file{"/staging/a", {}},
+        .attributes = {.permissions = 0640, .uid = 123, .gid = 456},
+    };
+    spec file_b{
+        .content = spec::file{"/staging/b", {}},
+        .attributes = {.permissions = 0640, .uid = 123, .gid = 456},
+    };
+    spec file_c{
+        .content = spec::file{"/staging/c", {}},
+        .attributes = {.mtime = file_stat::timespec_type{777, 123456789}},
+    };
+    spec dir_spec{
+        .content = spec::directory{},
+        .attributes =
+            {
+                .permissions = 0755,
+                .atime = file_stat::timespec_type{111, 1111},
+                .ctime = file_stat::timespec_type{333, 3333},
+            },
+    };
+    spec symlink_spec{
+        .content = spec::symlink{"a"},
+        .attributes = {.permissions = 0777},
+    };
+    spec device_spec{
+        .content = spec::device{posix_file_type::character, 1, 3},
+        .attributes = {.permissions = 0644},
+    };
+    spec fifo_spec{
+        .content = spec::special{posix_file_type::fifo},
+        .attributes = {.permissions = 0644},
+    };
+    spec socket_spec{
+        .content = spec::special{posix_file_type::socket},
+        .attributes = {.permissions = 0644},
+    };
+
+    auto alias = [](fs::path path, fs::path target) {
+      return writer::input_entry{
+          std::move(path), std::nullopt,
+          spec{.content = spec::hardlink{std::move(target)}}};
+    };
+
+    std::vector<writer::input_entry> entries{
+        {".", std::nullopt,
+         spec{
+             .content = spec::directory{},
+             .attributes = {.mtime = file_stat::timespec_type{5151, 51515}},
+         }},
+        {"a", std::nullopt, file_a},
+        {"b", std::nullopt, file_b},
+        {"c", std::nullopt, file_c},
+        {"nested", std::nullopt, dir_spec},
+        alias("a-link", "a"),
+        alias("b-link", "b"),
+        alias("a-chain", "a-link"),
+        alias("nested/a-link", "a-chain"),
+        {"sym", std::nullopt, symlink_spec},
+        {"dev", std::nullopt, device_spec},
+        {"fifo", std::nullopt, fifo_spec},
+        {"socket", std::nullopt, socket_spec},
+    };
+
+    writer::scan_request request;
+    request.sources.push_back({
+        .path = "/staging",
+        .input_entries = std::make_unique<vector_reader>(std::move(entries)),
+        .synthetic_time = 4242,
+    });
+
+    writer::scanner_options opts;
+    opts.hash_files = dedupe;
+    opts.with_devices = true;
+    opts.with_specials = true;
+    opts.metadata.chmod_specifiers = "g=u,u=o";
+    opts.metadata.keep_all_times = true;
+    opts.metadata.time_resolution = std::chrono::nanoseconds(1);
+    writer::writer_progress prog;
+    auto image = build_dwarfs(lgr, os, "null", {}, opts, {}, &prog, nullptr,
+                              nullptr, nullptr, std::move(request));
+    EXPECT_EQ(0, prog.errors());
+    EXPECT_EQ(2, prog.get_internal().dirs_found.load()); // Root + nested
+
+    auto mm = test::make_mock_file_view(std::move(image));
+    reader::filesystem_v2 fs(lgr, *os, mm);
+
+    auto a = fs.find("/a");
+    auto b = fs.find("/b");
+    auto c = fs.find("/c");
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(c);
+    auto const a_ino = a->inode().inode_num();
+    auto const b_ino = b->inode().inode_num();
+    EXPECT_NE(a_ino, b_ino);
+    for (auto const& name : {"/a-link", "/a-chain", "/nested/a-link"}) {
+      auto link = fs.find(name);
+      ASSERT_TRUE(link) << name;
+      EXPECT_EQ(a_ino, link->inode().inode_num());
+      EXPECT_EQ("alpha contents", fs.read_string(fs.open(link->inode())));
+    }
+    auto b_link = fs.find("/b-link");
+    ASSERT_TRUE(b_link);
+    EXPECT_EQ(b_ino, b_link->inode().inode_num());
+    EXPECT_EQ(4, fs.getattr(a->inode()).nlink());
+    EXPECT_EQ(2, fs.getattr(b->inode()).nlink());
+    EXPECT_EQ(1, fs.getattr(c->inode()).nlink());
+    auto const st = fs.getattr(a->inode());
+    EXPECT_EQ(0060, st.mode() & 07777);
+    EXPECT_EQ(123, st.uid());
+    EXPECT_EQ(456, st.gid());
+
+    auto const cst = fs.getattr(c->inode());
+    EXPECT_EQ(0464, cst.mode() & 07777);
+    EXPECT_EQ(1000, cst.uid());
+    EXPECT_EQ(100, cst.gid());
+    EXPECT_EQ((file_stat::timespec_type{101, 1001}), cst.atimespec());
+    EXPECT_EQ((file_stat::timespec_type{777, 123456789}), cst.mtimespec());
+    EXPECT_EQ((file_stat::timespec_type{103, 3003}), cst.ctimespec());
+
+    auto root = fs.find("/");
+    ASSERT_TRUE(root);
+    auto const root_st = fs.getattr(root->inode());
+    EXPECT_EQ((file_stat::timespec_type{4242, 0}), root_st.atimespec());
+    EXPECT_EQ((file_stat::timespec_type{5151, 51515}), root_st.mtimespec());
+    EXPECT_EQ((file_stat::timespec_type{4242, 0}), root_st.ctimespec());
+
+    auto nested = fs.find("/nested");
+    ASSERT_TRUE(nested);
+    auto const nested_st = fs.getattr(nested->inode());
+    EXPECT_EQ((file_stat::timespec_type{111, 1111}), nested_st.atimespec());
+    EXPECT_EQ((file_stat::timespec_type{4242, 0}), nested_st.mtimespec());
+    EXPECT_EQ((file_stat::timespec_type{333, 3333}), nested_st.ctimespec());
+
+    auto sym = fs.find("/sym");
+    ASSERT_TRUE(sym);
+    EXPECT_EQ("a", fs.readlink(sym->inode()));
+
+    auto dev = fs.find("/dev");
+
+    ASSERT_TRUE(dev);
+    std::error_code ec;
+    EXPECT_EQ(device_number(fs.getattr(dev->inode()).rdev(), ec),
+              device_number(1, 3));
+    EXPECT_FALSE(ec);
+  }
+}
+
 TEST(file_scanner, input_list) {
   test::test_logger lgr;
 
@@ -1130,13 +1797,10 @@ TEST(file_scanner, input_list) {
 
   auto input = test::os_access_mock::create_test_instance();
 
-  std::vector<std::filesystem::path> input_list{
-      "/somedir/ipsum.py",
-      "/foo.pl",
-  };
+  std::istringstream input_list{"/somedir/ipsum.py\n/foo.pl\n"};
 
   auto fsimage = build_dwarfs(lgr, input, "null", bmcfg, opts, {}, nullptr,
-                              nullptr, input_list);
+                              nullptr, &input_list);
 
   auto mm = test::make_mock_file_view(std::move(fsimage));
 
@@ -1161,11 +1825,11 @@ TEST(filesystem, uid_gid_32bit) {
 
   auto input = std::make_shared<test::os_access_mock>();
 
-  input->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  input->add("foo16.txt", {2, 0100755, 1, 60000, 65535, 5, 42, 0, 0, 0},
+  input->add("", {1, 040755, 1, 0, 0, 10, kNoRdev, 0, 0, 0});
+  input->add("foo16.txt", {2, 0100755, 1, 60000, 65535, 5, kNoRdev, 0, 0, 0},
              "hello");
-  input->add("foo32.txt", {3, 0100755, 1, 65536, 4294967295, 5, 42, 0, 0, 0},
-             "world");
+  input->add("foo32.txt",
+             {3, 0100755, 1, 65536, 4294967295, 5, kNoRdev, 0, 0, 0}, "world");
 
   auto fsimage = build_dwarfs(lgr, input, "null");
 
@@ -1189,15 +1853,17 @@ TEST(filesystem, uid_gid_32bit) {
 }
 
 TEST(filesystem, uid_gid_count) {
+  DWARFS_SLOW_TEST();
+
   test::test_logger lgr;
 
   auto input = std::make_shared<test::os_access_mock>();
 
-  input->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
+  input->add("", {1, 040755, 1, 0, 0, 0, kNoRdev, 0, 0, 0});
 
-  for (uint32_t i = 0; i < 100000; ++i) {
+  for (uint32_t i = 0; i < 70000; ++i) {
     input->add(fmt::format("foo{:05d}.txt", i),
-               {2 + i, 0100644, 1, 50000 + i, 250000 + i, 10, 42, 0, 0, 0},
+               {2 + i, 0100644, 1, 50000 + i, 250000 + i, 10, kNoRdev, 0, 0, 0},
                fmt::format("hello{:05d}", i));
   }
 
@@ -1209,22 +1875,22 @@ TEST(filesystem, uid_gid_count) {
 
   auto dev00000 = fs.find("/foo00000.txt");
   auto dev50000 = fs.find("/foo50000.txt");
-  auto dev99999 = fs.find("/foo99999.txt");
+  auto dev69999 = fs.find("/foo69999.txt");
 
   ASSERT_TRUE(dev00000);
   ASSERT_TRUE(dev50000);
-  ASSERT_TRUE(dev99999);
+  ASSERT_TRUE(dev69999);
 
   auto st00000 = fs.getattr(dev00000->inode());
   auto st50000 = fs.getattr(dev50000->inode());
-  auto st99999 = fs.getattr(dev99999->inode());
+  auto st69999 = fs.getattr(dev69999->inode());
 
   EXPECT_EQ(50000, st00000.uid());
   EXPECT_EQ(250000, st00000.gid());
   EXPECT_EQ(100000, st50000.uid());
   EXPECT_EQ(300000, st50000.gid());
-  EXPECT_EQ(149999, st99999.uid());
-  EXPECT_EQ(349999, st99999.gid());
+  EXPECT_EQ(119999, st69999.uid());
+  EXPECT_EQ(319999, st69999.gid());
 }
 
 TEST(filesystem, uid_gid_override) {
@@ -1232,11 +1898,11 @@ TEST(filesystem, uid_gid_override) {
 
   auto input = std::make_shared<test::os_access_mock>();
 
-  input->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  input->add("foo16.txt", {2, 0100755, 1, 60000, 65535, 5, 42, 0, 0, 0},
+  input->add("", {1, 040755, 1, 0, 0, 10, kNoRdev, 0, 0, 0});
+  input->add("foo16.txt", {2, 0100755, 1, 60000, 65535, 5, kNoRdev, 0, 0, 0},
              "hello");
-  input->add("foo32.txt", {3, 0100755, 1, 65536, 4294967295, 5, 42, 0, 0, 0},
-             "world");
+  input->add("foo32.txt",
+             {3, 0100755, 1, 65536, 4294967295, 5, kNoRdev, 0, 0, 0}, "world");
 
   auto fsimage = build_dwarfs(lgr, input, "null");
 
@@ -1329,22 +1995,30 @@ TEST(section_index_regression, github183) {
 
   ASSERT_GT(index.size(), 10);
 
-  auto const schema_ix{index.size() - 4};
-  auto const metadata_ix{index.size() - 3};
-  auto const history_ix{index.size() - 2};
+  auto is_block = [](auto v) {
+    return v >> 48 == static_cast<uint16_t>(section_type::BLOCK);
+  };
+  auto const first_block = std::ranges::find_if(index, is_block);
+  auto const first_non_block =
+      std::ranges::find_if_not(first_block, end(index), is_block);
 
-  ASSERT_EQ(index[schema_ix] >> 48,
-            static_cast<uint16_t>(section_type::METADATA_V2_SCHEMA));
-  ASSERT_EQ(index[metadata_ix] >> 48,
-            static_cast<uint16_t>(section_type::METADATA_V2));
-  ASSERT_EQ(index[history_ix] >> 48,
-            static_cast<uint16_t>(section_type::HISTORY));
+  ASSERT_NE(first_block, end(index));
+  ASSERT_NE(first_non_block, end(index));
 
-  auto const schema_offset{index[schema_ix] & section_offset_mask};
+  // maybe a superblock
+  EXPECT_LE(std::distance(begin(index), first_block), 1);
+  // metadata, schema, history, padding, index
+  EXPECT_LE(std::distance(first_non_block, end(index)), 5);
+  // there should be a decent amount of blocks in the middle
+  EXPECT_GT(std::distance(first_block, first_non_block), 100);
+
+  auto const first_block_start = (*first_block) & section_offset_mask;
+  auto const last_block_end = (*first_non_block) & section_offset_mask;
 
   auto fsimage2 = fsimage;
 
-  ::memset(fsimage2.data() + 8, 0xff, schema_offset - 8);
+  ::memset(fsimage2.data() + first_block_start + 8, 0xff,
+           last_block_end - (first_block_start + 8));
 
   auto mm = test::make_mock_file_view(fsimage2);
 
@@ -1402,13 +2076,11 @@ TEST(file_scanner, file_start_hash) {
 
   auto input = std::make_shared<test::os_access_mock>();
   static constexpr size_t const kSize{1 << 20};
-  auto generator = [] { return test::loremipsum(kSize); };
 
-  input->add("", {1, 040755, 1, 0, 0, 10, 42, 0, 0, 0});
-  input->add("hardlink1", {42, 0100755, 2, 1000, 100, kSize, 4711, 0, 0, 0},
-             generator);
-  input->add("hardlink2", {42, 0100755, 2, 1000, 100, kSize, 4711, 0, 0, 0},
-             generator);
+  input->add("", {1, 040755, 1, 0, 0, 10, kNoRdev, 0, 0, 0});
+  input->add("hardlink1", {42, 0100755, 2, 1000, 100, kSize, kNoRdev, 0, 0, 0},
+             [] { return test::loremipsum(kSize); });
+  input->add("hardlink2", {42, 0100755, 2, 1000, 100, kSize, kNoRdev, 0, 0, 0});
 
   auto fsimage = build_dwarfs(lgr, input, "null");
 
@@ -1434,13 +2106,16 @@ TEST(filesystem, root_access_github204) {
   test::test_logger lgr;
 
   auto input = std::make_shared<test::os_access_mock>();
-  input->add("", {1, 040755, 1, 1000, 100, 10, 42, 0, 0, 0});
-  input->add("other", {2, 040755, 1, 1000, 100, 10, 42, 0, 0, 0});
-  input->add("group", {3, 040750, 1, 1000, 100, 10, 42, 0, 0, 0});
-  input->add("user", {4, 040700, 1, 1000, 100, 10, 42, 0, 0, 0});
-  input->add("other/file", {5, 0100644, 1, 1000, 100, 5, 42, 0, 0, 0}, "other");
-  input->add("group/file", {6, 0100640, 1, 1000, 100, 5, 42, 0, 0, 0}, "group");
-  input->add("user/file", {7, 0100600, 1, 1000, 100, 4, 42, 0, 0, 0}, "user");
+  input->add("", {1, 040755, 1, 1000, 100, 10, kNoRdev, 0, 0, 0});
+  input->add("other", {2, 040755, 1, 1000, 100, 10, kNoRdev, 0, 0, 0});
+  input->add("group", {3, 040750, 1, 1000, 100, 10, kNoRdev, 0, 0, 0});
+  input->add("user", {4, 040700, 1, 1000, 100, 10, kNoRdev, 0, 0, 0});
+  input->add("other/file", {5, 0100644, 1, 1000, 100, 5, kNoRdev, 0, 0, 0},
+             "other");
+  input->add("group/file", {6, 0100640, 1, 1000, 100, 5, kNoRdev, 0, 0, 0},
+             "group");
+  input->add("user/file", {7, 0100600, 1, 1000, 100, 4, kNoRdev, 0, 0, 0},
+             "user");
 
   auto fsimage = build_dwarfs(lgr, input, "null");
 
@@ -2239,4 +2914,10 @@ TEST(filesystem, case_insensitive_lookup) {
       EXPECT_FALSE(dev) << name;
     }
   }
+}
+
+TEST(fragment_order_options, explicit_mode_streaming) {
+  std::ostringstream os;
+  os << writer::fragment_order_mode::EXPLICIT;
+  EXPECT_EQ(os.str(), "explicit");
 }

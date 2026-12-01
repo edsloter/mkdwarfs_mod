@@ -30,6 +30,9 @@
 #include <gtest/gtest.h>
 
 #include <dwarfs/binary_literals.h>
+#include <dwarfs/file_segments_iterable.h>
+#include <limits>
+
 #include <dwarfs/file_util.h>
 #include <dwarfs/file_view.h>
 
@@ -697,6 +700,25 @@ TEST(mmap_file_view, basic) {
   {
     auto seg = mm.segment_at(20, 10);
     EXPECT_FALSE(seg.valid());
+    EXPECT_FALSE(mm.segment_at(0, -1));
+    EXPECT_FALSE(mm.segment_at(std::numeric_limits<file_off_t>::max(), 2));
+
+    std::error_code ec;
+    std::array<char, 4> buf{};
+    mm.copy_to(buf, std::numeric_limits<file_off_t>::max(), ec);
+    EXPECT_EQ(std::errc::result_out_of_range, ec);
+    mm.copy_to(buf, 0, -1, ec);
+    EXPECT_EQ(std::errc::result_out_of_range, ec);
+
+    seg = mm.segment_at(0, 13);
+    ASSERT_TRUE(seg);
+    seg.copy_to(buf, 12, ec);
+    EXPECT_EQ(std::errc::result_out_of_range, ec);
+    seg.copy_to(buf, -1, ec);
+    EXPECT_EQ(std::errc::result_out_of_range, ec);
+    seg.copy_to(buf, 0, ec);
+    EXPECT_FALSE(ec);
+    EXPECT_EQ("Hell"s, std::string(buf.data(), buf.size()));
   }
 }
 
@@ -827,6 +849,9 @@ TEST(mmap_file_view, memory_ops_mapped_segment) {
   fv.release_until(kReleaseOffset, ec);
   EXPECT_FALSE(ec);
 
+  fv.advise(io_advice::willneed, {kWantOffset, kWantSize}, ec);
+  EXPECT_FALSE(ec);
+
   ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
 
   EXPECT_CALL(mock_ops, unmap(mapped_base, kExpectedMapLength, _)).Times(1);
@@ -899,6 +924,16 @@ TEST(mmap_file_view, memory_ops_ref_segment) {
       .Times(1);
 
   seg.advise(io_advice::sequential);
+
+  ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
+
+  EXPECT_CALL(mock_ops,
+              advise(static_cast<std::byte*>(mapped_base) + kExpectedMapBase,
+                     kExpectedAdviseLength, io_advice::willneed, _))
+      .Times(1);
+  std::error_code prefetch_ec;
+  fv.advise(io_advice::willneed, {kWantOffset, kWantSize}, prefetch_ec);
+  EXPECT_FALSE(prefetch_ec);
 
   ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
 
@@ -1130,4 +1165,123 @@ TEST(mmap_file_view, sparse_file) {
   EXPECT_THAT(segment_zero_flags,
               testing::ElementsAre(false, false, false, false, true, true,
                                    false, false));
+}
+
+TEST(mmap_file_view, treat_as_data_skips_extent_discovery) {
+  static constexpr file_size_t kSize{1_MiB};
+  fake_mm_ops_lowlevel fake(4096);
+  StrictMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  auto handle = fake.add_file(path, kSize);
+
+  EXPECT_CALL(mock_ops, open(path, _)).Times(1);
+  EXPECT_CALL(mock_ops, size(handle, _)).Times(1);
+  EXPECT_CALL(mock_ops, get_extents(_, _)).Times(0);
+  EXPECT_CALL(mock_ops, close(handle, _)).Times(1);
+
+  auto view = internal::create_mmap_file_view(
+      ops, path, {.max_eager_map_size = 0}, file_extent_mode::treat_as_data);
+
+  EXPECT_EQ(kSize, view.size());
+  auto exts = view.extents();
+  ASSERT_EQ(1, exts.size());
+  for (auto const& ext : exts) {
+    EXPECT_EQ(extent_kind::data, ext.kind());
+    EXPECT_EQ(file_range(0, kSize), ext.range());
+  }
+}
+
+TEST(read_file_view, treat_as_data_skips_extent_discovery) {
+  static constexpr file_size_t kSize{1_MiB};
+  fake_mm_ops_lowlevel fake(4096);
+  StrictMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  auto handle = fake.add_file(path, kSize);
+
+  EXPECT_CALL(mock_ops, open(path, _)).Times(1);
+  EXPECT_CALL(mock_ops, size(handle, _)).Times(1);
+  EXPECT_CALL(mock_ops, get_extents(_, _)).Times(0);
+  EXPECT_CALL(mock_ops, close(handle, _)).Times(1);
+
+  auto view = internal::create_read_file_view(ops, path,
+                                              file_extent_mode::treat_as_data);
+
+  EXPECT_EQ(kSize, view.size());
+  auto exts = view.extents();
+  ASSERT_EQ(1, exts.size());
+  for (auto const& ext : exts) {
+    EXPECT_EQ(extent_kind::data, ext.kind());
+    EXPECT_EQ(file_range(0, kSize), ext.range());
+  }
+}
+
+TEST(file_segments_iterable, default_iterator_is_end) {
+  file_segments_iterable::iterator it;
+  EXPECT_TRUE(it == std::default_sentinel);
+}
+
+TEST(read_file_view, invalid_ranges_and_short_read) {
+  fake_mm_ops_lowlevel fake(4096);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  auto handle = fake.add_file(path, 8);
+  auto view = internal::create_read_file_view(ops, path,
+                                              file_extent_mode::treat_as_data);
+
+  EXPECT_FALSE(view.segment_at(-1, 1));
+  EXPECT_FALSE(view.segment_at(0, 0));
+  EXPECT_FALSE(view.segment_at(7, 2));
+  EXPECT_FALSE(view.segment_at(0, -1));
+  EXPECT_FALSE(view.segment_at(std::numeric_limits<file_off_t>::max(), 2));
+
+  std::array<char, 4> data{};
+  std::error_code ec;
+  view.copy_to(std::span<char>{data}, -1, ec);
+  EXPECT_EQ(std::errc::invalid_argument, ec);
+
+  ec.clear();
+  view.copy_to(std::span<char>{data}, 6, ec);
+  EXPECT_EQ(std::errc::result_out_of_range, ec);
+
+  ec.clear();
+  view.copy_to(std::span<char>{}, 0, ec);
+  EXPECT_FALSE(ec);
+
+  EXPECT_CALL(mock_ops, pread(handle, _, data.size(), 0, _))
+      .WillOnce(Invoke(
+          [](auto const&, void*, size_t, file_off_t, std::error_code& ec) {
+            ec.clear();
+            return size_t{1};
+          }));
+  view.copy_to(std::span<char>{data}, 0, ec);
+  EXPECT_EQ(std::errc::io_error, ec);
+}
+
+TEST(read_file_view, treat_as_data_size_error) {
+  fake_mm_ops_lowlevel fake(4096);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  auto handle = fake.add_file(path, 8);
+  EXPECT_CALL(mock_ops, size(handle, _))
+      .WillOnce(Invoke([](auto const&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::io_error);
+        return file_size_t{0};
+      }));
+
+  auto view = internal::create_read_file_view(ops, path,
+                                              file_extent_mode::treat_as_data);
+  EXPECT_EQ(0, view.size());
+  EXPECT_EQ(0, view.extents().size());
 }

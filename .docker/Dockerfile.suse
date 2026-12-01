@@ -3,32 +3,24 @@
 # SPDX-FileCopyrightText: Copyright (c) Marcus Holland-Moritz
 # SPDX-License-Identifier: MIT
 
-FROM opensuse/tumbleweed@sha256:fccacb3960b5e560ac8bdf096d1371ef412219aea7be2688dcc1fdc857788de7
+FROM opensuse/tumbleweed@sha256:2278db404d1b6ebb1643a40dd8fcebb9b86c0baf6de5dead8bbdd4bb0bafb89a
 
-# Refresh & update the base. For Tumbleweed, a normal update is fine in a fresh image.
-RUN zypper -n refresh && zypper -n update
-
-# Nice-to-haves
-RUN zypper -n in --no-recommends \
+RUN zypper -n refresh && zypper -n update && zypper -n in --no-recommends \
     bash-completion \
     vim \
-    less
-
-# Build toolchain & essentials
-RUN zypper -n in --no-recommends \
+    less \
     mold \
     gcc \
     gcc-c++ \
     clang \
-    man \
     git \
     zstd \
     ccache \
     ninja \
     cmake \
     make \
-    ruby4.0-rubygem-ronn-ng \
-    python313-mistletoe \
+    python3-markdown-it-py \
+    mandoc \
     bubblewrap \
     fuse \
     fuse3 \
@@ -57,6 +49,7 @@ RUN zypper -n in --no-recommends \
     xxhash-devel \
     libunwind-devel \
     libdwarf-devel \
+    file-devel \
     flac-devel \
     utfcpp-devel \
     parallel-hashmap-devel \

@@ -26,11 +26,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <dwarfs/util.h>
 #include <dwarfs/writer/inode_fragments.h>
 #include <dwarfs/writer/inode_options.h>
 
 #include <dwarfs/writer/internal/entry_id_vector.h>
 #include <dwarfs/writer/internal/entry_storage.h>
+#include <dwarfs/writer/internal/inode_manager.h>
 #include <dwarfs/writer/internal/inode_types.h>
 #include <dwarfs/writer/internal/progress.h>
 #include <dwarfs/writer/internal/provisional_entry.h>
@@ -48,6 +50,7 @@ using wi::entry;
 using wi::entry_storage;
 using wi::entry_type;
 using wi::progress;
+using wi::scoped_inode_id;
 
 using dwarfs::test::os_access_mock;
 using dwarfs::test::test_logger;
@@ -160,6 +163,248 @@ TEST_F(entry_test, path) {
   EXPECT_EQ(sep / "somedir" / "ipsum.py", e4.fs_path());
   EXPECT_EQ((sep / "somedir" / "ipsum.py").string(), e4.path_as_string());
   EXPECT_EQ("/somedir/ipsum.py", e4.unix_dpath());
+}
+
+TEST_F(entry_test, logical_paths) {
+  auto local_os = std::make_shared<os_access_mock>();
+  auto const physical_root = sep / "physical-source";
+  local_os->add_dir(sep);
+  local_os->add_dir(physical_root);
+  local_os->add_dir(physical_root / "nested");
+  local_os->add_file(physical_root / "nested" / "file.txt", "contents");
+
+  // provisional_entry retains a reference to its path; these must outlive
+  // the uncommitted entries below.
+  auto const nested_path = physical_root / "nested";
+  auto const file_path = nested_path / "file.txt";
+
+  auto tree = entry_storage{};
+  auto root_candidate = wi::provisional_entry(*local_os, physical_root);
+  EXPECT_EQ("/", root_candidate.logical_path());
+  EXPECT_EQ(physical_root.generic_string() + "/", root_candidate.unix_dpath());
+  auto root = root_candidate.commit(tree).as_dir();
+
+  auto dir_candidate = wi::provisional_entry(*local_os, nested_path, root);
+  EXPECT_EQ("/nested/", dir_candidate.logical_path());
+  auto dir = dir_candidate.commit(tree).as_dir();
+
+  auto file_candidate = wi::provisional_entry(*local_os, file_path, dir);
+  EXPECT_EQ("/nested/file.txt", file_candidate.logical_path());
+  auto file = file_candidate.commit(tree);
+
+  auto check_paths = [&] {
+    EXPECT_EQ("/", root.logical_path());
+    EXPECT_EQ("/nested/", dir.logical_path());
+    EXPECT_EQ("/nested/file.txt", file.logical_path());
+    EXPECT_EQ(sep, root.logical_fs_path());
+    EXPECT_EQ(sep / "nested", dir.logical_fs_path());
+    EXPECT_EQ(sep / "nested" / "file.txt", file.logical_fs_path());
+    EXPECT_EQ(physical_root / "nested" / "file.txt", file.fs_path());
+  };
+
+  check_paths();
+  test_logger lgr;
+  progress prog{};
+  tree.freeze_entries(lgr, prog);
+  check_paths();
+  tree.compress_path_components(lgr, prog);
+  check_paths();
+}
+
+TEST_F(entry_test, physical_path_mappings) {
+  auto local_os = std::make_shared<os_access_mock>();
+  auto const source_b = sep / "source-b";
+
+  local_os->add_dir(sep);
+  local_os->add_dir(sep / "shared");
+  local_os->add_file(sep / "shared" / "first.txt", "first");
+  local_os->add_dir(source_b);
+  local_os->add_dir(source_b / "shared");
+  local_os->add_file(source_b / "shared" / "second.txt", "second");
+
+  auto tree = entry_storage{};
+  auto root = create_entry(tree, *local_os, sep).as_dir();
+  auto shared = create_entry(tree, *local_os, sep / "shared", root).as_dir();
+  auto first =
+      create_entry(tree, *local_os, sep / "shared" / "first.txt", shared);
+
+  // An all-zero physical-mapping field has no per-entry packed payload.
+  EXPECT_EQ(std::string::npos, tree.dump_entries().find("physical mapping:"));
+  EXPECT_EQ(0, tree.add_physical_path_mapping(sep, root.id()));
+
+  auto const source_b_index =
+      tree.add_physical_path_mapping(source_b, root.id());
+  EXPECT_EQ(1, source_b_index);
+  EXPECT_EQ(source_b_index,
+            tree.add_physical_path_mapping(source_b, root.id()));
+
+  // The logical parent belongs to root 0, but this file belongs to root 1.
+  auto second =
+      wi::provisional_entry(*local_os, source_b / "shared" / "second.txt",
+                            shared, source_b_index)
+          .commit(tree);
+
+  auto check_paths = [&] {
+    EXPECT_EQ(sep, root.fs_path());
+    EXPECT_EQ(sep / "shared", shared.fs_path());
+    EXPECT_EQ(sep / "shared" / "first.txt", first.fs_path());
+    EXPECT_EQ(source_b / "shared" / "second.txt", second.fs_path());
+    EXPECT_EQ("/shared/first.txt", first.unix_dpath());
+    EXPECT_EQ("/shared/second.txt", second.unix_dpath());
+    EXPECT_EQ("/shared/first.txt", first.logical_path());
+    EXPECT_EQ("/shared/second.txt", second.logical_path());
+    EXPECT_EQ(sep, root.logical_fs_path());
+    EXPECT_EQ(sep / "shared", shared.logical_fs_path());
+    EXPECT_EQ(sep / "shared" / "first.txt", first.logical_fs_path());
+    EXPECT_EQ(sep / "shared" / "second.txt", second.logical_fs_path());
+  };
+
+  check_paths();
+  EXPECT_NE(std::string::npos, tree.dump_entries().find("physical mapping:"));
+
+  test_logger lgr;
+  progress prog{};
+  tree.freeze_entries(lgr, prog);
+  check_paths();
+
+  tree.compress_path_components(lgr, prog);
+  check_paths();
+}
+
+TEST_F(entry_test, manifest_hardlinks_preserve_inode_identity) {
+  auto const source = sep / "source";
+  os->add_file(source, "contents");
+
+  auto tree = entry_storage{};
+  auto root = create_entry(tree, sep).as_dir();
+  auto stat = os->symlink_info(source);
+  stat.set_nlink(2);
+
+  auto const regular_path = sep / "regular";
+  auto regular = wi::provisional_entry(regular_path, stat, root, source)
+                     .commit(tree)
+                     .as_file();
+  EXPECT_TRUE(
+      std::holds_alternative<std::monostate>(regular.get_inode_identity()));
+
+  auto const manifest_path = sep / "manifest";
+  auto manifest = wi::provisional_entry(manifest_path, stat, root,
+                                        wi::hardlink_source_mapping{source})
+                      .commit(tree)
+                      .as_file();
+  EXPECT_TRUE(std::holds_alternative<wi::unique_inode_id>(
+      manifest.get_inode_identity()));
+
+  auto const alias_path = sep / "alias";
+  wi::provisional_entry provisional(alias_path, root, manifest);
+  EXPECT_EQ(entry_type::E_FILE, provisional.type());
+  EXPECT_EQ("/alias", provisional.logical_path());
+  auto alias = provisional.commit(tree).as_file();
+  EXPECT_EQ(source, alias.fs_path());
+  EXPECT_EQ(manifest.get_inode_identity(), alias.get_inode_identity());
+  EXPECT_EQ(manifest.num_hard_links(), alias.num_hard_links());
+}
+
+TEST_F(entry_test, independent_physical_mappings) {
+  auto local_os = std::make_shared<os_access_mock>();
+  auto const source_a = sep / "first";
+  auto const source_b = sep / "second";
+  auto const target = sep / "blobs" / "opaque-hash";
+  local_os->add_dir(sep);
+  local_os->add_dir(source_a);
+  local_os->add_dir(source_b);
+  local_os->add_dir(source_a / "bar");
+  local_os->add_dir(source_b / "bar");
+  local_os->add_dir(source_a / "bar" / "common");
+  local_os->add_dir(source_b / "bar" / "common");
+  local_os->add_file(source_a / "bar" / "common" / "first.txt", "first");
+  local_os->add_file(source_b / "bar" / "common" / "second.txt", "second");
+  local_os->add_dir(sep / "blobs");
+  local_os->add_file(target, "blob");
+
+  auto tree = entry_storage{};
+  auto root = create_entry(tree, *local_os, source_a).as_dir();
+  auto bar = create_entry(tree, *local_os, source_a / "bar", root).as_dir();
+  auto common =
+      create_entry(tree, *local_os, source_a / "bar" / "common", bar).as_dir();
+
+  // Both mappings have the *same* logical anchor, even though their
+  // physical directories are different and /bar/common is merged.
+  auto const first_mapping =
+      tree.add_physical_path_mapping(source_a / "bar", bar.id());
+  auto const second_mapping =
+      tree.add_physical_path_mapping(source_b / "bar", bar.id());
+  auto const first =
+      wi::provisional_entry(
+          source_a / "bar" / "common" / "first.txt",
+          local_os->symlink_info(source_a / "bar" / "common" / "first.txt"),
+          common, first_mapping)
+          .commit(tree);
+  auto const second =
+      wi::provisional_entry(
+          source_b / "bar" / "common" / "second.txt",
+          local_os->symlink_info(source_b / "bar" / "common" / "second.txt"),
+          common, second_mapping)
+          .commit(tree);
+
+  // An exact physical override is registered together with its new entry.
+  auto const relocated =
+      wi::provisional_entry(source_a / "bar" / "relocated.txt",
+                            local_os->symlink_info(target), bar, target)
+          .commit(tree);
+
+  auto const relocated_dir_path = source_a / "bar" / "relocated-dir";
+  auto const relocated_dir_source = source_b / "bar" / "common";
+  auto relocated_dir =
+      wi::provisional_entry(relocated_dir_path,
+                            local_os->symlink_info(relocated_dir_source), bar,
+                            relocated_dir_source)
+          .commit(tree)
+          .as_dir();
+  auto const relocated_mapping = tree.physical_mapping_id(relocated_dir.id());
+  auto const relocated_child =
+      wi::provisional_entry(
+          relocated_dir_source / "second.txt",
+          local_os->symlink_info(relocated_dir_source / "second.txt"),
+          relocated_dir, relocated_mapping)
+          .commit(tree);
+
+  auto check_paths = [&] {
+    EXPECT_EQ(source_a / "bar" / "common" / "first.txt", first.fs_path());
+    EXPECT_EQ(source_b / "bar" / "common" / "second.txt", second.fs_path());
+    EXPECT_EQ(target, relocated.fs_path());
+    EXPECT_EQ(relocated_dir_source, relocated_dir.fs_path());
+    EXPECT_EQ(relocated_dir_source / "second.txt", relocated_child.fs_path());
+    EXPECT_EQ(sep / "bar" / "relocated-dir" / "second.txt",
+              relocated_child.logical_fs_path());
+    EXPECT_EQ(relocated_mapping, tree.physical_mapping_id(relocated_dir.id()));
+    EXPECT_EQ(sep / "bar" / "relocated.txt", relocated.logical_fs_path());
+    EXPECT_EQ("/bar/common/second.txt", second.logical_path());
+    auto const first_identity = first.get_inode_identity();
+    auto const second_identity = second.get_inode_identity();
+    ASSERT_TRUE(std::holds_alternative<scoped_inode_id>(first_identity));
+    ASSERT_TRUE(std::holds_alternative<scoped_inode_id>(second_identity));
+    EXPECT_EQ(first_mapping, std::get<scoped_inode_id>(first_identity).mapping);
+    EXPECT_EQ(second_mapping,
+              std::get<scoped_inode_id>(second_identity).mapping);
+    EXPECT_TRUE(
+        std::holds_alternative<std::monostate>(relocated.get_inode_identity()));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(
+        relocated_dir.get_inode_identity()));
+    EXPECT_TRUE(std::holds_alternative<scoped_inode_id>(
+        relocated_child.get_inode_identity()));
+  };
+
+  check_paths();
+
+  test_logger lgr;
+  progress prog{};
+
+  tree.freeze_entries(lgr, prog);
+  check_paths();
+
+  tree.compress_path_components(lgr, prog);
+  check_paths();
 }
 
 TEST_F(entry_test, factory_creates_expected_entry_kinds) {
@@ -459,14 +704,14 @@ TEST_F(entry_test, link_scan_reads_link_target_and_updates_counters) {
 
   progress prog1{};
   somelink.scan(*os, prog1);
-  EXPECT_EQ("somedir/ipsum.py", somelink.linkname());
+  EXPECT_EQ(fs::path{"somedir"} / "ipsum.py", fs::path{somelink.linkname()});
   EXPECT_EQ(somelink.size(), prog1.original_size);
   EXPECT_EQ(somelink.size_info().allocated, prog1.allocated_original_size);
   EXPECT_EQ(somelink.size(), prog1.symlink_size);
 
   progress prog2{};
   bad.scan(*os, prog2);
-  EXPECT_EQ("../foo", bad.linkname());
+  EXPECT_EQ(fs::path{".."} / "foo", fs::path{bad.linkname()});
   EXPECT_EQ(bad.size(), prog2.original_size);
   EXPECT_EQ(bad.size_info().allocated, prog2.allocated_original_size);
   EXPECT_EQ(bad.size(), prog2.symlink_size);
@@ -497,7 +742,7 @@ TEST_F(entry_test, file_create_data_initializes_file_state) {
   EXPECT_FALSE(f.is_invalid());
   EXPECT_EQ(1, f.hardlink_count());
   EXPECT_FALSE(f.inode_num().has_value());
-  EXPECT_TRUE(f.hash().empty());
+  EXPECT_TRUE(f.digest().empty());
 }
 
 TEST_F(entry_test, file_hardlink_shares_invalid_state) {
@@ -617,10 +862,10 @@ TEST_F(entry_test, file_hardlink_shares_hash_state) {
   bar.hardlink(foo, prog);
 
   auto mm = os->open_file(sep / "foo.pl");
-  foo.scan(mm, prog, "sha512-256");
+  foo.scan(mm, prog, true);
 
-  EXPECT_EQ(foo.hash(), bar.hash());
-  EXPECT_FALSE(foo.hash().empty());
+  EXPECT_EQ(hexlify(foo.digest()), hexlify(bar.digest()));
+  EXPECT_FALSE(foo.digest().empty());
 }
 
 TEST_F(entry_test, file_inode_num_requires_data) {
@@ -693,6 +938,31 @@ TEST_F(entry_test, file_set_inode_rejects_second_assignment) {
   ASSERT_DEATH(f.set_inode(ino2.id()), "inode already set for file");
 }
 
+TEST_F(entry_test, inode_number_order) {
+  for (auto const& numbers : std::vector<std::vector<uint32_t>>{
+           {}, {0}, {0, 1, 2, 3}, {3, 0, 5, 1, 4, 2}}) {
+    SCOPED_TRACE(numbers.size());
+
+    auto tree = entry_storage{};
+    progress prog{};
+    test_logger lgr;
+    wi::inode_manager im(lgr, tree, prog, writer::inode_options{}, false);
+
+    for (auto num : numbers) {
+      tree.create_inode().set_num(num);
+    }
+
+    size_t next = 0;
+    im.for_each_inode_in_order([&](wi::const_inode_handle ino) {
+      ASSERT_LT(next, numbers.size());
+      EXPECT_EQ(next, ino.num());
+      EXPECT_EQ(next, numbers.at(ino.id().index()));
+      ++next;
+    });
+    EXPECT_EQ(numbers.size(), next);
+  }
+}
+
 TEST_F(entry_test, storage_file_hash_size_must_be_consistent) {
   auto tree = entry_storage{};
 
@@ -707,11 +977,17 @@ TEST_F(entry_test, storage_file_hash_size_must_be_consistent) {
   tree.create_packed_file_data(foo.id());
   tree.create_packed_file_data(bar.id());
 
-  auto foo_hash = tree.get_file_hash_buffer(foo.id(), 16);
-  EXPECT_EQ(16, foo_hash.size());
+  std::array<std::byte, 16> foo_digest{};
+  std::array<std::byte, 32> bar_digest{};
 
-  EXPECT_DEATH(tree.get_file_hash_buffer(bar.id(), 32),
-               "hash buffer size mismatch: expected 16, got 32");
+  tree.set_file_digest(foo.id(), foo_digest);
+
+  EXPECT_DEATH(tree.set_file_digest(bar.id(), bar_digest),
+               "digest buffer size mismatch: expected 16, got 32");
+
+  auto foo_hash = tree.get_file_digest(foo.id());
+
+  EXPECT_EQ(16, foo_hash.size());
 }
 
 TEST_F(entry_test, frozen_panic) {
@@ -732,9 +1008,8 @@ TEST_F(entry_test, frozen_panic) {
                "entry_storage is frozen");
   EXPECT_DEATH(tree.find_in_dir(root.as_dir().id(), "foo.pl"),
                "entry_storage is frozen");
-  EXPECT_DEATH(tree.get_file_hash_buffer(file.id(), 16),
+  EXPECT_DEATH(tree.set_file_digest(file.id(), std::array<std::byte, 32>{}),
                "entry_storage is frozen");
-  EXPECT_DEATH(tree.set_entry_empty(root.id()), "entry_storage is frozen");
 
   EXPECT_DEATH(tree.set_link_target(link.id(), "target", prog),
                "entry_storage is frozen");
@@ -769,11 +1044,11 @@ TEST_F(entry_test, synchronized_storage_operations) {
 
   auto root = create_entry(tree, sep);
   auto file = create_entry(tree, sep / "foo.pl", root).as_file();
-  auto link = create_entry(tree, sep / "somelink", root).as_link();
+  auto dir = create_entry(tree, sep / "somedir", root).as_dir();
 
-  tree.set_entry_index(file.id(), 42);
-  EXPECT_EQ(42, tree.get_entry_index(file.id()).value());
-  EXPECT_FALSE(tree.get_entry_index(link.id()).has_value());
+  tree.set_entry_index(dir.id(), 42);
+  EXPECT_EQ(42, tree.get_entry_index(dir.id()).value());
+  EXPECT_FALSE(tree.get_entry_index(root.as_dir().id()).has_value());
 
   tree.set_file_order_index(file.id(), 17);
   EXPECT_EQ(17, tree.get_file_order_index(file.id()));
@@ -796,7 +1071,7 @@ TEST_F(entry_test, synchronized_storage_operations) {
   EXPECT_DEATH(tree.steal_bulk_compressed_path_components(),
                "entry_storage is not frozen");
 
-  EXPECT_DEATH(tree.drop_file_hashes(), "entry_storage is not frozen");
+  EXPECT_DEATH(tree.drop_file_digests(), "entry_storage is not frozen");
 
   {
     wi::file_id_vector vec;
@@ -845,6 +1120,30 @@ TEST_F(entry_test, synchronized_storage_operations) {
   EXPECT_THAT(oss.str(), testing::HasSubstr("similarity hashes:"));
   EXPECT_THAT(oss.str(), testing::HasSubstr("0 basic"));
   EXPECT_THAT(oss.str(), testing::HasSubstr("1/7 nilsimsa"));
+}
+
+TEST_F(entry_test, directory_entry_index_after_freeze) {
+  auto tree = entry_storage{};
+  auto root = create_entry(tree, sep).as_dir();
+  auto dir = create_entry(tree, sep / "somedir", root).as_dir();
+  create_entry(tree, sep / "foo.pl", root);
+
+  EXPECT_FALSE(root.entry_index().has_value());
+  EXPECT_FALSE(dir.entry_index().has_value());
+
+  progress prog{};
+  test_logger lgr;
+  tree.freeze_entries(lgr, prog);
+
+  root.set_entry_index(0);
+  dir.set_entry_index(42);
+
+  wi::const_dir_handle const croot = root;
+  wi::const_dir_handle const cdir = dir;
+  EXPECT_EQ(0, croot.entry_index().value());
+  EXPECT_EQ(42, cdir.entry_index().value());
+  EXPECT_DEATH(dir.set_entry_index(43),
+               "attempt to set entry index more than once");
 }
 
 namespace {
@@ -914,9 +1213,7 @@ TEST_F(entry_handle_test, typed_handles_convert_to_const_typed_handles) {
   EXPECT_EQ("/somedir/", cdir.unix_dpath());
 
   EXPECT_EQ(link.name(), clink.name());
-  EXPECT_EQ("somedir/ipsum.py", clink.linkname());
-
-  EXPECT_EQ(dev.posix_device_id(), cdev.posix_device_id());
+  EXPECT_EQ(fs::path{"somedir"} / "ipsum.py", fs::path{clink.linkname()});
 }
 
 TEST_F(entry_handle_test, mutable_typed_handles_construct_const_entry_handles) {
@@ -1055,4 +1352,11 @@ TEST(entry_id_vector_test, value_packing) {
 
   EXPECT_THAT(fvec, testing::ElementsAre(wi::entry_id{entry_type::E_FILE, 42},
                                          wi::entry_id{entry_type::E_FILE, 43}));
+}
+
+TEST(inode_fragments_test, to_string_without_category_mapper) {
+  writer::inode_fragments fragments;
+  fragments.emplace_back(writer::fragment_category{7, 3}, 12);
+
+  EXPECT_EQ(fragments.to_string(), "[(7/3, 12)]");
 }

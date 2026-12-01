@@ -29,6 +29,8 @@ class OptionalFieldView : private std::optional<T> {
   using std::optional<T>::reset;
   using std::optional<T>::emplace;
 
+  std::optional<T> toStdOptional() const { return this->toStd(); }
+
   template <typename L, typename R>
   friend bool operator==(
       const OptionalFieldView<L>& lhs, const OptionalFieldView<R>& rhs);
@@ -90,11 +92,14 @@ namespace detail {
 template <class T>
 struct OptionalLayout : public LayoutBase {
   using Base = LayoutBase;
+
+  static constexpr bool kMayRequirePerItemInspection =
+      may_require_per_item_inspection_v<Layout<T>>;
+
   Field<bool> issetField;
   Field<T> valueField;
 
-  OptionalLayout()
-      : LayoutBase(typeid(T)), issetField(1, "isset"), valueField(2, "value") {}
+  OptionalLayout() : issetField(1, "isset"), valueField(2, "value") {}
 
   FieldPosition maximize() {
     FieldPosition pos = startFieldPosition();
@@ -142,6 +147,14 @@ struct OptionalLayout : public LayoutBase {
     }
   }
 
+  void inspectData(
+      DataInspectionContext& context, DataPosition self) const override {
+    Base::inspectData(context, self);
+    if (inspectDataFieldView(context, self, issetField)) {
+      inspectDataField(context, self, valueField);
+    }
+  }
+
   using View = OptionalFieldView<typename Layout<T>::View>;
 
   View view(ViewPosition self) const {
@@ -154,11 +167,18 @@ struct OptionalLayout : public LayoutBase {
     return v;
   }
 
-  void print(std::ostream& os, int level) const final {
-    LayoutBase::print(os, level);
-    os << "optional " << dwarfs::thrift_lite::demangle(type.name());
-    issetField.print(os, level + 1);
-    valueField.print(os, level + 1);
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const final {
+    LayoutBase::print(os, options, level);
+    os << "optional " << dwarfs::thrift_lite::type_name<T>;
+    issetField.print(os, options, level + 1);
+    valueField.print(os, options, level + 1);
   }
 
   void clear() final {

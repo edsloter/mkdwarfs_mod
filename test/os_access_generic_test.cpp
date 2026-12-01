@@ -24,13 +24,17 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <latch>
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #ifdef _WIN32
 #include <dwarfs/portability/windows.h>
@@ -152,7 +156,7 @@ TEST(os_access_generic_data, empty_environment) {
   if constexpr (sizeof(void*) == 4) {
     EXPECT_EQ(data.fv_opts().max_eager_map_size, 32_MiB);
   } else {
-    EXPECT_FALSE(data.fv_opts().max_eager_map_size.has_value());
+    EXPECT_EQ(data.fv_opts().max_eager_map_size, 1_TiB);
   }
 }
 
@@ -189,7 +193,7 @@ TEST(os_access_generic_data, invalid_max_eager_map_size) {
   if constexpr (sizeof(void*) == 4) {
     EXPECT_EQ(data.fv_opts().max_eager_map_size, 32_MiB);
   } else {
-    EXPECT_FALSE(data.fv_opts().max_eager_map_size.has_value());
+    EXPECT_EQ(data.fv_opts().max_eager_map_size, 1_TiB);
   }
 
   EXPECT_THAT(err.str(), testing::HasSubstr(
@@ -207,7 +211,7 @@ TEST(os_access_generic_data, unknown_option) {
   if constexpr (sizeof(void*) == 4) {
     EXPECT_EQ(data.fv_opts().max_eager_map_size, 32_MiB);
   } else {
-    EXPECT_FALSE(data.fv_opts().max_eager_map_size.has_value());
+    EXPECT_EQ(data.fv_opts().max_eager_map_size, 1_TiB);
   }
 
   EXPECT_THAT(
@@ -362,6 +366,132 @@ TEST(os_access_generic, getenv) {
   {
     auto value = os.getenv(test_var);
     EXPECT_FALSE(value.has_value());
+  }
+}
+
+#ifndef _WIN32
+TEST(os_access_generic, dir_reader_prefetched_metadata) {
+  using namespace dwarfs;
+  temporary_directory td;
+  auto const dir = td.path() / "dir";
+  fs::create_directory(dir);
+  write_file(dir / "regular", "hello");
+  fs::create_symlink("regular", dir / "symlink");
+
+  os_access_generic os;
+  auto reader = os.opendir(dir);
+  size_t count = 0;
+
+  for (;;) {
+    auto entry = reader->read(directory_metadata::full);
+    ASSERT_TRUE(entry.has_value()) << entry.error().message();
+    if (!*entry) {
+      break;
+    }
+    ASSERT_TRUE((*entry)->metadata.has_value());
+    ASSERT_TRUE((*entry)->metadata->has_value());
+    auto const& metadata = (*entry)->metadata->value();
+    auto const expected = os.symlink_info((*entry)->path);
+    EXPECT_EQ(expected.type(), metadata.type());
+    EXPECT_EQ(expected.mode(), metadata.mode());
+    EXPECT_EQ(expected.size(), metadata.size());
+    EXPECT_EQ(expected.ino(), metadata.ino());
+    EXPECT_EQ(expected.nlink(), metadata.nlink());
+#if defined(__s390x__) && defined(DWARFS_CROSSCOMPILING_EMULATOR)
+    // S390x qemu user emulation does not support nanosecond timestamps.
+    // See https://github.com/bytecodealliance/rustix/pull/282/files
+    EXPECT_EQ(expected.mtime(), metadata.mtime());
+#else
+    EXPECT_EQ(expected.mtimespec(), metadata.mtimespec());
+#endif
+    ++count;
+  }
+
+  EXPECT_EQ(2, count);
+}
+#endif
+
+TEST(os_access_generic, symlink_info_deferred_error) {
+  using namespace dwarfs;
+  temporary_directory td;
+  os_access_generic os;
+
+  auto good = os.symlink_info(td.path());
+  EXPECT_FALSE(good.error());
+
+  auto missing = os.symlink_info(td.path() / "no_such_entry");
+  EXPECT_TRUE(missing.error());
+  EXPECT_THROW(missing.type(), std::system_error);
+}
+
+TEST(os_access_generic, canonical_and_strict_canonical) {
+  using namespace dwarfs;
+  temporary_directory td;
+  auto const base = fs::canonical(td.path());
+  auto const target = base / "target";
+  auto const good = base / "good";
+  auto const dangling = base / "dangling";
+  auto const loop_a = base / "loop-a";
+  auto const loop_b = base / "loop-b";
+  auto const not_a_dir = base / "good" / "sub";
+  auto const new_output = base / "does-not-exist-yet.tar";
+
+  write_file(target, "data");
+  fs::create_symlink("target", good);
+  fs::create_symlink("missing", dangling);
+  fs::create_symlink("loop-b", loop_a);
+  fs::create_symlink("loop-a", loop_b);
+
+  os_access_generic os;
+
+  auto add_prefix = [](std::filesystem::path p) {
+#ifdef _WIN32
+    p = std::filesystem::path(L"\\\\?\\" + p.wstring());
+#endif
+    return p;
+  };
+
+  // best effort
+  EXPECT_EQ(add_prefix(target), os.canonical(good));
+
+  for (auto const& path : {dangling, loop_a, not_a_dir, new_output}) {
+    SCOPED_TRACE(path);
+    fs::path resolved;
+    EXPECT_NO_THROW(resolved = os.canonical(path));
+    EXPECT_EQ(add_prefix(path), resolved);
+  }
+
+  for (auto const& link : {dangling, loop_a}) {
+    SCOPED_TRACE(link);
+    EXPECT_EQ(posix_file_type::symlink,
+              os.symlink_info(os.canonical(link)).type());
+  }
+
+  // strict
+  {
+    std::error_code ec;
+    auto const resolved = os.strict_canonical(good, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    EXPECT_EQ(add_prefix(target), resolved);
+  }
+
+  for (auto const& [path, expected] :
+       std::initializer_list<std::pair<fs::path, std::errc>>{
+           {dangling, std::errc::no_such_file_or_directory},
+           {loop_a, std::errc::too_many_symbolic_link_levels},
+           {not_a_dir, std::errc::not_a_directory},
+           {new_output, std::errc::no_such_file_or_directory},
+       }) {
+    SCOPED_TRACE(path);
+    std::error_code ec;
+    auto const resolved = os.strict_canonical(path, ec);
+#ifdef _WIN32
+    EXPECT_TRUE(ec);
+#else
+    EXPECT_TRUE(ec == expected)
+        << ec.message() << " != " << std::make_error_code(expected).message();
+#endif
+    EXPECT_TRUE(resolved.empty());
   }
 }
 
@@ -533,5 +663,61 @@ TEST_P(open_file_test, open_regular_file) {
                                             dwarfs::extent_kind::data)));
 }
 
+TEST_P(open_file_test, extent_free_view_preserves_logical_bytes) {
+  using namespace dwarfs;
+
+  auto const path = td->path() / "sparse";
+
+  {
+    std::ofstream out(path, std::ios::binary);
+    out.write("start", 5);
+    out.seekp(64 * 1024);
+    out.write("end", 3);
+  }
+
+  auto const original = os->open_file(path);
+  auto const logical =
+      os->open_file_opts(path, {.extents = file_extent_mode::treat_as_data});
+
+  ASSERT_EQ(original.size(), logical.size());
+
+  auto logical_bytes = [](file_view const& view) {
+    std::string bytes;
+
+    for (auto const& extent : view.extents()) {
+      for (auto const& segment : extent.segments(4096)) {
+        auto const data = segment.span();
+        bytes.append(reinterpret_cast<char const*>(data.data()), data.size());
+      }
+    }
+
+    return bytes;
+  };
+
+  EXPECT_EQ(logical_bytes(original), logical_bytes(logical));
+  EXPECT_EQ(original.read_string(0, original.size()), logical_bytes(logical));
+
+  auto const extents = logical.extents();
+
+  ASSERT_EQ(1, extents.size());
+
+  for (auto const& ext : extents) {
+    EXPECT_EQ(extent_kind::data, ext.kind());
+    EXPECT_EQ(file_range(0, logical.size()), ext.range());
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(iolayer_modes, open_file_test,
                          ::testing::Values("mmap", "read"));
+
+TEST(os_access_generic_data, invalid_open_mode) {
+  test_env env;
+  env.set("DWARFS_IOLAYER_OPTS", "open_mode=invalid");
+  std::ostringstream err;
+
+  os_access_generic_data data{err, env};
+
+  EXPECT_THAT(err.str(), testing::HasSubstr(
+                             "warning: ignoring invalid DWARFS_IOLAYER_OPTS "
+                             "option 'open_mode': expected 'mmap' or 'read'"));
+}

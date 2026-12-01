@@ -1,5 +1,307 @@
 # Change Log
 
+## Version 0.16.0 - 2026-12-xx
+
+- (fix) `mkdwarfs` now refuses to overwrite its own input filesystem image.
+  Fixes GitHub issue #388.
+
+- (fix) When using the `--input-list` option, a stray literal `.` entry could
+  end up in the final file system image. This has been fixed.
+
+- (fix) Ensure explicit file ordering remains consistent when the order file
+  does not contain every input file. Previously the comparison of listed and
+  unlisted files was not transitive, which could result in undefined sorting
+  behavior.
+
+- (fix) Ensure the console progress display works correctly on small terminal
+  windows. The display will now dynamically adjust to the available width and
+  height, and will turn off live updates if the terminal is too small.
+
+- (fix) Avoid keeping the block cache alive through cached block objects.
+  This could result in destruction of the cache being delayed until after
+  some of the objects it references have been destroyed, which could lead to
+  crashes.
+
+- (fix) Document memory behaviour for inputs with millions of files. Fixes
+  GitHub issue #226.
+
+- (feature) `mkdwarfs` can now accept multiple source paths on the command
+  line. Sources can contribute directory contents or named entries, and their
+  contents are merged into a single file system. This makes it possible to
+  build an image without first copying unrelated input trees into a common
+  directory, or using filters excessively to select only a subset of files.
+  Fixes GitHub issue #379.
+
+- (feature) Add `--dereference` to `mkdwarfs` to follow symbolic links when
+  scanning input sources. By default, this will dereference all symbolic
+  links, but it is also possible to use `--dereference=external-symlinks`
+  to only follow links that point outside of the input sources. Fixes GitHub
+  issue #350.
+
+- (feature) The functionality of `--input-list` has been extended to support
+  multiple formats. By default, or using `--input-list-format=plain`, the
+  legacy behaviour of `--input-list` is preserved. `--input-list-format` can
+  also be set to `gen_init_cpio` or `jsonl`. The former then accepts a file
+  in the `gen_init_cpio` Linux utility format, which is easy to write and
+  more capable than the plain format. However, it still has some limitations,
+  primarily the inability to specify timestamps or file names containing
+  spaces. The `jsonl` format, on the other hand, allows specifying all in a
+  format that is possible to write by hand, but very easy to generate from
+  scripts, making it possible to create input lists in custom formats using
+  a simple conversion script. Fixes GitHub issue #272.
+
+- (feature) Add `--root-like`, `--root-mode`, `--root-owner`, `--root-group`,
+  and `--root-time` to `mkdwarfs` to allow setting the root directory metadata
+  in cases where the default is not suitable. Also, add `--synthetic-time` to
+  allow setting timestamps for synthetic input-list entries.
+
+- (feature) Add a `--reproducible` option to `mkdwarfs` to simplify producing
+  bit-identical filesystem images. Also, the `SOURCE_DATE_EPOCH` environment
+  variable is now supported for setting creation and history timestamps and
+  clamping input timestamps for new images.
+
+- (feature) Add support for filesystem superblocks. These are fixed-size,
+  always uncompressed, and always located at the beginning of the image.
+  The superblock contains information about the filesystem size and alignment,
+  as well as the filesystem UUID, label, and (optionally) digests. To create
+  images with superblocks, `mkdwarfs` must be run with `--no-backwards-compat`
+  since superblocks cannot be properly handled by older DwarFS releases.
+  For images with superblocks, the label can be changed using `dwarfsck`.
+
+- (feature) File system images can now be padded to a specified size alignment
+  using the `--image-size-alignment` option. Fixes GitHub issue #356.
+
+- (feature) Add BLAKE3 digest support. This is now the default and only
+  algorithm for de-duplication. The `--file-hash` option has been deprecated
+  and will issue a warning. `--file-hash=none` is replaced by `--no-dedupe`.
+
+- (feature) Add support for computing and verifying filesystem digests. These
+  can be used to check if the metadata and/or contents of a filesystem image
+  have changed, or if two images are identical. `dwarfsck` can compute, verify,
+  and display these digests, including a detailed breakdown of how the digests
+  were computed in verbose mode. These digests can also be stored in the
+  superblock as an additional integrity check.
+
+- (feature) Add a `libmagic` categorizer to `mkdwarfs` for categorizing files
+  by their detected MIME types. The type patterns, maximum amount of data to
+  inspect, and magic database can be configured. Static release builds embed a
+  compressed copy of the magic database.
+
+- (feature) `dwarfsextract` now has a `--no-hardlinks` option to extract all
+  hardlinked files independently. Addresses GitHub issue #387.
+
+- (feature) Add support for ARM64 and RISC-V filters in the LZMA compressor.
+
+- (feature) Strengthen validation of malformed images, in particular the Frozen
+  metadata. Corrupted Frozen metadata could only be detected up to a certain
+  point before, but the fork that is now maintained in the DwarFS repository
+  has been improved allow detecting pretty much any corruption in the Frozen
+  metadata without accessing out-of-bounds memory.
+
+- (feature) The multi-threaded O(n^2) clustering algorithm used for Nilsimsa
+  ordering has been replaced with a single-threaded, usually faster, and more
+  intuitively configurable O(n log n) algorithm. This new algorithm typically
+  outperforms the old one in both speed and quality of the resulting ordering.
+
+- (perf) Significantly reduce the memory overhead of `mkdwarfs`, especially
+  in the context of scanning large numbers of files. Both the peak memory
+  usage and the number of memory allocations have been reduced roughly by a
+  factor of five. The entry representation and storage have been completely
+  rewritten around compact, packed containers, and data is now freed as soon
+  as it is no longer needed. Data such as path names is compressed as soon as
+  it becomes immutable, in the exact same format that will later be used in
+  the final image. Algorithms have been rewritten, where possible, to use as
+  little temporary memory as possible without sacrificing performance.
+
+- (perf) Improve scanning throughput through parallel directory walking and
+  an optional file preparation queue, which can help in particular with cold
+  filesystem caches. This can be configured using `--num-walk-workers` and
+  `--num-file-prep-workers`, although the default values should generally
+  work well.
+
+- (perf) Add an `--estimate-compression-memory` option to `mkdwarfs` to help
+  estimate the memory usage requirements given a particular configuration.
+
+- (perf) Improve segmenter throughput by using a blocked Bloom filter and
+  caching cyclic hashes.
+
+- (build) The static release builds now use libc++ instead of libstdc++,
+  as it was *much* easier to build the former with LTO enabled. This allows
+  for better optimization and smaller binaries. Despite adding a lot of new
+  features, the static release builds are typically smaller than before.
+
+- (other) The Boost.Process based pager has been replaced with a native
+  implementation that removes the dependency on both Boost.Process and
+  Boost.Asio. This saves roughly 35 KiB in the static release builds. Also,
+  the intermediate format used for rendering manpages has been optimized for
+  better compression and smaller size.
+
+## Version 0.15.10 - 2026-11-14
+
+- (fix) Avoid integer underflow on problematic TTYs. Using `mkdwarfs` on
+  narrow terminals with "live" (`unicode` or `ascii`) progress output would
+  trigger an integer underflow and subsequently a huge memory allocation.
+  Thanks to @cnt0 for reporting this issue and providing a fix.
+
+## Version 0.15.9 - 2026-11-14
+
+- (fix) Always join I/O thread in `filesystem_extractor`, even when
+  `archive_write_close()` causes `close()` to throw. This caused some of
+  the tests to fail when building against libarchive-3.8.10 or later.
+  Thanks to @tijove for the pull request to fix this.
+
+- (fix) While v0.15.8 fixed an issue where the `total_hardlink_size` was
+  computed incorrectly, it introduced an accidentally quadratic complexity
+  algorithm while doing so. This was only noticeable with a large number of
+  duplicate files, but it could cause a significant slowdown when building
+  or re-building metadata.
+
+- (fix) Correctly update segmenter progress context for sparse holes. Without
+  `--no-sparse-files`, the segmenter progress context would not count the size
+  of sparse holes, which would cause the progress to be reported incorrectly
+  and finish below 100%. This is purely a cosmetic issue with no functional
+  impact, but the fix was trivial.
+
+## Version 0.15.8 - 2026-09-30
+
+- (fix) Correctly handle sparse files when querying entries in "data order".
+  This is primarily used by `dwarfsextract` to speed up extraction and avoid
+  repeatedly decompressing the same blocks. All regular files are sorted by
+  the block referenced by the first chunk. While subsequent chunks may also
+  reference earlier blocks, these blocks are typically still in the cache.
+  However, a sparse file starting with a hole will reference a special "hole
+  marker" block in its first chunk, causing all sparse files that start with
+  a hole to be clustered at the end of the list, without considering any of
+  the subsequent data chunks. This is likely an academic edge case, but in
+  an image containing tens of thousands of such sparse files, this can quite
+  dramatically slow down extraction. Furthermore, this also triggers other
+  bugs that can quite easily cause `dwarfsextract` to run out of memory.
+  This has been fixed by ignoring the holes and only considering the first
+  data chunk when sorting.
+
+- (fix) Limit size of worker group queues in filesystem extractor. During
+  extraction, the filesystem extractor used by `dwarfsextract` uses a worker
+  pool for writing regular files. This pool has a job queue that by default
+  can grow unbounded. Each job, before being added to the queue, will already
+  trigger an asynchronous read of the file data. This is actually bounded
+  based on the size of the queued regular files, but *not* considering the
+  amount of memory used by the decompressed blocks in order to actually read
+  the queued file data. This usually isn't a problem, since the files are
+  added in "data order", but in combination with the bug described earlier
+  where sparse files starting with holes end up not actually being sorted,
+  this can cause requests for pretty much all blocks in the image to be
+  decompressed simultaneously. Even worse: if the decompressed blocks are
+  larger than the configured cache size, blocks that are still referenced
+  by eariler requests can be evicted from the cache, causing *multiple*
+  simultaneous decompression requests for the same block. So even though
+  the decompressed image *might* actually fit in memory, the actual memory
+  consumption can very easily reach tens of gigabytes. Limiting the queue
+  size is a workaround for this issue, but it's a good idea to bound the
+  queue size anyway. There are two real fixes: one is the fix for the sorting
+  issue described earlier, the other one is for the block cache to keep track
+  of blocks that are evicted, but still in use, and re-insert these blocks
+  into the cache rather than decompressing them again. The latter is a more
+  involved change, so it is not included in this release, and it's really
+  not necessary for the `dwarfsextract` use case with the former fix in place.
+
+- (fix) Correctly compute total hardlink size. The algorithm used to compute
+  the total hardlink size (i.e. the total size of all hardlinks beyond the
+  first one) was not correctly accounting for non-hardlinked duplicates. The
+  total hardlink size is currently really only used for progress reporting
+  in `dwarfsextract`. However, v0.15.0 introduced a strict check that would
+  abort the process if there was a mismatch between the total computed size
+  and the total written size if `--stdout-progress` was used. This strict
+  check would fail if the total hardlink size value was actually used, which
+  is only the case for extracting to formats that do *not* support hardlinks,
+  e.g. ZIP or 7z. A workaround would be to simply drop `--stdout-progress`,
+  or to make the strict check just report an error rather than aborting (this
+  is also done in this release). The real fix is to correctly compute the
+  total hardlink size, and *fix* a wrong value when re-writing an image and
+  using `--rebuild-metadata`.
+
+- (fix) Don't abort extraction in release builds when discovering a progress
+  mismatch with `--stdout-progress`. The mismatch is still reported as an
+  error, but the process will continue in a release build and abort in a
+  debug build.
+
+- (fix) Preserve preferred path separator when rebuilding metadata. When
+  rebuilding metadata, the preferred path separator should *never* be changed,
+  but it was erroneously *always* set to the platform default of the binary
+  used for the rebuild. So an image created on Windows with `\` as the
+  preferred path separator and later rebuilt on Linux would end up with `/`
+  as the preferred path separator (and vice versa). This would only cause
+  problems if the image contained symbolic links with target paths that used
+  a path separator. Those symbolic links would now be broken. A workaround
+  would be to rebuild the image on the same platform it was created on, with
+  a version of DwarFS that still contains the bug (i.e. v0.15.7). This is
+  now fixed and the preferred path separator is preserved when rebuilding
+  metadata.
+
+- (fix) Call `archive_write_finish_entry()` to ensure that warnings are
+  reported for *all* entries in `dwarfsextract`. Before this fix, all
+  warnings except for the last were silently ignored.
+
+- (fix) Handle sparse files when using readahead. The readahead implementation
+  did not handle hole chunks in sparse files and would actually crash in debug
+  builds. This has been fixed.
+
+- (fix) Default `max_eager_map_size` to 1 TiB on 64-bit architectures. This
+  defaulted to `unlimited` on 64-bit architectures before, which could cause
+  errors when attempting to map extremely large (sparse) files.
+
+- (build) Add several missing includes to avoid compilation errors on newer
+  compiler versions.
+
+## Version 0.15.7 - 2026-08-19
+
+- (fix) For fragments that are compressed with an algorithm that requires
+  a granularity greater than 1 byte, sparse files with holes could trigger
+  an error and cause the file to be empty in the output file system if the
+  hole boundaries were not aligned to the granularity. This can easily be
+  the case for 24-bit PCM audio files with long periods of silence, where
+  the source file system has punched holes into the file to save space.
+  The fix is to only treat holes specially if the compression algorithm
+  has a granularity of 1 byte. For other granularities, holes are simply
+  treated as "regular" runs of zeros. This is justifiable since PCM audio
+  files are unlikely to contain gigabytes worth of silence, and even then
+  this it would still be de-duplicated away by the segmenter. Fixes GitHub
+  issue #378.
+
+- (fix) When changing the block size of a DwarFS image, the inode size cache
+  update would only ever *add* new entries, but never remove inodes that no
+  longer had the minimum number of chunks to qualify for being cached. This
+  could eventually trigger the consistency check in `dwarfsck` and cause it
+  to fail. The fix is to remove any unqualifying inodes from the cache.
+
+## Version 0.15.6 - 2026-07-26
+
+- (fix) Canonicalizing the mount point path in 0.15.4 fixed a bug on Linux,
+  but introduced a new bug on Windows. With canonicalized paths, WinFsp does
+  no longer allow mounting a DwarFS image unless `MountUseMountmgrFromFSD`
+  is set to `1` in the registry. The fix is to only perform canonicalization
+  on non-Windows platforms. Fixes GitHub issue #375.
+
+- (fix) Ensure UTF-8 safe number formatting on Windows. DwarFS historically
+  uses `char` and UTF-8 for anything internally. That doesn't play nicely
+  when it comes to stream formatting, in particular numbers, on Windows. The
+  Linux world has workarounds for this in `std::numpunct`, but Windows does
+  not and will happily return characters that are invalid UTF-8, which will
+  eventually cause the `fmt` library to fall over. This change checks if the
+  current locale requires number formatting characters that would end up as
+  multi-byte UTF-8 sequences. If so, it will install a "safe" `std::numpunct`
+  facet as well as a custom `fmt::format_facet`. The former will simply turn
+  off fancy number formatting, while the latter will override formatting in
+  the `fmt` library and use UTF-8 strings instead of single byte characters.
+  This was discovered in the log output from GitHub issue #375.
+
+- (other) When logging a `fmt` exception, include the exception message if
+  possible.
+
+- (other) In `dwarfs`, log FUSE command line options after parsing.
+
+- (build) Work around a CMake 4.4 gtest JSON test parsing bug
+  (https://gitlab.kitware.com/cmake/cmake/-/work_items/27939)
+
 ## Version 0.15.5 - 2026-07-11
 
 - (fix) The static release binaries for v0.15.4 were built using a new build

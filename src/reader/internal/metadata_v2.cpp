@@ -54,6 +54,8 @@
 #include <range/v3/view/transform.hpp>
 
 #include <dwarfs/container/packed_int_vector.h>
+#include <dwarfs/container/small_vector.h>
+#include <dwarfs/device_number.h>
 #include <dwarfs/error.h>
 #include <dwarfs/file_range.h>
 #include <dwarfs/file_stat.h>
@@ -63,12 +65,12 @@
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/reader/getattr_options.h>
 #include <dwarfs/reader/metadata_options.h>
-#include <dwarfs/small_vector.h>
 #include <dwarfs/util.h>
 #include <dwarfs/vfs_stat.h>
 
 #include <dwarfs/internal/features.h>
 #include <dwarfs/internal/metadata_utils.h>
+#include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/internal/string_table.h>
 #include <dwarfs/internal/synchronized.h>
 #include <dwarfs/internal/unicode_case_folding.h>
@@ -115,38 +117,18 @@ deserialize_schema(std::span<uint8_t const> data) {
   return schema;
 }
 
-void check_schema(std::span<uint8_t const> data) {
-  auto schema = deserialize_schema(data);
-  if (!schema.layouts()->contains(*schema.rootLayout())) {
-    DWARFS_THROW(runtime_error, "invalid rootLayout in schema");
-  }
-  for (auto const& kvl : *schema.layouts()) {
-    auto const& layout = kvl.second;
-    if (std::cmp_greater_equal(kvl.first, schema.layouts()->size())) {
-      DWARFS_THROW(runtime_error, "invalid layout key in schema");
-    }
-    if (*layout.size() < 0) {
-      DWARFS_THROW(runtime_error, "negative size in schema");
-    }
-    if (*layout.bits() < 0) {
-      DWARFS_THROW(runtime_error, "negative bits in schema");
-    }
-    for (auto const& kvf : *layout.fields()) {
-      auto const& field = kvf.second;
-      if (!schema.layouts()->contains(*field.layoutId())) {
-        DWARFS_THROW(runtime_error, "invalid layoutId in field");
-      }
-    }
-  }
-}
-
 template <typename T>
-MappedFrozen<T>
-map_frozen(std::span<uint8_t const> schema, std::span<uint8_t const> data) {
+MappedFrozen<T> map_frozen(logger& lgr, std::span<uint8_t const> schema,
+                           std::span<uint8_t const> data) {
+  LOG_PROXY(debug_logger_policy, lgr);
   using namespace ::apache::thrift::frozen;
-  check_schema(schema);
   auto layout = std::make_unique<Layout<T>>();
   deserializeRootLayout(schema, *layout);
+  {
+    auto tv = LOG_TIMED_VERBOSE;
+    inspectFrozenData(*layout, data, {.checkAssociativeConsistency = true});
+    tv << "validated frozen data";
+  }
   MappedFrozen<T> ret(layout->view({data.data(), 0}));
   ret.hold(std::move(layout));
   return ret;
@@ -166,13 +148,43 @@ check_frozen(MappedFrozen<thrift::metadata::metadata> meta) {
   return meta;
 }
 
-global_metadata::Meta const&
-check_metadata_consistency(logger& lgr, global_metadata::Meta const& meta,
-                           bool force_consistency_check) {
+global_metadata::Meta const& check_metadata_consistency(
+    logger& lgr, global_metadata::Meta const& meta,
+    std::optional<std::span<std::optional<std::size_t> const>>
+        uncompressed_block_size,
+    bool force_consistency_check) {
   if (force_consistency_check) {
-    global_metadata::check_consistency(lgr, meta);
+    DWARFS_CHECK(uncompressed_block_size.has_value(),
+                 "consistency check requires uncompressed block size");
+    LOG_PROXY(debug_logger_policy, lgr);
+    auto tv = LOG_TIMED_VERBOSE;
+    global_metadata::check_consistency(lgr, meta, *uncompressed_block_size);
+    tv << "checked metadata consistency";
   }
   return meta; // NOLINT(bugprone-return-const-ref-from-parameter)
+}
+
+sparse_chunk_codec::hole_marker_mode
+get_hole_marker_mode(MappedFrozen<thrift::metadata::metadata> const& meta) {
+  using enum sparse_chunk_codec::hole_marker_mode;
+
+  if (auto const feat = meta.features()) {
+    feature_set features;
+    features.set(feat->thaw());
+    if (features.has(feature::sparsefiles_new_lhm)) {
+      return block_size_based;
+    }
+  }
+
+  return legacy_compat;
+}
+
+large_hole_size_view
+get_large_hole_sizes(MappedFrozen<thrift::metadata::metadata> const& meta) {
+  if (auto const sizes = meta.large_hole_size()) {
+    return large_hole_size_view::by_value(*sizes);
+  }
+  return {};
 }
 
 template <typename T>
@@ -342,6 +354,7 @@ class directories_dir_entry_range
 struct nlink_info {
   packed_int_vector<uint32_t> nlink_minus_one;
   std::optional<file_size_t> total_hardlink_size;
+  std::optional<file_size_t> total_allocated_hardlink_size;
 };
 
 template <typename Dest, typename Src>
@@ -361,8 +374,10 @@ class metadata_v2_data {
   metadata_v2_data(LoggerPolicy const&, logger& lgr,
                    std::span<uint8_t const> schema,
                    std::span<uint8_t const> data,
-                   metadata_options const& options, int inode_offset,
-                   bool force_consistency_check,
+                   metadata_options const& options,
+                   std::optional<std::span<std::optional<std::size_t> const>>
+                       uncompressed_block_size,
+                   int inode_offset, bool force_consistency_check,
                    std::shared_ptr<performance_monitor const> const& perfmon);
 
   size_t size() const { return data_.size(); }
@@ -423,6 +438,12 @@ class metadata_v2_data {
     return getattr_impl(LOG_PROXY_ARG_ iv, opts);
   }
 
+  template <typename LoggerPolicy>
+  duplication_info get_duplication_info(logger& lgr, inode_view const& iv,
+                                        std::error_code& ec) const;
+
+  device_number get_device(inode_view const& iv, std::error_code& ec) const;
+
   void access(inode_view const& iv, int mode, file_stat::uid_type uid,
               file_stat::gid_type gid, std::error_code& ec) const;
 
@@ -447,7 +468,7 @@ class metadata_v2_data {
   std::optional<std::string> get_block_category(size_t block_number) const {
     if (auto catnames = meta_.category_names()) {
       if (auto categories = meta_.block_categories()) {
-        return std::string(catnames.value()[categories.value()[block_number]]);
+        return std::string(catnames->at(categories->at(block_number)));
       }
     }
     return std::nullopt;
@@ -459,7 +480,7 @@ class metadata_v2_data {
       if (auto block_cat_meta = meta_.block_category_metadata()) {
         if (auto it = block_cat_meta->find(block_number);
             it != block_cat_meta->end()) {
-          return nlohmann::json::parse(meta_json.value()[it->second()]);
+          return nlohmann::json::parse(meta_json->at(it->second()));
         }
       }
     }
@@ -487,9 +508,11 @@ class metadata_v2_data {
   std::vector<file_stat::gid_type> get_all_gids() const;
 
   template <typename LoggerPolicy>
-  void check_consistency(LOG_PROXY_REF(LoggerPolicy)) const {
+  void check_consistency(LOG_PROXY_REF(LoggerPolicy),
+                         std::span<std::optional<std::size_t> const>
+                             uncompressed_block_size) const {
     // TODO: can we easily use LOG_PROXY here?
-    global_.check_consistency(LOG_GET_LOGGER);
+    global_.check_consistency(LOG_GET_LOGGER, uncompressed_block_size);
     check_inode_size_cache(LOG_PROXY_ARG);
   }
 
@@ -530,6 +553,8 @@ class metadata_v2_data {
     return find_inode_rank_offset(meta_, rank);
   }
 
+  file_stat::nlink_type hardlink_count(inode_view_impl const& ivr) const;
+
   thrift::metadata::metadata unpack_metadata() const;
 
   template <typename LoggerPolicy>
@@ -547,6 +572,9 @@ class metadata_v2_data {
 
   template <typename LoggerPolicy>
   packed_int_vector<uint32_t> unpack_shared_files(logger& lgr) const;
+
+  template <typename LoggerPolicy>
+  packed_int_vector<uint32_t> build_shared_start_positions(logger& lgr) const;
 
   void analyze_chunks(std::ostream& os) const;
 
@@ -627,12 +655,14 @@ class metadata_v2_data {
 
   // TODO: see if we really need to pass the extra dir_entry_view in
   //       addition to directory_view
-  void dump(std::ostream& os, std::string const& indent,
-            dir_entry_view const& entry, fsinfo_options const& opts,
-            std::function<void(std::string const&, uint32_t)> const& icb) const;
+  void
+  dump(std::ostream& os, std::string const& indent, dir_entry_view const& entry,
+       fsinfo_options const& opts, set_type<int>& seen,
+       std::function<void(std::string const&, uint32_t)> const& icb) const;
 
   void dump(std::ostream& os, std::string const& indent, directory_view dir,
             dir_entry_view const& entry, fsinfo_options const& opts,
+            set_type<int>& seen,
             std::function<void(std::string const&, uint32_t)> const& icb) const;
 
   inode_view_impl make_inode_view_impl(uint32_t inode) const {
@@ -684,7 +714,7 @@ class metadata_v2_data {
       ec.clear();
       uint32_t begin = chunk_table_lookup(index);
       uint32_t end = chunk_table_lookup(index + 1);
-      return {meta_, begin, end};
+      return {chunk_range_ctx_, begin, end};
     }
 
     ec = make_error_code(std::errc::invalid_argument);
@@ -698,36 +728,83 @@ class metadata_v2_data {
   std::string link_value(inode_view_impl const& iv,
                          readlink_mode mode = readlink_mode::raw) const;
 
-  std::optional<uint64_t> get_device_id(int inode) const {
-    if (auto devs = meta_.devices()) {
-      return (*devs)[inode - dev_inode_offset_];
+  device_number_layout get_device_number_layout() const {
+    if (auto const os = options_.source_os_hint) {
+      switch (*os) {
+      case fs_source_os::unknown:
+        break;
+      case fs_source_os::os_linux:
+        return device_number_layout::linux_dev_t;
+      case fs_source_os::os_windows:
+        return device_number_layout::unsupported;
+      case fs_source_os::os_macos:
+        return device_number_layout::macos_dev_t;
+      case fs_source_os::os_freebsd:
+        return device_number_layout::freebsd_dev_t;
+      }
     }
+
+    return device_number::native_layout();
+  }
+
+  std::optional<device_number>
+  get_device_id(int inode, std::error_code& ec) const {
+    if (dev_inode_offset_ <= inode && inode < other_inode_offset_) {
+      auto const index = inode - dev_inode_offset_;
+
+      if (auto devs = meta_.devices()) {
+        return device_number(devs->at(index));
+      }
+
+      if (auto devs = meta_.devices_v1()) {
+        return device_number(get_device_number_layout(), devs->at(index), ec);
+      }
+    }
+
     return std::nullopt;
   }
 
-  size_t total_file_entries() const {
-    return (dev_inode_offset_ - file_inode_offset_) +
-           (meta_.dir_entries()
-                ? meta_.dir_entries()->size() - meta_.inodes().size()
-                : 0);
+  std::optional<device_number> get_device_id(int inode) const {
+    std::error_code ec;
+    return get_device_id(inode, ec);
+  }
+
+  template <typename LoggerPolicy>
+  device_number
+  get_device_number(LOG_PROXY_REF_(LoggerPolicy) int inode) const {
+    std::error_code ec;
+
+    if (auto const dev = get_device_id(inode, ec); dev && !ec) {
+      return *dev;
+    }
+
+    LOG_WARN << "failed to get device number for inode " << inode << ": "
+             << ec.message();
+
+    return {};
   }
 
   std::vector<uint8_t> schema_;
   std::span<uint8_t const> data_;
   MappedFrozen<thrift::metadata::metadata> meta_;
-  time_resolution_handler timeres_handler_;
+  metadata_options const options_;
   global_metadata const global_;
+  sparse_chunk_codec const chunk_codec_;
+  chunk_range_context const chunk_range_ctx_{meta_, chunk_codec_};
+  time_resolution_handler timeres_handler_;
   dir_entry_view root_;
   int const inode_offset_;
   int const symlink_inode_offset_;
   int const file_inode_offset_;
   int const dev_inode_offset_;
+  int const other_inode_offset_;
   int const inode_count_;
   packed_int_vector<uint32_t> const chunk_table_;
   packed_int_vector<uint32_t> const shared_files_;
+  packed_int_vector<uint32_t> mutable shared_start_pos_;
+  std::once_flag mutable shared_start_pos_init_;
   int const unique_files_;
   std::optional<nlink_info> const nlinks_;
-  metadata_options const options_;
   string_table const symlinks_;
   std::vector<packed_int_vector<uint32_t>> const dir_icase_cache_;
   synchronized<lru_cache<
@@ -737,29 +814,42 @@ class metadata_v2_data {
   PERFMON_CLS_TIMER_DECL(find_path)
   PERFMON_CLS_TIMER_DECL(getattr)
   PERFMON_CLS_TIMER_DECL(getattr_opts)
+  PERFMON_CLS_TIMER_DECL(get_duplication_info)
+  PERFMON_CLS_TIMER_DECL(get_device)
+  PERFMON_CLS_TIMER_DECL(link_value)
   PERFMON_CLS_TIMER_DECL(readdir)
   PERFMON_CLS_TIMER_DECL(reg_file_size)
   PERFMON_CLS_TIMER_DECL(unpack_metadata)
 };
 
+// needed to ensure chunk_range_context validity
+static_assert(!std::is_move_constructible_v<metadata_v2_data>);
+
 template <typename LoggerPolicy>
 metadata_v2_data::metadata_v2_data(
     LoggerPolicy const&, logger& lgr, std::span<uint8_t const> schema,
     std::span<uint8_t const> data, metadata_options const& options,
+    std::optional<std::span<std::optional<std::size_t> const>>
+        uncompressed_block_size,
     int inode_offset, bool force_consistency_check,
     std::shared_ptr<performance_monitor const> const& perfmon [[maybe_unused]])
     : schema_{schema.begin(), schema.end()}
     , data_{data}
-    , meta_{check_frozen(map_frozen<thrift::metadata::metadata>(schema, data_))}
+    , meta_{check_frozen(
+          map_frozen<thrift::metadata::metadata>(lgr, schema, data_))}
+    , options_{options}
+    , global_{lgr, check_metadata_consistency(
+                       lgr, meta_, uncompressed_block_size,
+                       options.check_consistency || force_consistency_check)}
+    , chunk_codec_{meta_.block_size(), meta_.hole_block_index().toStdOptional(),
+                   get_hole_marker_mode(meta_), get_large_hole_sizes(meta_)}
     , timeres_handler_{meta_}
-    , global_{lgr, check_metadata_consistency(lgr, meta_,
-                                              options.check_consistency ||
-                                                  force_consistency_check)}
     , root_{dir_entry_view_impl::from_dir_entry_index_shared(0, global_)}
     , inode_offset_{inode_offset}
     , symlink_inode_offset_{find_inode_offset(inode_rank::INO_LNK)}
     , file_inode_offset_{find_inode_offset(inode_rank::INO_REG)}
     , dev_inode_offset_{find_inode_offset(inode_rank::INO_DEV)}
+    , other_inode_offset_{find_inode_offset(inode_rank::INO_OTH)}
     , inode_count_(meta_.dir_entries() ? meta_.inodes().size()
                                        : meta_.entry_table_v2_2().size())
     , chunk_table_{unpack_chunk_table<LoggerPolicy>(lgr)}
@@ -771,7 +861,6 @@ metadata_v2_data::metadata_v2_data(
                                : 0
                          : shared_files_.size()))
     , nlinks_{build_nlinks<LoggerPolicy>(lgr)}
-    , options_{options}
     , symlinks_{meta_.compact_symlinks()
                     ? string_table(lgr, "symlinks", *meta_.compact_symlinks())
                     : string_table(meta_.symlinks())}
@@ -783,6 +872,9 @@ metadata_v2_data::metadata_v2_data(
       PERFMON_CLS_TIMER_INIT(find_path)
       PERFMON_CLS_TIMER_INIT(getattr)
       PERFMON_CLS_TIMER_INIT(getattr_opts)
+      PERFMON_CLS_TIMER_INIT(get_duplication_info)
+      PERFMON_CLS_TIMER_INIT(get_device)
+      PERFMON_CLS_TIMER_INIT(link_value)
       PERFMON_CLS_TIMER_INIT(readdir)
       PERFMON_CLS_TIMER_INIT(reg_file_size)
       PERFMON_CLS_TIMER_INIT(unpack_metadata) // clang-format on
@@ -820,16 +912,24 @@ metadata_v2_data::metadata_v2_data(
     }
   }
 
-  if (auto devs = meta_.devices()) {
-    int other_offset = find_inode_offset(inode_rank::INO_OTH);
+  if (meta_.devices_v1() || meta_.devices()) {
+    if (meta_.devices_v1() && meta_.devices()) {
+      DWARFS_THROW(runtime_error, "metadata inconsistency: both devices_v1 and "
+                                  "devices are present");
+    }
 
-    if (static_cast<int>(devs->size()) != (other_offset - dev_inode_offset_)) {
+    auto const device_count =
+        meta_.devices() ? meta_.devices()->size() : meta_.devices_v1()->size();
+    int const other_offset = find_inode_offset(inode_rank::INO_OTH);
+    auto const expected_count = other_offset - dev_inode_offset_;
+
+    if (std::cmp_not_equal(device_count, expected_count)) {
       DWARFS_THROW(
           runtime_error,
           fmt::format("metadata inconsistency: number of devices ({}) does "
                       "not match other/device index delta ({} - {} = {})",
-                      devs->size(), other_offset, dev_inode_offset_,
-                      other_offset - dev_inode_offset_));
+                      device_count, other_offset, dev_inode_offset_,
+                      expected_count));
     }
   }
 
@@ -987,7 +1087,8 @@ metadata_v2_data::build_dir_icase_cache(logger& lgr) const {
       });
 
       // Check and report any collisions in the directory
-      phmap::flat_hash_map<std::string_view, small_vector<uint32_t, 1>>
+      phmap::flat_hash_map<std::string_view,
+                           container::small_vector<uint32_t, 1>>
           collisions;
       collisions.reserve(range.size());
       for (size_t i = 0; i < names.size(); ++i) {
@@ -1039,89 +1140,117 @@ template <typename LoggerPolicy>
 std::optional<nlink_info> metadata_v2_data::build_nlinks(logger& lgr) const {
   std::optional<nlink_info> packed_nlinks;
 
-  if (meta_.options().has_value() && meta_.options()->inodes_have_nlink()) {
+  bool const inodes_have_nlink =
+      meta_.options().has_value() && meta_.options()->inodes_have_nlink();
+
+  bool const must_build_allocated_hardlink_size = [&] {
+    if (!has_sparse_files()) {
+      return false;
+    }
+    if (!meta_.total_hardlink_size().has_value()) {
+      return false;
+    }
+    return !meta_.total_allocated_hardlink_size().has_value();
+  }();
+
+  if (inodes_have_nlink && !must_build_allocated_hardlink_size) {
     // Inode nlink values are stored directly in the inode table
     return packed_nlinks;
   }
 
-  if (dev_inode_offset_ > file_inode_offset_) {
-    LOG_PROXY(LoggerPolicy, lgr);
-    auto td = LOG_TIMED_DEBUG;
+  LOG_PROXY(LoggerPolicy, lgr);
+  auto td = LOG_TIMED_DEBUG;
 
-    std::vector<uint32_t> nlinks(dev_inode_offset_ - file_inode_offset_);
-    size_t total_links{0};
+  std::vector<uint32_t> nlinks(meta_.inodes().size());
+  size_t total_reg_file_hardlinks{0};
+  size_t total_hardlinks{0};
 
-    auto add_link = [&](int index) {
-      if (index >= 0 && std::cmp_less(index, nlinks.size())) {
-        if (++nlinks[index] > 1) {
-          ++total_links;
-        }
-      }
-    };
-
-    if (auto de = meta_.dir_entries()) {
-      for (auto e : *de) {
-        add_link(static_cast<int>(e.inode_num()) - file_inode_offset_);
-      }
-    } else {
-      // NOTE: Technically, this isn't correct. In the 2.2 format and earlier,
-      //       shared files would be represented as hardlinks, so there was no
-      //       way to distinguish "real" hardlinks from shared files. However,
-      //       we can't really fix this on the fly as it would require all
-      //       inodes to be reassigned. This can be done explicitly by
-      //       rebuilding the metadata.
-      for (auto e : meta_.inodes()) {
-        add_link(static_cast<int>(e.inode_v2_2()) - file_inode_offset_);
+  auto add_link = [&](auto const inode) {
+    assert(inode < nlinks.size());
+    if (++nlinks[inode] > 1) {
+      ++total_hardlinks;
+      if (std::cmp_greater_equal(inode, file_inode_offset_) &&
+          std::cmp_less(inode, dev_inode_offset_)) {
+        ++total_reg_file_hardlinks;
       }
     }
+  };
 
-    LOG_DEBUG << "found " << total_links << " hardlinks in " << nlinks.size()
-              << " files";
+  if (auto de = meta_.dir_entries()) {
+    for (auto e : *de) {
+      add_link(e.inode_num());
+    }
+  } else {
+    // NOTE: Technically, this isn't correct. In the 2.2 format and earlier,
+    //       shared files would be represented as hardlinks, so there was no
+    //       way to distinguish "real" hardlinks from shared files. However,
+    //       we can't really fix this on the fly as it would require all
+    //       inodes to be reassigned. This can be done explicitly by
+    //       rebuilding the metadata.
+    for (auto e : meta_.inodes()) {
+      add_link(e.inode_v2_2());
+    }
+  }
 
-    packed_nlinks.emplace();
-    auto& nlm1 = packed_nlinks->nlink_minus_one;
+  LOG_DEBUG << "found " << total_hardlinks << " hardlinks ("
+            << total_reg_file_hardlinks << " for regular files) in "
+            << nlinks.size() << " inodes";
 
-    if (total_links > 0) {
-      {
-        auto tt = LOG_TIMED_TRACE;
+  packed_nlinks.emplace();
+  auto& nlm1 = packed_nlinks->nlink_minus_one;
 
-        uint32_t max = *std::ranges::max_element(nlinks);
-        nlm1.reset(std::bit_width(max - 1), nlinks.size());
+  if (total_hardlinks > 0) {
+    {
+      auto tt = LOG_TIMED_TRACE;
 
-        for (size_t i = 0; i < nlinks.size(); ++i) {
-          nlm1.set(i, nlinks[i] - 1);
+      uint32_t max = *std::ranges::max_element(nlinks);
+      nlm1.reset(std::bit_width(max - 1), nlinks.size());
+
+      for (size_t i = 0; i < nlinks.size(); ++i) {
+        nlm1.set(i, nlinks[i] - 1);
+      }
+
+      tt << "packed hardlink table from "
+         << size_with_unit(sizeof(nlinks.front()) * nlinks.size()) << " to "
+         << size_with_unit(nlm1.size_in_bytes());
+    }
+
+    if (total_reg_file_hardlinks > 0 &&
+        (!meta_.total_hardlink_size().has_value() ||
+         must_build_allocated_hardlink_size)) {
+      // This is an old (v2.2) filesystem (pre-0.5.0) that doesn't yet have
+      // the total hardlink size stored; we need to calculate it now.
+
+      auto tt = LOG_TIMED_TRACE;
+
+      file_size_t total_size{0};
+      file_size_t total_allocated_size{0};
+
+      for (int ino = file_inode_offset_; ino < dev_inode_offset_; ++ino) {
+        if (auto const num = nlinks[ino]; num > 1) {
+          auto const iv = make_inode_view_impl(ino);
+          auto const sz = reg_file_size_impl_noperfmon(iv, true, [](int) {});
+          total_size += sz.size * (num - 1);
+          total_allocated_size += sz.allocated_size * (num - 1);
         }
-
-        tt << "packed hardlink table from "
-           << size_with_unit(sizeof(nlinks.front()) * nlinks.size()) << " to "
-           << size_with_unit(nlm1.size_in_bytes());
       }
 
       if (!meta_.total_hardlink_size().has_value()) {
-        // This is an old (v2.2) filesystem (pre-0.5.0) that doesn't yet have
-        // the total hardlink size stored; we need to calculate it now.
-
-        auto tt = LOG_TIMED_TRACE;
-
-        file_size_t total_size{0};
-
-        for (int ino = file_inode_offset_; ino < dev_inode_offset_; ++ino) {
-          if (auto const num = nlinks[ino - file_inode_offset_]; num > 1) {
-            auto const iv = make_inode_view_impl(ino);
-            auto const sz = reg_file_size_impl_noperfmon(iv, true, [](int) {});
-            total_size += sz.size * (num - 1);
-          }
-        }
-
         packed_nlinks->total_hardlink_size.emplace(total_size);
-
-        tt << "calculated total hardlink size as " << total_size << " bytes";
       }
-    }
 
-    td << "built hardlink table (" << nlm1.size() << " entries, "
-       << size_with_unit(nlm1.size_in_bytes()) << ")";
+      if (must_build_allocated_hardlink_size) {
+        packed_nlinks->total_allocated_hardlink_size.emplace(
+            total_allocated_size);
+      }
+
+      tt << "calculated total hardlink size as " << total_size << " bytes ("
+         << total_allocated_size << " bytes allocated)";
+    }
   }
+
+  td << "built hardlink table (" << nlm1.size() << " entries, "
+     << size_with_unit(nlm1.size_in_bytes()) << ")";
 
   return packed_nlinks;
 }
@@ -1180,6 +1309,89 @@ metadata_v2_data::unpack_shared_files(logger& lgr) const {
   }
 
   return unpacked;
+}
+
+template <typename LoggerPolicy>
+packed_int_vector<uint32_t>
+metadata_v2_data::build_shared_start_positions(logger& lgr) const {
+  packed_int_vector<uint32_t> startpos;
+
+  if (auto opts = meta_.options()) {
+    if (auto sfp = meta_.shared_files_table(); sfp and !sfp->empty()) {
+      LOG_PROXY(LoggerPolicy, lgr);
+      auto td = LOG_TIMED_DEBUG;
+
+      auto get_nlink_minus_one = [&](size_t index) -> uint32_t {
+        if (!nlinks_.has_value()) {
+          return meta_.inodes()
+              .at(file_inode_offset_ + unique_files_ + index)
+              .nlink_minus_one();
+        }
+        if (auto const& nlm1 = nlinks_->nlink_minus_one; !nlm1.empty()) {
+          return nlm1.at(file_inode_offset_ + unique_files_ + index);
+        }
+        return 0;
+      };
+
+      bool const is_packed = opts->packed_shared_files_table();
+      size_t const shared_files_count =
+          is_packed ? shared_files_.size() : sfp->size();
+      size_t const shared_content_count =
+          is_packed ? sfp->size() : sfp->back() + 1;
+      size_t const shared_hardlink_count = [&] {
+        size_t count = 0;
+        for (size_t i = 0; i < shared_files_count; ++i) {
+          count += get_nlink_minus_one(i);
+        }
+        return count;
+      }();
+
+      startpos.reset(
+          std::bit_width(shared_files_count + shared_hardlink_count));
+      startpos.reserve(shared_content_count + 1);
+
+      startpos.push_back(0);
+
+      if (is_packed) {
+        size_t last = 0;
+        size_t hardlinks = 0;
+        for (auto const& c : *sfp) {
+          for (size_t i = 0; i < c + 2; ++i) {
+            hardlinks += get_nlink_minus_one(last + i);
+          }
+          startpos.push_back(last + c + 2 + hardlinks);
+          last += c + 2;
+        }
+        assert(hardlinks == shared_hardlink_count);
+      } else {
+        size_t hardlinks = get_nlink_minus_one(0);
+        for (std::size_t i = 1; i < sfp->size(); ++i) {
+          if (sfp->at(i) != sfp->at(i - 1)) {
+            startpos.push_back(i + hardlinks);
+          }
+          hardlinks += get_nlink_minus_one(i);
+        }
+        assert(hardlinks == shared_hardlink_count);
+        startpos.push_back(sfp->size() + hardlinks);
+      }
+
+      DWARFS_CHECK(
+          startpos.size() == shared_content_count + 1,
+          fmt::format("unexpected shared file start position count: {} != {}",
+                      startpos.size(), shared_content_count + 1));
+      DWARFS_CHECK(
+          startpos.back() == shared_files_count + shared_hardlink_count,
+          fmt::format(
+              "unexpected last shared file start position value: {} != {} + {}",
+              startpos.back().load(), shared_files_count,
+              shared_hardlink_count));
+
+      td << "built shared file start position table with " << startpos.size()
+         << " entries (" << size_with_unit(startpos.size_in_bytes()) << ")";
+    }
+  }
+
+  return startpos;
 }
 
 void metadata_v2_data::analyze_chunks(std::ostream& os) const {
@@ -1243,6 +1455,8 @@ void metadata_v2_data::analyze_chunks(std::ostream& os) const {
 
 std::string metadata_v2_data::link_value(inode_view_impl const& iv,
                                          readlink_mode mode) const {
+  PERFMON_CLS_SCOPED_SECTION(link_value)
+
   std::string rv =
       symlinks_[meta_.symlink_table()[iv.inode_num() - symlink_inode_offset_]];
 
@@ -1292,6 +1506,18 @@ void metadata_v2_data::statvfs(vfs_stat* stbuf) const {
 
   stbuf->total_allocated_fs_size =
       meta_.total_allocated_fs_size().value_or(stbuf->total_fs_size);
+
+  if (auto const thls = meta_.total_allocated_hardlink_size();
+      thls.has_value()) {
+    stbuf->total_allocated_hardlink_size = *thls;
+  } else if (nlinks_.has_value()) {
+    stbuf->total_allocated_hardlink_size =
+        nlinks_->total_allocated_hardlink_size.value_or(0);
+  } else {
+    stbuf->total_allocated_hardlink_size = stbuf->total_hardlink_size;
+  }
+
+  stbuf->unique_content_count = meta_.chunk_table().size() - 1;
 }
 
 file_off_t
@@ -1338,10 +1564,12 @@ int metadata_v2_data::file_inode_to_chunk_index(int inode) const {
     inode -= unique_files_;
 
     if (!shared_files_.empty()) {
+      // TODO: shouldn't this be an assertion?
       if (std::cmp_less(inode, shared_files_.size())) {
         inode = shared_files_[inode] + unique_files_;
       }
     } else if (auto sfp = meta_.shared_files_table()) {
+      // TODO: shouldn't this be an assertion?
       if (std::cmp_less(inode, sfp->size())) {
         inode = (*sfp)[inode] + unique_files_;
       }
@@ -1373,7 +1601,6 @@ metadata_v2_data::reg_file_size_impl_noperfmon(inode_view_impl const& iv,
   DWARFS_CHECK(!ec,
                fmt::format("get_chunk_range({}): {}", inode, ec.message()));
 
-  file_size_result result;
   bool const enable_sparse = options_.enable_sparse_files;
 
   if (use_cache) {
@@ -1382,6 +1609,7 @@ metadata_v2_data::reg_file_size_impl_noperfmon(inode_view_impl const& iv,
         trace(index);
 
         if (auto const size = cache->size_lookup().getOptional(index)) {
+          file_size_result result;
           result.size = *size;
           result.allocated_size =
               enable_sparse
@@ -1396,15 +1624,13 @@ metadata_v2_data::reg_file_size_impl_noperfmon(inode_view_impl const& iv,
 
   // This is the expensive part for highly fragmented inodes
 
+  sparse_chunk_size_accumulator sizes{/*holes_are_allocated=*/!enable_sparse};
   for (auto const& chk : cr) {
-    auto const chunk_size = chk.size();
-    if (!enable_sparse || chk.is_data()) {
-      result.allocated_size += chunk_size;
-    }
-    result.size += chunk_size;
+    sizes.add(chk);
   }
 
-  return result;
+  return {static_cast<file_size_t>(sizes.size()),
+          static_cast<file_size_t>(sizes.allocated_size())};
 }
 
 void metadata_v2_data::serialize_as_json(std::ostream& os, bool terse) const {
@@ -1464,12 +1690,12 @@ nlohmann::json metadata_v2_data::as_json(dir_entry_view const& entry) const {
 
   case posix_file_type::block:
     obj["type"] = "blockdev";
-    obj["device_id"] = get_device_id(inode).value_or(-1);
+    obj["device_id"] = get_device_id(inode).value().to_string();
     break;
 
   case posix_file_type::character:
     obj["type"] = "chardev";
-    obj["device_id"] = get_device_id(inode).value_or(-1);
+    obj["device_id"] = get_device_id(inode).value().to_string();
     break;
 
   case posix_file_type::fifo:
@@ -1593,6 +1819,8 @@ metadata_v2_data::info_as_json(fsinfo_options const& opts,
 
     if (auto dev = meta_.devices()) {
       meta["devices"] = dev->size();
+    } else if (auto dev = meta_.devices_v1()) {
+      meta["devices"] = dev->size();
     }
 
     if (auto de = meta_.dir_entries()) {
@@ -1660,6 +1888,7 @@ metadata_v2_data::info_as_json(fsinfo_options const& opts,
 void metadata_v2_data::dump(
     std::ostream& os, std::string const& indent, directory_view dir,
     dir_entry_view const& entry, fsinfo_options const& opts,
+    set_type<int>& seen,
     std::function<void(std::string const&, uint32_t)> const& icb) const {
   auto range = dir.entry_range();
 
@@ -1668,7 +1897,7 @@ void metadata_v2_data::dump(
 
   for (auto i : range) {
     dump(os, indent, make_dir_entry_view(i, entry.raw().self_index()), opts,
-         icb);
+         seen, icb);
   }
 }
 
@@ -1823,6 +2052,8 @@ void metadata_v2_data::dump(
     os << "symlinks: " << meta_.symlinks().size() << "\n";
     if (auto dev = meta_.devices()) {
       os << "devices: " << dev->size() << "\n";
+    } else if (auto dev = meta_.devices_v1()) {
+      os << "devices: " << dev->size() << "\n";
     }
     if (auto de = meta_.dir_entries()) {
       os << "dir_entries: " << de->size() << "\n";
@@ -1836,6 +2067,15 @@ void metadata_v2_data::dump(
       }
       os << "unique files: " << unique_files_ << "\n";
     }
+    if (auto tafs = meta_.total_allocated_fs_size()) {
+      os << "total_allocated_fs_size: " << size_with_unit(*tafs) << "\n";
+    }
+    if (auto ths = meta_.total_hardlink_size()) {
+      os << "total_hardlink_size: " << size_with_unit(*ths) << "\n";
+    }
+    if (auto tahs = meta_.total_allocated_hardlink_size()) {
+      os << "total_allocated_hardlink_size: " << size_with_unit(*tahs) << "\n";
+    }
     analyze_chunks(os);
   }
 
@@ -1846,13 +2086,14 @@ void metadata_v2_data::dump(
   }
 
   if (opts.features.has(fsinfo_feature::directory_tree)) {
-    dump(os, "", root_, opts, icb);
+    set_type<int> seen;
+    dump(os, "", root_, opts, seen, icb);
   }
 }
 
 void metadata_v2_data::dump(
     std::ostream& os, std::string const& indent, dir_entry_view const& entry,
-    fsinfo_options const& opts,
+    fsinfo_options const& opts, set_type<int>& seen,
     std::function<void(std::string const&, uint32_t)> const& icb) const {
   auto iv = entry.inode();
   auto mode = iv.mode();
@@ -1878,7 +2119,10 @@ void metadata_v2_data::dump(
   } break;
 
   case posix_file_type::directory:
-    dump(os, indent + "  ", make_directory_view(iv), entry, opts, icb);
+    if (!seen.emplace(inode).second) {
+      DWARFS_THROW(runtime_error, "cycle detected during directory walk");
+    }
+    dump(os, indent + "  ", make_directory_view(iv), entry, opts, seen, icb);
     break;
 
   case posix_file_type::symlink:
@@ -1886,11 +2130,11 @@ void metadata_v2_data::dump(
     break;
 
   case posix_file_type::block:
-    os << " (block device: " << get_device_id(inode).value_or(-1) << ")\n";
+    os << " (block device: " << get_device_id(inode).value() << ")\n";
     break;
 
   case posix_file_type::character:
-    os << " (char device: " << get_device_id(inode).value_or(-1) << ")\n";
+    os << " (char device: " << get_device_id(inode).value() << ")\n";
     break;
 
   case posix_file_type::fifo:
@@ -1938,25 +2182,28 @@ template <typename LoggerPolicy, typename T>
 void metadata_v2_data::walk(LOG_PROXY_REF_(LoggerPolicy) uint32_t self_index,
                             uint32_t parent_index, set_type<int>& seen,
                             T const& func) const {
-  func(self_index, parent_index);
-
   auto entry = make_dir_entry_view_impl(self_index, parent_index);
   auto iv = entry.inode();
 
-  if (iv.is_directory()) {
-    auto inode = iv.inode_num();
+  if (!iv.is_directory()) {
+    func(self_index, parent_index);
+    return;
+  }
 
-    if (!seen.emplace(inode).second) {
-      DWARFS_THROW(runtime_error, "cycle detected during directory walk");
-    }
+  auto inode = iv.inode_num();
 
-    auto dir = make_directory_view(inode);
+  if (!seen.emplace(inode).second) {
+    DWARFS_THROW(
+        runtime_error,
+        "cycle detected during directory walk or duplicate directory inode");
+  }
 
-    for (auto cur_index : dir.entry_range()) {
-      walk(LOG_PROXY_ARG_ cur_index, self_index, seen, func);
-    }
+  func(self_index, parent_index);
 
-    seen.erase(inode);
+  auto dir = make_directory_view(inode);
+
+  for (auto cur_index : dir.entry_range()) {
+    walk(LOG_PROXY_ARG_ cur_index, self_index, seen, func);
   }
 }
 
@@ -1972,26 +2219,28 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
       // 1. collect and partition non-files / files
       entries.resize(dep->size());
 
-      auto const num_files = total_file_entries();
-      auto mid = entries.end() - num_files;
-
       // we use this first to build a mapping from self_index to inode number
       std::vector<uint32_t> first_chunk_block(dep->size());
+      auto mid = entries.begin();
 
       {
         auto td = LOG_TIMED_DEBUG;
 
         size_t other_ix = 0;
-        size_t file_ix = entries.size() - num_files;
+        size_t file_ix = entries.size();
 
         walk_tree(LOG_PROXY_ARG_[&, de = *dep, beg = file_inode_offset_,
                                  end = dev_inode_offset_](
             uint32_t self_index, uint32_t parent_index) {
+          if (self_index >= de.size() || other_ix >= file_ix) {
+            DWARFS_THROW(runtime_error,
+                         "invalid directory traversal: too many entries");
+          }
           int ino = de[self_index].inode_num();
           size_t index;
 
           if (beg <= ino && ino < end) {
-            index = file_ix++;
+            index = --file_ix;
             first_chunk_block[self_index] = ino;
           } else {
             index = other_ix++;
@@ -2000,12 +2249,13 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
           entries[index] = {self_index, parent_index};
         });
 
-        DWARFS_CHECK(file_ix == entries.size(),
-                     fmt::format("unexpected file index: {} != {}", file_ix,
-                                 entries.size()));
-        DWARFS_CHECK(other_ix == entries.size() - num_files,
-                     fmt::format("unexpected other index: {} != {}", other_ix,
-                                 entries.size() - num_files));
+        if (file_ix != other_ix) {
+          DWARFS_THROW(runtime_error,
+                       fmt::format("unexpected file/other index: {} != {}",
+                                   file_ix, other_ix));
+        }
+
+        mid += file_ix;
 
         td << "collected " << entries.size() << " entries ("
            << std::distance(entries.begin(), mid) << " non-files and "
@@ -2019,12 +2269,22 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
         auto td = LOG_TIMED_DEBUG;
 
         for (auto& fcb : first_chunk_block) {
-          int ino = fcb;
+          int const ino = fcb;
+
+          fcb = 0;
+
           if (ino >= file_inode_offset_) {
-            ino = file_inode_to_chunk_index(ino);
-            if (auto beg = chunk_table_lookup(ino);
-                beg != chunk_table_lookup(ino + 1)) {
-              fcb = meta_.chunks()[beg].block();
+            std::error_code ec;
+            auto cr = get_chunk_range(ino, ec);
+
+            DWARFS_CHECK(
+                !ec, fmt::format("get_chunk_range({}): {}", ino, ec.message()));
+
+            for (auto const& chunk : cr) {
+              if (chunk.is_data()) {
+                fcb = chunk.block();
+                break;
+              }
             }
           }
         }
@@ -2153,6 +2413,21 @@ metadata_v2_data::find_impl(directory_view dir, auto const& range,
   return std::nullopt;
 }
 
+file_stat::nlink_type
+metadata_v2_data::hardlink_count(inode_view_impl const& ivr) const {
+  if (!nlinks_.has_value()) {
+    // nlink values are stored directly in the inode metadata
+    return ivr.nlink_minus_one() + 1;
+  }
+
+  if (auto const& nlm1 = nlinks_->nlink_minus_one; !nlm1.empty()) {
+    // nlink values are stored in a separate table
+    return DWARFS_NOTHROW(nlm1.at(ivr.inode_num())) + 1;
+  }
+
+  return 1;
+}
+
 template <typename LoggerPolicy>
 file_stat metadata_v2_data::getattr_impl(LOG_PROXY_REF_(LoggerPolicy)
                                              inode_view const& iv,
@@ -2189,21 +2464,9 @@ file_stat metadata_v2_data::getattr_impl(LOG_PROXY_REF_(LoggerPolicy)
 
   timeres_handler_.fill_stat_timevals(stbuf, ivr);
 
-  if (stbuf.is_regular_file()) {
-    if (!nlinks_.has_value()) {
-      // nlink values are stored directly in the inode metadata
-      stbuf.set_nlink(ivr.nlink_minus_one() + 1);
-    } else if (auto const& nlm1 = nlinks_->nlink_minus_one; !nlm1.empty()) {
-      // nlink values are stored in a separate table
-      stbuf.set_nlink(DWARFS_NOTHROW(nlm1.at(inode - file_inode_offset_)) + 1);
-    } else {
-      stbuf.set_nlink(1);
-    }
-  } else {
-    stbuf.set_nlink(1);
-  }
-
-  stbuf.set_rdev(stbuf.is_device() ? get_device_id(inode).value() : 0);
+  stbuf.set_nlink(hardlink_count(ivr));
+  stbuf.set_rdev(stbuf.is_device() ? get_device_number(LOG_PROXY_ARG_ inode)
+                                   : device_number{});
 
   return stbuf;
 }
@@ -2237,6 +2500,52 @@ metadata_v2_data::readdir(directory_view dir, size_t offset) const {
   return std::nullopt;
 }
 
+template <typename LoggerPolicy>
+duplication_info
+metadata_v2_data::get_duplication_info(logger& lgr, inode_view const& iv,
+                                       std::error_code& ec) const {
+  PERFMON_CLS_SCOPED_SECTION(get_duplication_info)
+
+  duplication_info info;
+
+  if (iv.is_regular_file()) {
+    ec.clear();
+    auto const content_id = file_inode_to_chunk_index(iv.inode_num());
+    info.unique_content_id = content_id;
+    if (content_id < unique_files_) {
+      info.duplication_count = hardlink_count(iv.raw());
+    } else {
+      std::call_once(shared_start_pos_init_, [this, &lgr] {
+        shared_start_pos_ = build_shared_start_positions<LoggerPolicy>(lgr);
+      });
+      auto const shared_index = content_id - unique_files_;
+      info.duplication_count = shared_start_pos_.at(shared_index + 1) -
+                               shared_start_pos_.at(shared_index);
+    }
+  } else {
+    ec = std::make_error_code(std::errc::invalid_argument);
+  }
+
+  return info;
+}
+
+device_number
+metadata_v2_data::get_device(inode_view const& iv, std::error_code& ec) const {
+  PERFMON_CLS_SCOPED_SECTION(get_device)
+
+  auto dev = get_device_id(iv.inode_num(), ec);
+
+  if (dev) {
+    return *dev;
+  }
+
+  if (!ec) {
+    ec = std::make_error_code(std::errc::invalid_argument);
+  }
+
+  return device_number{};
+}
+
 void metadata_v2_data::access(inode_view const& iv, int mode,
                               file_stat::uid_type uid, file_stat::gid_type gid,
                               std::error_code& ec) const {
@@ -2248,7 +2557,7 @@ void metadata_v2_data::access(inode_view const& iv, int mode,
 
   int access_mode = 0;
 
-  auto set_xok = [&access_mode]() {
+  auto set_xok = [&access_mode] {
 #ifdef _WIN32
     access_mode |= 1; // Windows has no notion of X_OK
 #else
@@ -2392,20 +2701,20 @@ class metadata_ final : public metadata_v2::impl {
  public:
   metadata_(logger& lgr, std::span<uint8_t const> schema,
             std::span<uint8_t const> data, metadata_options const& options,
+            std::optional<std::span<std::optional<std::size_t> const>>
+                uncompressed_block_size,
             int inode_offset, bool force_consistency_check,
             std::shared_ptr<performance_monitor const> const& perfmon)
       : LOG_PROXY_INIT(lgr)
-      , data_{LoggerPolicy{},
-              lgr,
-              schema,
-              data,
-              options,
-              inode_offset,
-              force_consistency_check,
+      , data_{LoggerPolicy{}, lgr,
+              schema,         data,
+              options,        uncompressed_block_size,
+              inode_offset,   force_consistency_check,
               perfmon} {}
 
-  void check_consistency() const override {
-    data_.check_consistency(LOG_PROXY_ARG);
+  void check_consistency(std::span<std::optional<std::size_t> const>
+                             uncompressed_block_size) const override {
+    data_.check_consistency(LOG_PROXY_ARG, uncompressed_block_size);
   }
 
   size_t size() const override { return data_.size(); }
@@ -2448,6 +2757,15 @@ class metadata_ final : public metadata_v2::impl {
   file_stat getattr(inode_view iv, getattr_options const& opts,
                     std::error_code& /*ec*/) const override {
     return data_.getattr(LOG_PROXY_ARG_ iv, opts);
+  }
+
+  duplication_info
+  get_duplication_info(inode_view iv, std::error_code& ec) const override {
+    return data_.get_duplication_info<LoggerPolicy>(LOG_GET_LOGGER, iv, ec);
+  }
+
+  device_number get_device(inode_view iv, std::error_code& ec) const override {
+    return data_.get_device(iv, ec);
   }
 
   std::optional<directory_view> opendir(inode_view iv) const override {
@@ -2591,12 +2909,14 @@ metadata_v2_utils::thaw_fs_options() const {
 
 metadata_v2::metadata_v2(
     logger& lgr, std::span<uint8_t const> schema, std::span<uint8_t const> data,
-    metadata_options const& options, int inode_offset,
-    bool force_consistency_check,
+    metadata_options const& options,
+    std::optional<std::span<std::optional<std::size_t> const>>
+        uncompressed_block_size,
+    int inode_offset, bool force_consistency_check,
     std::shared_ptr<performance_monitor const> const& perfmon)
     : impl_(make_unique_logging_object<metadata_v2::impl, metadata_,
-                                       logger_policies>(
-          lgr, schema, data, options, inode_offset, force_consistency_check,
-          perfmon)) {}
+                                       default_logger_policy>(
+          lgr, schema, data, options, uncompressed_block_size, inode_offset,
+          force_consistency_check, perfmon)) {}
 
 } // namespace dwarfs::reader::internal

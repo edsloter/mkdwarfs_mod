@@ -151,8 +151,6 @@ class inode_reader_ final : public inode_reader_v2::impl {
   std::vector<std::future<block_range>>
   readv(uint32_t inode, size_t size, file_off_t offset, size_t maxiov,
         chunk_range chunks, std::error_code& ec) const override;
-  void dump(std::ostream& os, std::string const& indent,
-            chunk_range chunks) const override;
   void set_num_workers(size_t num) override { cache_.set_num_workers(num); }
   void set_cache_tidy_config(cache_tidy_config const& cfg) override {
     cache_.set_tidy_config(cfg);
@@ -190,10 +188,10 @@ class inode_reader_ final : public inode_reader_v2::impl {
                     size_t size, file_off_t it_offset) const;
 
   readonly_memory_mapping const& get_hole_data() const {
-    std::call_once(hole_data_init_flag_, [this]() {
+    std::call_once(hole_data_init_flag_, [this] {
       hole_data_ = os_.map_empty_readonly(opts_.hole_data_size);
-      if (!hole_data_) {
-        LOG_ERROR << "failed to allocate zero block: "
+      if (!hole_data_ || hole_data_.size() == 0) {
+        LOG_FATAL << "failed to allocate zero block: "
                   << exception_str(std::current_exception());
       }
     });
@@ -219,21 +217,6 @@ class inode_reader_ final : public inode_reader_v2::impl {
 };
 
 template <typename LoggerPolicy>
-void inode_reader_<LoggerPolicy>::dump(std::ostream& os,
-                                       std::string const& indent,
-                                       chunk_range chunks) const {
-  for (auto const& [index, chunk] : ranges::views::enumerate(chunks)) {
-    if (chunk.is_data()) {
-      os << indent << "  [" << index << "] -> DATA (block=" << chunk.block()
-         << ", offset=" << chunk.offset() << ", size=" << chunk.size() << ")\n";
-    } else {
-      os << indent << "  [" << index << "] -> HOLE (size=" << chunk.size()
-         << ")\n";
-    }
-  }
-}
-
-template <typename LoggerPolicy>
 void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
                                                chunk_range::iterator it,
                                                chunk_range::iterator const& end,
@@ -244,8 +227,15 @@ void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
             << "/" << it_offset;
 
   file_off_t readahead_pos{0};
-  file_off_t const current_offset = read_offset + size;
-  file_off_t const readahead_until = current_offset + opts_.readahead;
+  auto const max_offset = std::numeric_limits<file_off_t>::max();
+  file_off_t const current_offset =
+      std::cmp_greater(size, max_offset - read_offset)
+          ? max_offset
+          : read_offset + static_cast<file_off_t>(size);
+  file_off_t const readahead_until =
+      std::cmp_greater(opts_.readahead, max_offset - current_offset)
+          ? max_offset
+          : current_offset + static_cast<file_off_t>(opts_.readahead);
 
   {
     std::lock_guard lock(readahead_cache_mutex_);
@@ -264,11 +254,17 @@ void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
   }
 
   while (it != end) {
-    if (it_offset + it->size() >= readahead_pos) {
-      cache_.get(it->block(), it->offset(), it->size());
+    auto const chk = *it;
+
+    if (chk.size() <= 0 || chk.size() > max_offset - it_offset) {
+      break;
     }
 
-    it_offset += it->size();
+    if (chk.is_data() && it_offset + chk.size() >= readahead_pos) {
+      cache_.get(chk.block(), chk.offset(), chk.size());
+    }
+
+    it_offset += chk.size();
 
     if (it_offset >= readahead_until) {
       break;
@@ -335,6 +331,11 @@ inode_reader_<LoggerPolicy>::read_internal(uint32_t inode, size_t const size,
   // search for the first chunk that contains data from this request
   while (it < end) {
     auto const chunksize = it->size();
+    if (chunksize <= 0 ||
+        chunksize > std::numeric_limits<file_off_t>::max() - it_offset) {
+      ec = std::make_error_code(std::errc::value_too_large);
+      return {};
+    }
 
     if (offset < chunksize) {
       break;
@@ -359,25 +360,31 @@ inode_reader_<LoggerPolicy>::read_internal(uint32_t inode, size_t const size,
   size_t num_read = 0;
 
   while (it != end) {
-    auto const chunksize = it->size();
+    auto const chk = *it;
+    auto const chunksize = chk.size();
+    if (chunksize <= 0 ||
+        chunksize > std::numeric_limits<file_off_t>::max() - it_offset) {
+      ec = std::make_error_code(std::errc::value_too_large);
+      return {};
+    }
     auto copysize = chunksize - offset;
 
     DWARFS_CHECK(copysize > 0, "unexpected zero-sized chunk");
 
-    if (std::cmp_greater(num_read + copysize, size)) {
+    if (std::cmp_greater(copysize, size - num_read)) {
       copysize = size - num_read;
     }
 
-    if (it->is_data()) {
-      file_off_t const copyoff = it->offset() + offset;
+    if (chk.is_data()) {
+      file_off_t const copyoff = chk.offset() + offset;
 
       assert(std::cmp_less_equal(copyoff, std::numeric_limits<size_t>::max()));
       assert(std::cmp_less_equal(copysize, std::numeric_limits<size_t>::max()));
 
-      LOG_TRACE << "read_internal: adding data chunk (block=" << it->block()
+      LOG_TRACE << "read_internal: adding data chunk (block=" << chk.block()
                 << ", offset=" << copyoff << ", size=" << copysize << ")";
 
-      ranges.emplace_back(cache_.get(it->block(), copyoff, copysize));
+      ranges.emplace_back(cache_.get(chk.block(), copyoff, copysize));
 
       num_read += copysize;
     } else {
@@ -466,7 +473,8 @@ inode_reader_<LoggerPolicy>::read_string(uint32_t inode, size_t size,
 
   if (!ec) {
     try {
-      std::vector<block_range> brs(ranges.size());
+      std::vector<block_range> brs;
+      brs.reserve(ranges.size());
       size_t total_size{0};
       for (auto& r : ranges) {
         auto br = r.get();
@@ -541,7 +549,7 @@ inode_reader_v2::inode_reader_v2(
     inode_reader_options const& opts,
     std::shared_ptr<performance_monitor const> const& perfmon)
     : impl_(make_unique_logging_object<inode_reader_v2::impl, inode_reader_,
-                                       logger_policies>(lgr, os, std::move(bc),
-                                                        opts, perfmon)) {}
+                                       hot_path_logger_policy>(
+          lgr, os, std::move(bc), opts, perfmon)) {}
 
 } // namespace dwarfs::reader::internal

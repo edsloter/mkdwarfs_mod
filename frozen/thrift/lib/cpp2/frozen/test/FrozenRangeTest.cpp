@@ -8,14 +8,161 @@
  * Marcus Holland-Moritz for use in dwarfs.
  */
 
+#include <array>
 #include <numeric>
+#include <tuple>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include <thrift/lib/cpp2/frozen/FrozenUtil.h>
 
+namespace {
+
+struct CountedInline {
+  uint32_t value = 0;
+  ~CountedInline() {}
+};
+
+struct CountedFallback {
+  uint32_t value = 0;
+  ~CountedFallback() {}
+};
+
+template <class T>
+struct CountingLayout
+    : apache::thrift::frozen::detail::PackedIntegerLayout<uint32_t> {
+  using Base = apache::thrift::frozen::detail::PackedIntegerLayout<uint32_t>;
+  using View = uint32_t;
+
+  // https://github.com/llvm/llvm-project/issues/231652
+  [[maybe_unused]] inline static size_t calls = 0;
+
+  apache::thrift::frozen::FieldPosition layout(
+      apache::thrift::frozen::LayoutRoot& root,
+      const T& x,
+      apache::thrift::frozen::LayoutPosition self) {
+    ++calls;
+    return Base::layout(root, x.value, self);
+  }
+
+  void freeze(
+      apache::thrift::frozen::FreezeRoot& root,
+      const T& x,
+      apache::thrift::frozen::FreezePosition self) const {
+    Base::freeze(root, x.value, self);
+  }
+
+  void thaw(apache::thrift::frozen::ViewPosition self, T& out) const {
+    Base::thaw(self, out.value);
+  }
+
+  View view(apache::thrift::frozen::ViewPosition self) const {
+    View out{};
+    Base::thaw(self, out);
+    return out;
+  }
+};
+
+} // namespace
+
+namespace apache::thrift::frozen {
+
+template <>
+struct Layout<CountedInline> : CountingLayout<CountedInline> {
+  static constexpr bool kCanReuseItemLayoutAfterFirstPass = true;
+};
+
+template <>
+struct Layout<CountedFallback> : CountingLayout<CountedFallback> {};
+
+} // namespace apache::thrift::frozen
+
 namespace apache::thrift {
 using namespace frozen;
+
+TEST(FrozenRangeLayoutReuse, OnlyExplicitlySafeLayoutsQualify) {
+  using detail::can_reuse_item_layout_v;
+  static_assert(can_reuse_item_layout_v<Layout<int32_t>>);
+  static_assert(can_reuse_item_layout_v<Layout<bool>>);
+  static_assert(can_reuse_item_layout_v<Layout<CountedInline>>);
+  static_assert(!can_reuse_item_layout_v<Layout<CountedFallback>>);
+  static_assert(!can_reuse_item_layout_v<Layout<std::optional<int32_t>>>);
+  static_assert(!can_reuse_item_layout_v<Layout<std::vector<int32_t>>>);
+  static_assert(!can_reuse_item_layout_v<Layout<std::string>>);
+}
+
+TEST(FrozenRangeLayoutReuse, OncePerArrayAndPerLayoutInvocation) {
+  std::vector<CountedInline> values(129);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i].value = i == 127 ? (1 << 27) : static_cast<uint32_t>(i);
+  }
+
+  Layout<std::vector<CountedInline>> layout;
+  Layout<CountedInline>::calls = 0;
+  const auto size = LayoutRoot::layout(values, layout);
+  EXPECT_EQ(values.size(), Layout<CountedInline>::calls);
+  EXPECT_EQ(28, layout.itemField.layout.bits);
+
+  // Both calls must scan their input on the first pass.
+  values.back().value = 0x80000000;
+  Layout<CountedInline>::calls = 0;
+  const auto largerSize = LayoutRoot::layout(values, layout);
+  EXPECT_EQ(values.size(), Layout<CountedInline>::calls);
+  EXPECT_EQ(32, layout.itemField.layout.bits);
+  EXPECT_GE(largerSize, size);
+
+  // Non-opted-in layouts inspect each element on every pass.
+  std::vector<CountedFallback> fallback(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    fallback[i].value = values[i].value;
+  }
+  Layout<CountedFallback>::calls = 0;
+  Layout<std::vector<CountedFallback>> fallbackLayout;
+  EXPECT_EQ(largerSize, LayoutRoot::layout(fallback, fallbackLayout));
+  EXPECT_GT(Layout<CountedFallback>::calls, fallback.size());
+  EXPECT_EQ(layout.itemField.layout.bits, fallbackLayout.itemField.layout.bits);
+  EXPECT_EQ(
+      freezeDataToString(values, layout),
+      freezeDataToString(fallback, fallbackLayout));
+}
+
+TEST(FrozenRangeBulkThaw, PackedIntegersAcrossBoundaries) {
+  using Vector = dwarfs::container::segmented_packed_int_vector<uint32_t, 4>;
+  Vector input;
+  for (uint32_t v : {0, 0, 0, 0, 1, 0, 1023, 0, 0, 65535}) {
+    input.push_back(v);
+  }
+
+  auto frozen = freeze(input);
+  auto output = frozen.thaw();
+  EXPECT_EQ(output, input);
+  EXPECT_EQ(output.segment_count(), 3);
+
+  Vector empty;
+  EXPECT_EQ(freeze(empty).thaw(), empty);
+
+  Vector zeros(12, 0);
+  EXPECT_EQ(freeze(zeros).thaw(), zeros);
+}
+
+TEST(FrozenRangeBulkThaw, PackedSignedIntegers) {
+  using Vector = dwarfs::container::segmented_packed_int_vector<int64_t, 4>;
+  Vector input;
+  for (int64_t v :
+       std::array<int64_t, 9>{0, -1, 0, int64_t{1} << 42, 0, -65536, 0, 7, 0}) {
+    input.push_back(v);
+  }
+  EXPECT_EQ(freeze(input).thaw(), input);
+}
+
+TEST(FrozenRangeBulkThaw, BasicAutoPackedVector) {
+  dwarfs::container::auto_packed_int_vector<uint32_t> input;
+  for (uint32_t v : {0, 1, 0, 255, 0, 65535}) {
+    input.push_back(v);
+  }
+  EXPECT_EQ(freeze(input).thaw(), input);
+}
 
 template <class T>
 class FrozenRange : public ::testing::Test {};
@@ -27,6 +174,8 @@ TYPED_TEST_P(FrozenRange, ArrayLike) {
   EXPECT_EQ(fv.size(), 4);
   EXPECT_FALSE(fv.empty());
   EXPECT_EQ(fv[2], 12);
+  EXPECT_EQ(fv.at(2), 12);
+  EXPECT_THROW(fv.at(4), std::out_of_range);
 }
 
 TYPED_TEST_P(FrozenRange, Iterators) {

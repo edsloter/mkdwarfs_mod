@@ -35,13 +35,13 @@ struct StringLayout : public LayoutBase {
   using Base = LayoutBase;
   using Helper = BufferHelpers<T>;
   using Item = Helper::Item;
+
+  static constexpr bool kMayRequirePerItemInspection = true;
+
   Field<size_t> distanceField;
   Field<size_t> countField;
 
-  StringLayout()
-      : LayoutBase(typeid(T)),
-        distanceField(1, "distance"),
-        countField(2, "count") {}
+  StringLayout() : distanceField(1, "distance"), countField(2, "count") {}
 
   FieldPosition maximize() {
     FieldPosition pos = startFieldPosition();
@@ -70,12 +70,45 @@ struct StringLayout : public LayoutBase {
     root.appendBytes(self.start, n * sizeof(Item), range, dist, alignof(Item));
     root.freezeField(self, distanceField, dist);
     root.freezeField(self, countField, n);
-    std::span<Item> target(reinterpret_cast<Item*>(range.data()), n);
+    // NOLINTBEGIN(bugprone-casting-through-void)
+    std::span<Item> target(
+        reinterpret_cast<Item*>(static_cast<void*>(range.data())), n);
+    // NOLINTEND(bugprone-casting-through-void)
     Helper::copyTo(o, target);
   }
 
   void thaw(ViewPosition self, T& out) const {
     Helper::thawTo(view(self), out);
+  }
+
+  void inspectData(
+      DataInspectionContext& context, DataPosition self) const override {
+    Base::inspectData(context, self);
+
+    const auto count = inspectDataFieldView(context, self, countField);
+    if (count == 0) {
+      return;
+    }
+
+    const auto distance = inspectDataFieldView(context, self, distanceField);
+    const auto dataOffset =
+        context.checkedAdd(self.byteOffset, distance, "string data position");
+    const auto dataSize =
+        context.checkedMultiply(count, sizeof(Item), "string data");
+
+    context.requireLogicalBytes(dataOffset, dataSize, "string data");
+    context.requireAlignment(dataOffset, alignof(Item), "string data");
+    context.registerRegion(
+        DataRegion{
+            .layout = this,
+            .kind = DataRegionKind::StringBytes,
+            .objectPosition = self,
+            .offset = dataOffset,
+            .size = dataSize,
+            .elementCount = count,
+            .elementByteStride = sizeof(Item),
+        },
+        "string data");
   }
 
   using View = std::conditional_t<
@@ -89,17 +122,24 @@ struct StringLayout : public LayoutBase {
     thawField(self, countField, n);
     if (n) {
       thawField(self, distanceField, dist);
-      const byte* read = self.start + dist;
+      const void* read = self.start + dist;
       range = {reinterpret_cast<const Item*>(read), n};
     }
     return range;
   }
 
-  void print(std::ostream& os, int level) const override {
-    LayoutBase::print(os, level);
-    os << "string of " << dwarfs::thrift_lite::demangle(type.name());
-    distanceField.print(os, level + 1);
-    countField.print(os, level + 1);
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    LayoutBase::print(os, options, level);
+    os << "string of " << dwarfs::thrift_lite::type_name<T>;
+    distanceField.print(os, options, level + 1);
+    countField.print(os, options, level + 1);
   }
 
   void clear() final {

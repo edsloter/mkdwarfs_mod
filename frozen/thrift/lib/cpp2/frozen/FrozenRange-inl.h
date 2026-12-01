@@ -9,6 +9,7 @@
  */
 
 #include <deque>
+#include <ranges>
 
 #include <dwarfs/container/basic_packed_int_vector.h>
 #include <dwarfs/container/segmented_packed_int_vector.h>
@@ -16,6 +17,25 @@
 namespace apache::thrift::frozen {
 
 namespace detail {
+
+// Only packed vectors opt in to bulk thawing via append_range().
+template <class T>
+inline constexpr bool is_bulk_thaw_packed_vector_v =
+    requires { typename T::frozen_bulk_thaw_tag; };
+
+template <
+    ::dwarfs::container::packed_vector_value T,
+    ::dwarfs::container::packed_vector_bit_width_strategy Strategy,
+    typename Policy,
+    typename GrowthPolicy>
+inline constexpr bool is_bulk_thaw_packed_vector_v<
+    ::dwarfs::container::
+        basic_packed_int_vector<T, Strategy, Policy, GrowthPolicy>> = true;
+
+template <::dwarfs::container::packed_vector_value T, size_t SegmentElements>
+inline constexpr bool is_bulk_thaw_packed_vector_v<
+    ::dwarfs::container::segmented_packed_int_vector<T, SegmentElements>> =
+    true;
 
 /**
  * Layout specialization for range types, excluding those covered by 'string'
@@ -26,13 +46,16 @@ struct ArrayLayout : public LayoutBase {
   using Base = LayoutBase;
   using LayoutSelf = ArrayLayout;
 
+  static constexpr bool kMayRequirePerItemInspection = true;
+  static constexpr bool kIsBlitLayout = is_blit_layout_v<Item>;
+  static constexpr size_t kItemAlign = kIsBlitLayout ? alignof(Item) : 1;
+
   Field<size_t> distanceField;
   Field<size_t> countField;
   Field<Item> itemField;
 
   ArrayLayout()
-      : LayoutBase(typeid(T)),
-        distanceField(1, "distance"),
+      : distanceField(1, "distance"),
         countField(2, "count"),
         itemField(3, "item") {}
 
@@ -53,9 +76,10 @@ struct ArrayLayout : public LayoutBase {
     }
     size_t itemBytes = itemField.layout.size;
     size_t itemBits = itemBytes ? 0 : itemField.layout.bits;
-    size_t align = IsBlitType<Item>::value ? alignof(Item) : 1;
     size_t dist = root.layoutBytesDistance(
-        self.start, itemBits ? (n * itemBits + 7) / 8 : n * itemBytes, align);
+        self.start,
+        itemBits ? (n * itemBits + 7) / 8 : n * itemBytes,
+        kItemAlign);
 
     pos = root.layoutField(self, pos, distanceField, dist);
 
@@ -71,6 +95,15 @@ struct ArrayLayout : public LayoutBase {
       FieldPosition pos,
       LayoutPosition write,
       FieldPosition writeStep) {
+    // If the item layout is guaranteed to not change between passes, we can
+    // skip the potentially expensive field layout step and reuse the layout
+    // from the first pass.
+    if constexpr (can_reuse_item_layout_v<Layout<Item>>) {
+      if (root.pass() > 0 && itemField.layout.size == 0) {
+        return pos;
+      }
+    }
+
     FieldPosition noField; // not really used
     for (const auto& it : coll) {
       root.layoutField(write, noField, this->itemField, it);
@@ -91,13 +124,12 @@ struct ArrayLayout : public LayoutBase {
     size_t itemBits = itemBytes ? 0 : itemField.layout.bits;
     std::span<uint8_t> range;
     size_t dist;
-    size_t align = IsBlitType<Item>::value ? alignof(Item) : 1;
     root.appendBytes(
         self.start,
         itemBits ? (n * itemBits + 7) / 8 : n * itemBytes,
         range,
         dist,
-        align);
+        kItemAlign);
 
     root.freezeField(self, distanceField, dist);
 
@@ -120,19 +152,102 @@ struct ArrayLayout : public LayoutBase {
 
   void thaw(ViewPosition self, T& out) const {
     out.clear();
-    auto outIt = std::back_inserter(out);
     auto v = view(self);
-    for (auto it = v.begin(); it != v.end(); ++it) {
-      *outIt++ = it.thaw();
+
+    if constexpr (is_bulk_thaw_packed_vector_v<T>) {
+      auto values = std::views::iota(size_t{0}, v.size()) |
+          std::views::transform([&v](auto const i) -> Item {
+                      auto it = v.begin() + static_cast<ptrdiff_t>(i);
+                      return it.thaw();
+                    });
+      out.append_range(values);
+    } else {
+      auto outIt = std::back_inserter(out);
+      for (auto it = v.begin(); it != v.end(); ++it) {
+        *outIt++ = it.thaw();
+      }
     }
   }
 
-  void print(std::ostream& os, int level) const override {
-    LayoutBase::print(os, level);
-    os << "range of " << dwarfs::thrift_lite::demangle(type.name());
-    distanceField.print(os, level + 1);
-    countField.print(os, level + 1);
-    itemField.print(os, level + 1);
+  void inspectData(
+      DataInspectionContext& context, DataPosition self) const override {
+    Base::inspectData(context, self);
+
+    const auto count = inspectDataFieldView(context, self, countField);
+    if (count == 0) {
+      return;
+    }
+
+    const auto dataOffset = inspectionDataOffset(context, self);
+
+    const auto itemBytes = itemField.layout.size;
+    const auto itemBits = itemBytes == 0 ? itemField.layout.bits : size_t{0};
+
+    if (itemBytes == 0 && itemBits == 0) {
+      context.requirePhysicalBytes(dataOffset, 0, "range data position");
+      context.registerRegion(
+          DataRegion{
+              .layout = this,
+              .kind = DataRegionKind::RangeItems,
+              .objectPosition = self,
+              .offset = dataOffset,
+              .size = 0,
+              .elementCount = count,
+          },
+          "range data");
+      return;
+    }
+
+    size_t dataSize;
+    if (itemBytes != 0) {
+      dataSize = context.checkedMultiply(count, itemBytes, "range data");
+    } else {
+      const auto totalBits =
+          context.checkedMultiply(count, itemBits, "range data");
+      dataSize = totalBits / 8 + static_cast<size_t>(totalBits % 8 != 0);
+    }
+
+    context.requireLogicalBytes(dataOffset, dataSize, "range data");
+    if constexpr (kIsBlitLayout) {
+      context.requireAlignment(dataOffset, alignof(Item), "range data");
+    }
+    context.registerRegion(
+        DataRegion{
+            .layout = this,
+            .kind = DataRegionKind::RangeItems,
+            .objectPosition = self,
+            .offset = dataOffset,
+            .size = dataSize,
+            .elementCount = count,
+            .elementByteStride = itemBytes,
+            .elementBitStride = itemBits,
+        },
+        "range data");
+
+    if constexpr (may_require_per_item_inspection_v<Layout<Item>>) {
+      for (size_t index = 0; index < count; ++index) {
+        auto scope = context.pushIndex(index);
+        const auto itemPosition =
+            inspectionItemPosition(context, dataOffset, index);
+        scope.setPosition(itemPosition);
+        itemField.layout.inspectData(context, itemPosition);
+      }
+    }
+  }
+
+  std::string_view type_name() const final {
+    return dwarfs::thrift_lite::type_name<T>;
+  }
+
+  void print(
+      std::ostream& os,
+      const LayoutPrintOptions& options = {},
+      int level = 0) const override {
+    LayoutBase::print(os, options, level);
+    os << "range of " << dwarfs::thrift_lite::type_name<T>;
+    distanceField.print(os, options, level + 1);
+    countField.print(os, options, level + 1);
+    itemField.print(os, options, level + 1);
   }
 
   void clear() override {
@@ -146,8 +261,30 @@ struct ArrayLayout : public LayoutBase {
                          FROZEN_SAVE_FIELD(item))
 
   FROZEN_LOAD_INLINE(FROZEN_LOAD_FIELD(distance, 1) FROZEN_LOAD_FIELD(count, 2)
-                         FROZEN_LOAD_FIELD(item, 3))
+                         FROZEN_LOAD_FIELD_OUT_OF_LINE(item, 3))
 
+ protected:
+  size_t inspectionDataOffset(
+      DataInspectionContext& context, DataPosition self) const {
+    const auto distance = inspectDataFieldView(context, self, distanceField);
+    return context.checkedAdd(self.byteOffset, distance, "range data position");
+  }
+
+  DataPosition inspectionItemPosition(
+      DataInspectionContext& context, size_t dataOffset, size_t index) const {
+    if (itemField.layout.size != 0) {
+      const auto itemOffset = context.checkedMultiply(
+          index, itemField.layout.size, "range item position");
+      return {
+          context.checkedAdd(dataOffset, itemOffset, "range item position"), 0};
+    }
+    return {
+        dataOffset,
+        context.checkedMultiply(
+            index, itemField.layout.bits, "range item bit position")};
+  }
+
+ public:
   /**
    * A view of a range, which produces views of items upon indexing or iterator
    * dereference
@@ -186,7 +323,15 @@ struct ArrayLayout : public LayoutBase {
     }
 
     ItemView operator[](size_t index) const {
+      assert(index < count_);
       return itemLayout().view(indexPosition(data_, index, itemLayout()));
+    }
+
+    ItemView at(size_t index) const {
+      if (index < count_) {
+        return (*this)[index];
+      }
+      throw std::out_of_range("index out of range");
     }
 
     ItemView front() const {
@@ -208,12 +353,16 @@ struct ArrayLayout : public LayoutBase {
     bool empty() const { return !count_; }
     size_t size() const { return count_; }
 
-    std::span<const Item> range() const {
-      static_assert(apache::thrift::frozen::detail::IsBlitType<Item>::value);
+    std::span<const Item> range() const
+      requires kIsBlitLayout
+    {
       static_assert(
           !std::is_floating_point_v<Item> ||
           std::endian::native == std::endian::little);
-      auto data = reinterpret_cast<const Item*>(data_);
+      // NOLINTBEGIN(bugprone-casting-through-void)
+      auto data =
+          reinterpret_cast<const Item*>(static_cast<void const*>(data_));
+      // NOLINTEND(bugprone-casting-through-void)
       return {data, data + count_};
     }
 

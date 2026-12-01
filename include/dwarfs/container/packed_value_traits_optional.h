@@ -28,6 +28,9 @@
 
 #pragma once
 
+#include <cassert>
+#include <concepts>
+#include <limits>
 #include <optional>
 
 #include <dwarfs/container/packed_value_traits.h>
@@ -39,6 +42,7 @@ struct packed_value_traits<std::optional<T>> {
   using encoded_type = T;
 
   static encoded_type encode(std::optional<T> const& opt) {
+    assert(!opt || *opt < std::numeric_limits<T>::max());
     return opt.has_value() ? *opt + 1 : 0;
   }
 

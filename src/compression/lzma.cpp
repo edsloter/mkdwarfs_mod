@@ -40,12 +40,12 @@
 #include <range/v3/view/map.hpp>
 
 #include <dwarfs/compressor_registry.h>
+#include <dwarfs/container/sorted_array_map.h>
 #include <dwarfs/decompressor_registry.h>
 #include <dwarfs/error.h>
 #include <dwarfs/fstypes.h>
 #include <dwarfs/malloc_byte_buffer.h>
 #include <dwarfs/option_map.h>
-#include <dwarfs/sorted_array_map.h>
 #include <dwarfs/types.h>
 
 #include "base.h"
@@ -56,7 +56,7 @@ namespace {
 
 using namespace std::string_view_literals;
 
-constexpr sorted_array_map lzma_error_desc{
+constexpr container::sorted_array_map lzma_error_desc{
     std::pair{LZMA_NO_CHECK, "input stream has no integrity check"},
     std::pair{LZMA_UNSUPPORTED_CHECK, "cannot calculate the integrity check"},
     std::pair{LZMA_GET_CHECK, "integrity check type is now available"},
@@ -71,29 +71,36 @@ constexpr sorted_array_map lzma_error_desc{
     // {LZMA_SEEK_NEEDED, "request to change the input file position"},
 };
 
-constexpr sorted_array_map kBinaryModes{
+constexpr container::sorted_array_map kBinaryModes{
     std::pair{"x86"sv, LZMA_FILTER_X86},
     std::pair{"powerpc"sv, LZMA_FILTER_POWERPC},
     std::pair{"ia64"sv, LZMA_FILTER_IA64},
     std::pair{"arm"sv, LZMA_FILTER_ARM},
     std::pair{"armthumb"sv, LZMA_FILTER_ARMTHUMB},
     std::pair{"sparc"sv, LZMA_FILTER_SPARC},
+#ifdef LZMA_FILTER_ARM64
+    std::pair{"arm64"sv, LZMA_FILTER_ARM64},
+#endif
+#ifdef LZMA_FILTER_RISCV
+    std::pair{"riscv"sv, LZMA_FILTER_RISCV},
+#endif
 };
 
-constexpr sorted_array_map kCompressionModes{
+constexpr container::sorted_array_map kCompressionModes{
     std::pair{"fast"sv, LZMA_MODE_FAST},
     std::pair{"normal"sv, LZMA_MODE_NORMAL},
 };
 
-constexpr sorted_array_map kMatchFinders{
+constexpr container::sorted_array_map kMatchFinders{
     std::pair{"hc3"sv, LZMA_MF_HC3}, std::pair{"hc4"sv, LZMA_MF_HC4},
     std::pair{"bt2"sv, LZMA_MF_BT2}, std::pair{"bt3"sv, LZMA_MF_BT3},
     std::pair{"bt4"sv, LZMA_MF_BT4},
 };
 
 template <typename T, size_t N>
-T find_option(sorted_array_map<std::string_view, T, N> const& options,
-              std::string_view name, std::string_view what) {
+T find_option(
+    container::sorted_array_map<std::string_view, T, N> const& options,
+    std::string_view name, std::string_view what) {
   if (auto value = options.get(name)) {
     return *value;
   }
@@ -101,8 +108,8 @@ T find_option(sorted_array_map<std::string_view, T, N> const& options,
 }
 
 template <typename T, size_t N>
-std::string
-option_names(sorted_array_map<std::string_view, T, N> const& options) {
+std::string option_names(
+    container::sorted_array_map<std::string_view, T, N> const& options) {
   return options | ranges::views::keys | ranges::views::join(", "sv) |
          ranges::to<std::string>;
 }
@@ -280,7 +287,7 @@ lzma_block_compressor::compress(shared_byte_buffer const& data,
 
 class lzma_block_decompressor final : public block_decompressor_base {
  public:
-  lzma_block_decompressor(std::span<uint8_t const> data)
+  explicit lzma_block_decompressor(std::span<uint8_t const> data)
       : stream_(LZMA_STREAM_INIT)
       , uncompressed_size_(get_uncompressed_size(data.data(), data.size())) {
     stream_.next_in = data.data();
@@ -305,12 +312,25 @@ class lzma_block_decompressor final : public block_decompressor_base {
 
     lzma_action action = LZMA_RUN;
 
-    if (decompressed_.size() + frame_size > uncompressed_size_) {
-      frame_size = uncompressed_size_ - decompressed_.size();
+    size_t const pos = decompressed_.size();
+
+    if (pos + frame_size > uncompressed_size_) {
+      if (pos > uncompressed_size_) {
+        DWARFS_THROW(
+            runtime_error,
+            fmt::format("[LZMA] decompressed size {} exceeds expected size {}",
+                        pos, uncompressed_size_));
+      }
+      frame_size = uncompressed_size_ - pos;
       action = LZMA_FINISH;
     }
 
-    assert(frame_size > 0);
+    if (frame_size == 0) {
+      DWARFS_THROW(runtime_error,
+                   "[LZMA] frame size must be greater than zero");
+    }
+
+    assert(pos + frame_size <= uncompressed_size_);
 
     size_t offset = decompressed_.size();
     decompressed_.resize(offset + frame_size);

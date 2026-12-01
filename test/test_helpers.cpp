@@ -21,11 +21,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <regex>
 
@@ -86,9 +88,9 @@ constexpr file_stat::uid_type kUid2{1337};
 constexpr file_stat::uid_type kUid3{0};
 constexpr file_stat::gid_type kGid1{100};
 constexpr file_stat::gid_type kGid2{0};
-constexpr file_stat::dev_type kDev1{0};
-constexpr file_stat::dev_type kDev2{259};
-constexpr file_stat::dev_type kDev3{261};
+constexpr device_number kDev1{0, 0};
+constexpr device_number kDev2{1, 3};
+constexpr device_number kDev3{1, 5};
 
 constexpr std::array<std::pair<std::string_view, test::simplestat>, 15>
     kTestEntries{{
@@ -112,8 +114,13 @@ constexpr std::array<std::pair<std::string_view, test::simplestat>, 15>
     }};
 
 std::unordered_map<std::string_view, std::string_view> const kTestLinks{
+#ifdef _WIN32
+    {"somelink", "somedir\\ipsum.py"},
+    {"somedir/bad", "..\\foo"},
+#else
     {"somelink", "somedir/ipsum.py"},
     {"somedir/bad", "../foo"},
+#endif
 };
 
 } // namespace
@@ -127,7 +134,8 @@ struct os_access_mock::mock_dirent {
 
   mock_dirent* find(std::string const& n);
 
-  void add(std::string const& n, simplestat const& st, value_variant_type var);
+  void add(std::string const& n, simplestat const& st, value_variant_type var,
+           bool sync);
 };
 
 struct os_access_mock::mock_directory {
@@ -138,8 +146,8 @@ struct os_access_mock::mock_directory {
 
   mock_dirent* find(std::string const& name);
 
-  void
-  add(std::string const& name, simplestat const& st, value_variant_type var);
+  void add(std::string const& name, simplestat const& st,
+           value_variant_type var, bool sync);
 };
 
 size_t os_access_mock::mock_dirent::size() const {
@@ -156,9 +164,9 @@ auto os_access_mock::mock_dirent::find(std::string const& n) -> mock_dirent* {
 
 void os_access_mock::mock_dirent::add(std::string const& n,
                                       simplestat const& st,
-                                      value_variant_type var) {
-  return std::get<std::unique_ptr<mock_directory>>(v)->add(n, st,
-                                                           std::move(var));
+                                      value_variant_type var, bool sync) {
+  return std::get<std::unique_ptr<mock_directory>>(v)->add(
+      n, st, std::move(var), sync);
 }
 
 size_t os_access_mock::mock_directory::size() const {
@@ -177,8 +185,10 @@ auto os_access_mock::mock_directory::find(std::string const& name)
 
 void os_access_mock::mock_directory::add(std::string const& name,
                                          simplestat const& st,
-                                         value_variant_type var) {
-  assert(!find(name));
+                                         value_variant_type var, bool sync) {
+  if (!sync) {
+    assert(!find(name));
+  }
 
   if (st.type() == posix_file_type::directory) {
     assert(std::holds_alternative<std::unique_ptr<mock_directory>>(var));
@@ -238,10 +248,16 @@ std::shared_ptr<os_access_mock> os_access_mock::create_test_instance() {
 void os_access_mock::add_entries(
     std::span<std::pair<std::string_view, simplestat> const> entries,
     std::function<std::string(std::string_view)> link_resolver) {
+  std::set<file_id_type> seen_inodes;
+
   for (auto const& [name, stat] : entries) {
     switch (stat.type()) {
     case posix_file_type::regular:
-      add(name, stat, [size = stat.size] { return loremipsum(size); });
+      if (seen_inodes.insert({stat.dev, stat.ino}).second) {
+        add(name, stat, [size = stat.size] { return loremipsum(size); });
+      } else {
+        add(name, stat);
+      }
       break;
     case posix_file_type::symlink:
       add(name, stat, link_resolver(name));
@@ -277,6 +293,14 @@ void os_access_mock::add_dir(fs::path const& path,
   auto st = make_simplestat(opts);
   st.mode = posix_file_type::directory | 0755;
   add(path, st);
+}
+
+void os_access_mock::add_symlink(fs::path const& path, fs::path const& target,
+                                 add_file_options const& opts) {
+  auto st = make_simplestat(opts);
+  st.mode = posix_file_type::symlink | 0777;
+  st.size = static_cast<file_stat::off_type>(target.native().size());
+  add(path, st, target.string());
 }
 
 simplestat os_access_mock::make_simplestat(add_file_options const& opts) {
@@ -361,6 +385,13 @@ os_access_mock::add_file(fs::path const& path, test_file_data const& data,
   return st;
 }
 
+void os_access_mock::add_file_sync(std::filesystem::path const& path,
+                                   std::string const& contents) {
+  auto st = make_reg_simplestat({});
+  st.size = contents.size();
+  add_internal(path, st, contents, true);
+}
+
 void os_access_mock::add_local_files(fs::path const& base_path) {
   for (auto const& p : fs::recursive_directory_iterator(base_path)) {
     if (p.is_directory()) {
@@ -390,12 +421,28 @@ void os_access_mock::set_access_fail(fs::path const& path) {
   access_fail_set_.emplace(path);
 }
 
-void os_access_mock::set_map_file_error(std::filesystem::path const& path,
-                                        std::exception_ptr ep,
-                                        int after_n_attempts) {
-  auto& e = map_file_errors_[path];
-  e.ep = std::move(ep);
-  e.remaining_successful_attempts = after_n_attempts;
+void os_access_mock::set_open_fail(fs::path const& path) {
+  set_map_file_error(
+      path, std::make_exception_ptr(std::runtime_error("open failed")));
+}
+
+bool os_access_mock::is_open_fail(std::filesystem::path const& path) const {
+  auto it = map_file_errors_.find(path);
+  return it != map_file_errors_.end() &&
+         it->second->remaining_successful_attempts.load() < 0;
+}
+
+void os_access_mock::set_map_file_error(
+    std::span<std::filesystem::path const> paths, std::exception_ptr ep,
+    int after_n_attempts) {
+  auto e = std::make_shared<error_info>();
+
+  e->ep = std::move(ep);
+  e->remaining_successful_attempts = after_n_attempts;
+
+  for (auto const& path : paths) {
+    map_file_errors_[path] = e;
+  }
 }
 
 void os_access_mock::set_map_file_delay(std::filesystem::path const& path,
@@ -439,11 +486,41 @@ auto os_access_mock::find(std::vector<std::string> parts) const
 }
 
 void os_access_mock::add_internal(fs::path const& path, simplestat const& st,
-                                  value_variant_type var) {
+                                  value_variant_type var, bool sync) {
   auto parts = splitpath(path);
 
-  if (st.type() == posix_file_type::directory &&
-      std::holds_alternative<std::monostate>(var)) {
+  if (st.type() == posix_file_type::regular) {
+    // Hardlinks share the same inode.
+    if (!std::holds_alternative<std::monostate>(var)) {
+      auto const [it, inserted] =
+          file_contents_.emplace(file_id_type{st.dev, st.ino}, std::move(var));
+
+      if (!inserted) {
+        bool const is_same =
+            var |
+            match{
+                [&](std::string const& s) {
+                  return std::holds_alternative<std::string>(it->second) &&
+                         std::get<std::string>(it->second) == s;
+                },
+                [&](test_file_data const& d) {
+                  return std::holds_alternative<test_file_data>(it->second) &&
+                         std::get<test_file_data>(it->second) == d;
+                },
+                [](auto const&) { return false; },
+            };
+
+        if (!is_same) {
+          throw std::runtime_error(
+              fmt::format("oops in add_internal: data for inode ({}:{}) must "
+                          "not be redefined ({})",
+                          st.dev, st.ino, path.string()));
+        }
+      }
+    }
+    var = std::monostate{};
+  } else if (st.type() == posix_file_type::directory &&
+             std::holds_alternative<std::monostate>(var)) {
     var = std::make_unique<mock_directory>();
   }
 
@@ -459,13 +536,13 @@ void os_access_mock::add_internal(fs::path const& path, simplestat const& st,
     parts.pop_back();
     auto* de = find(std::move(parts));
     assert(de);
-    de->add(name, st, std::move(var));
+    de->add(name, st, std::move(var), sync);
   }
 }
 
 std::unique_ptr<dir_reader>
 os_access_mock::opendir(fs::path const& path) const {
-  if (auto de = find(path);
+  if (auto de = find(canonical(path));
       de && de->status.type() == posix_file_type::directory) {
     std::vector<fs::path> files;
     for (auto const& e :
@@ -480,41 +557,63 @@ os_access_mock::opendir(fs::path const& path) const {
 }
 
 file_stat os_access_mock::symlink_info(fs::path const& path) const {
-  if (auto de = find(path.has_filename() ? path : path.parent_path())) {
+  auto const lookup = path.has_filename() ? path : path.parent_path();
+  auto* de = find(lookup);
+
+  if (!de && lookup.has_parent_path()) {
+    de = find(canonical(lookup.parent_path()) / lookup.filename());
+  }
+
+  if (de) {
     return make_file_stat(de->status);
   }
 
-  DWARFS_PANIC(fmt::format("oops in symlink_info: {}", path.string()));
+  throw std::system_error(
+      std::make_error_code(std::errc::no_such_file_or_directory),
+      fmt::format("symlink_info: {}", path.string()));
 }
 
 fs::path os_access_mock::read_symlink(fs::path const& path) const {
-  if (auto de = find(path);
-      de && de->status.type() == posix_file_type::symlink) {
+  auto* de = find(path);
+
+  if (!de) {
+    de = find(canonical(path.parent_path()) / path.filename());
+  }
+
+  if (de && de->status.type() == posix_file_type::symlink) {
     return std::get<std::string>(de->v);
   }
 
   DWARFS_PANIC(fmt::format("oops in read_symlink: {}", path.string()));
 }
 
-file_view os_access_mock::open_file(fs::path const& path) const {
+file_view
+os_access_mock::open_file_opts(fs::path const& path,
+                               open_file_options const& options) const {
   if (auto de = find(path);
       de && de->status.type() == posix_file_type::regular) {
     if (auto it = map_file_errors_.find(path); it != map_file_errors_.end()) {
-      int remaining = it->second.remaining_successful_attempts.load();
-      while (!it->second.remaining_successful_attempts.compare_exchange_weak(
+      int remaining = it->second->remaining_successful_attempts.load();
+      while (!it->second->remaining_successful_attempts.compare_exchange_weak(
           remaining, remaining - 1)) {
       }
       if (remaining <= 0) {
-        std::rethrow_exception(it->second.ep);
+        std::rethrow_exception(it->second->ep);
       }
     }
 
-    if (std::holds_alternative<test_file_data>(de->v)) {
-      return make_mock_file_view(std::get<test_file_data>(de->v), path);
+    auto it = file_contents_.find({de->status.dev, de->status.ino});
+    DWARFS_CHECK(it != file_contents_.end(),
+                 fmt::format("no file contents for: {}", path.string()));
+    auto const& contents = it->second;
+
+    if (std::holds_alternative<test_file_data>(contents)) {
+      return make_mock_file_view(std::get<test_file_data>(contents), path,
+                                 {.extents = options.extents});
     }
 
     auto data =
-        de->v |
+        contents |
         match{
             [](std::string const& str) { return str; },
             [](std::function<std::string()> const& fun) { return fun(); },
@@ -527,10 +626,13 @@ file_view os_access_mock::open_file(fs::path const& path) const {
       }
     }
 
-    return make_mock_file_view(std::move(data), path);
+    return make_mock_file_view(std::move(data), path,
+                               {.extents = options.extents});
   }
 
-  DWARFS_PANIC(fmt::format("oops in open_file: {}", path.string()));
+  throw std::system_error(
+      std::make_error_code(std::errc::no_such_file_or_directory),
+      fmt::format("failed to open file: {}", path.string()));
 }
 
 readonly_memory_mapping os_access_mock::map_empty_readonly(size_t size) const {
@@ -544,7 +646,7 @@ memory_mapping os_access_mock::map_empty(size_t size) const {
 std::set<std::filesystem::path> os_access_mock::get_failed_paths() const {
   std::set<std::filesystem::path> rv = access_fail_set_;
   for (auto const& [path, error] : map_file_errors_) {
-    if (error.remaining_successful_attempts.load() < 0) {
+    if (error->remaining_successful_attempts.load() < 0) {
       rv.emplace(path);
     }
   }
@@ -556,8 +658,61 @@ int os_access_mock::access(fs::path const& path, int) const {
 }
 
 std::filesystem::path
+os_access_mock::strict_canonical(std::filesystem::path const& path,
+                                 std::error_code& ec) const {
+  ec.clear();
+
+  if (!root_) {
+    return path;
+  }
+
+  auto current = path;
+
+  for (unsigned hops = 0; hops < 40; ++hops) {
+    fs::path prefix;
+    bool found_link = false;
+
+    for (auto it = current.begin(); it != current.end(); ++it) {
+      prefix /= *it;
+      auto const* de = find(prefix);
+
+      if (!de || de->status.type() != posix_file_type::symlink) {
+        continue;
+      }
+
+      auto const target = fs::path(std::get<std::string>(de->v));
+      auto next =
+          target.has_root_path() ? target : prefix.parent_path() / target;
+
+      for (auto rest = std::next(it); rest != current.end(); ++rest) {
+        next /= *rest;
+      }
+
+      current = next.lexically_normal();
+      found_link = true;
+
+      break;
+    }
+
+    if (!found_link) {
+      if (!find(current)) {
+        ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {};
+      }
+
+      return current;
+    }
+  }
+
+  ec = std::make_error_code(std::errc::too_many_symbolic_link_levels);
+  return {};
+}
+
+std::filesystem::path
 os_access_mock::canonical(std::filesystem::path const& path) const {
-  return path;
+  std::error_code ec;
+  auto resolved = strict_canonical(path, ec);
+  return ec ? path : resolved;
 }
 
 std::filesystem::path os_access_mock::current_path() const {
