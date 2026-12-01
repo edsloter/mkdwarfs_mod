@@ -297,7 +297,7 @@ Most other options are concerned with compression tuning:
   the duplicate data (and keeping file hashing would only add I/O without
   saving space).
 
-- `--min=`*size*`, `--max=`*size*:
+- `--min=`*size*, `--max=`*size*:
   Enable hierarchical, multi-pass global de-duplication (requires
   `--dedup-global`). Instead of a single CDC pass at the target chunk size,
   chunk sizes from *max* down to *min* (in powers of two) are tried, which can
