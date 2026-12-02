@@ -215,6 +215,19 @@ class file_access_generic : public file_access {
     return rv;
   }
 
+  void rename(std::filesystem::path const& from,
+              std::filesystem::path const& to,
+              std::error_code& ec) const override {
+    std::filesystem::rename(from, to, ec);
+    if (ec) {
+      // Some implementations refuse to overwrite an existing destination.
+      std::error_code ignored;
+      std::filesystem::remove(to, ignored);
+      ec.clear();
+      std::filesystem::rename(from, to, ec);
+    }
+  }
+
   std::unique_ptr<input_output_stream>
   open(std::filesystem::path const& path, std::ios_base::openmode mode,
        std::error_code& ec) const override {

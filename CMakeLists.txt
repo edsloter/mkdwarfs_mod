@@ -36,7 +36,6 @@ include(CheckCXXSourceCompiles)
 
 option(WITH_LIBDWARFS "build with libdwarfs" ON)
 option(WITH_TOOLS "build with tools" ON)
-option(WITH_FUSE_DRIVER "build with FUSE driver" OFF)
 option(WITH_DESKTOP_INTEGRATION "install mimetype and desktop integration" ON)
 option(WITH_TESTS "build with tests" OFF)
 option(WITH_BENCHMARKS "build with benchmarks" OFF)
@@ -50,9 +49,6 @@ option(TRY_ENABLE_BROTLI "build with BROTLI compression support" ON)
 option(TRY_ENABLE_LZ4 "build with LZ4 compression support" ON)
 option(TRY_ENABLE_LZMA "build with LZMA compression support" ON)
 option(TRY_ENABLE_LIBMAGIC "build with libmagic support" ON)
-option(WITH_UNIVERSAL_BINARY "build with universal binary" OFF)
-option(WITH_FUSE_EXTRACT_BINARY "build with fuse-extract binary" OFF)
-option(WITH_PXATTR "build with pxattr binary" OFF)
 option(WITH_EXAMPLE "build with example binary" OFF)
 option(WITH_DEV_TOOLS "build with developer tools" OFF)
 option(ENABLE_STACKTRACE "build with stack trace support" OFF)
@@ -67,7 +63,6 @@ if(APPLE)
   option(USE_HOMEBREW_LIBARCHIVE "use libarchive from homebrew" ON)
 endif()
 if(NOT WIN32)
-  option(WITH_LEGACY_FUSE "build fuse2 driver even if we have fuse3" OFF)
   option(WITH_MAN_PAGES "build man pages" ON)
   option(ENABLE_ASAN "enable address sanitizer" OFF)
   option(ENABLE_TSAN "enable thread sanitizer" OFF)
@@ -220,9 +215,6 @@ if(WITH_MAN_PAGES)
   endif()
   if(WITH_TOOLS)
     list(APPEND DWARFS_MANPAGES mkdwarfs.1)
-  endif()
-  if(WITH_FUSE_DRIVER)
-    list(APPEND DWARFS_MANPAGES dwarfs.1)
   endif()
   foreach(man ${DWARFS_MANPAGES})
     add_manpage(${man})
@@ -438,121 +430,10 @@ if(WITH_TOOLS)
   target_link_libraries(mkdwarfs_main PRIVATE dwarfs_reader dwarfs_writer dwarfs_rewrite)
 endif()
 
-if(WITH_PXATTR)
-  add_executable(pxattr tools/src/pxattr.cpp)
-  list(APPEND BINARY_TARGETS pxattr)
-  install(TARGETS pxattr RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  if(WIN32)
-    install(FILES $<TARGET_PDB_FILE:pxattr> DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
-  endif()
-endif()
-
 if(WITH_EXAMPLE)
   add_executable(example example/example.cpp)
   target_link_libraries(example PRIVATE dwarfs_reader dwarfs_extractor)
   list(APPEND BINARY_TARGETS example)
-endif()
-
-if(WITH_FUSE_DRIVER)
-  include(${CMAKE_SOURCE_DIR}/cmake/need_fuse.cmake)
-
-  file(RELATIVE_PATH relative_sbindir_to_bindir "${CMAKE_INSTALL_FULL_SBINDIR}" "${CMAKE_INSTALL_FULL_BINDIR}")
-
-  if(FUSE3_FOUND OR WINFSP OR APPLE)
-    add_library(dwarfs_main OBJECT tools/src/dwarfs_main.cpp)
-    target_compile_definitions(dwarfs_main PRIVATE _FILE_OFFSET_BITS=64)
-    target_link_libraries(dwarfs_main PRIVATE dwarfs_reader)
-    list(APPEND MAIN_TARGETS dwarfs_main)
-    if(NOT ONLY_UNIVERSAL_BINARIES)
-      add_executable(dwarfs-bin tools/src/dwarfs.cpp)
-      target_link_libraries(dwarfs-bin PRIVATE dwarfs_main)
-      set_target_properties(dwarfs-bin PROPERTIES OUTPUT_NAME dwarfs)
-    endif()
-    if(WINFSP)
-      target_compile_definitions(dwarfs_main PRIVATE FUSE_USE_VERSION=32
-                                                     DWARFS_FUSE_LOWLEVEL=0)
-      target_include_directories(dwarfs_main SYSTEM PRIVATE "${WINFSP_PATH}/inc")
-      target_link_libraries(dwarfs_main PRIVATE ${WINFSP})
-      if(NOT ONLY_UNIVERSAL_BINARIES)
-        target_link_libraries(dwarfs-bin PRIVATE delayimp.lib)
-        target_link_options(dwarfs-bin PRIVATE /DELAYLOAD:winfsp-x64.dll)
-      endif()
-      if(TARGET dwarfsuniversal)
-        target_link_libraries(dwarfsuniversal PRIVATE delayimp.lib)
-        target_link_options(dwarfsuniversal PRIVATE /DELAYLOAD:winfsp-x64.dll)
-        target_compile_definitions(dwarfsuniversal PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-      endif()
-      if(TARGET dwarfsfuseextract)
-        target_link_libraries(dwarfsfuseextract PRIVATE delayimp.lib)
-        target_link_options(dwarfsfuseextract PRIVATE /DELAYLOAD:winfsp-x64.dll)
-        target_compile_definitions(dwarfsfuseextract PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-      endif()
-    elseif(APPLE)
-      target_compile_definitions(dwarfs_main PRIVATE FUSE_USE_VERSION=29)
-      target_link_libraries(dwarfs_main PRIVATE PkgConfig::FUSE)
-    else()
-      if(FUSE3_VERSION VERSION_GREATER_EQUAL "3.12.0")
-        set(DWARFS_FUSE_API_VERSION 312)
-      else()
-        set(DWARFS_FUSE_API_VERSION 310)
-      endif()
-      target_compile_definitions(dwarfs_main PRIVATE FUSE_USE_VERSION=${DWARFS_FUSE_API_VERSION})
-      target_link_libraries(dwarfs_main PRIVATE PkgConfig::FUSE3)
-    endif()
-    if(TARGET dwarfsuniversal)
-      target_link_libraries(dwarfsuniversal PRIVATE dwarfs_main)
-      target_compile_definitions(dwarfsuniversal PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-    endif()
-    if(TARGET dwarfsfuseextract)
-      target_link_libraries(dwarfsfuseextract PRIVATE dwarfs_main)
-      target_compile_definitions(dwarfsfuseextract PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-    endif()
-    if(NOT ONLY_UNIVERSAL_BINARIES)
-      if(WINFSP)
-        install(TARGETS dwarfs-bin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-        install(FILES $<TARGET_PDB_FILE:dwarfs-bin> DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
-      else()
-        install(TARGETS dwarfs-bin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-        install(CODE "\
-          file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}\")
-          file(CREATE_LINK \"${relative_sbindir_to_bindir}/dwarfs\"
-                           \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}/mount.dwarfs\"
-                           SYMBOLIC)")
-        install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/doc/completions/bash/dwarfs
-                DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/${BASH_INSTALL_PATH})
-        install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/doc/completions/zsh/_dwarfs
-                DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/${ZSH_INSTALL_PATH})
-      endif()
-      list(APPEND BINARY_TARGETS dwarfs-bin)
-    endif()
-  endif()
-
-  if(FUSE_FOUND AND (NOT APPLE) AND (WITH_LEGACY_FUSE OR NOT FUSE3_FOUND) AND (NOT ONLY_UNIVERSAL_BINARIES))
-    add_library(dwarfs2_main OBJECT tools/src/dwarfs_main.cpp)
-    target_compile_definitions(dwarfs2_main PRIVATE _FILE_OFFSET_BITS=64
-                                                    FUSE_USE_VERSION=29)
-    target_link_libraries(dwarfs2_main PRIVATE PkgConfig::FUSE)
-    add_executable(dwarfs2-bin tools/src/dwarfs.cpp)
-    target_link_libraries(dwarfs2-bin PRIVATE dwarfs2_main)
-    if(TARGET dwarfsuniversal AND (NOT FUSE3_FOUND))
-      target_link_libraries(dwarfsuniversal PRIVATE dwarfs2_main)
-      target_compile_definitions(dwarfsuniversal PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-    endif()
-    if(TARGET dwarfsfuseextract AND (NOT FUSE3_FOUND))
-      target_link_libraries(dwarfsfuseextract PRIVATE dwarfs2_main)
-      target_compile_definitions(dwarfsfuseextract PRIVATE DWARFS_UNIVERSAL_FUSE_DRIVER)
-    endif()
-    set_target_properties(dwarfs2-bin PROPERTIES OUTPUT_NAME dwarfs2)
-    install(TARGETS dwarfs2-bin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(CODE "\
-      file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}\")
-      file(CREATE_LINK \"${relative_sbindir_to_bindir}/dwarfs2\"
-                       \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}/mount.dwarfs2\"
-                       SYMBOLIC)")
-    list(APPEND BINARY_TARGETS dwarfs2-bin)
-    list(APPEND MAIN_TARGETS dwarfs2_main)
-    target_link_libraries(dwarfs2_main PRIVATE dwarfs_reader)
-  endif()
 endif()
 
 if(WITH_MAN_OPTION)
@@ -564,7 +445,7 @@ if(WITH_MAN_OPTION)
     set(DWARFS_MANPAGE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
 
-  foreach(man mkdwarfs dwarfs dwarfsck dwarfsextract)
+  foreach(man mkdwarfs)
     if(DWARFS_GIT_BUILD)
       file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools/src")
       add_manpage_source(doc/${man}.md NAME ${man}
@@ -575,17 +456,10 @@ if(WITH_MAN_OPTION)
       target_sources(${man}_main PRIVATE ${DWARFS_MANPAGE_SOURCE_DIR}/tools/src/${man}_manpage.cpp)
     endif()
   endforeach()
-
-  if(TARGET dwarfs2_main)
-    target_sources(dwarfs2_main PRIVATE ${DWARFS_MANPAGE_SOURCE_DIR}/tools/src/dwarfs_manpage.cpp)
-  endif()
 endif()
 
 if(WITH_DESKTOP_INTEGRATION AND NOT WIN32)
   install(FILES "data/dwarfs.xml" DESTINATION ${CMAKE_INSTALL_DATADIR}/mime/packages)
-  if(WITH_FUSE_DRIVER)
-    install(FILES "data/dwarfs-mount-handler.desktop" DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-  endif()
 endif()
 
 if(WITH_TESTS OR WITH_BENCHMARKS OR WITH_FUZZ OR WITH_DEV_TOOLS)
@@ -630,7 +504,7 @@ if(WITH_TESTS AND WITH_TOOLS)
     test/test_tool_main_tester.cpp
   )
   target_link_libraries(dwarfs_tool_main_tester PUBLIC dwarfs_test_helpers GTest::gtest)
-  target_link_libraries(dwarfs_tool_main_tester PRIVATE mkdwarfs_main dwarfsck_main dwarfsextract_main)
+  target_link_libraries(dwarfs_tool_main_tester PRIVATE mkdwarfs_main)
   if(USE_JEMALLOC AND JEMALLOC_FOUND)
     target_compile_definitions(dwarfs_tool_main_tester PUBLIC DWARFS_USE_JEMALLOC)
     target_link_libraries(dwarfs_tool_main_tester PUBLIC PkgConfig::JEMALLOC)
@@ -716,7 +590,6 @@ if(WITH_TESTS)
       test/sparse_chunk_codec_test.cpp
       test/sparse_file_seeker_test.cpp
       test/speedometer_test.cpp
-      test/stable_jagged_vector_test.cpp
       test/string_test.cpp
       test/superblock_editor_test.cpp
       test/synchronized_test.cpp
@@ -821,20 +694,13 @@ if(WITH_TESTS)
     add_executable(tool_main_test
       test/tool_main_cmdline_test.cpp
       test/tool_main_logging_test.cpp
-      test/tool_main_perfmon_test.cpp
       test/tool_mkdwarfs_main_basic_test.cpp
-      test/tool_mkdwarfs_main_build_test.cpp
-      test/tool_dwarfsck_main_badfs_test.cpp
-      test/tool_dwarfsck_main_basic_test.cpp
-      test/tool_dwarfsextract_main_basic_test.cpp
       test/tool_mkdwarfs_main_dereference_test.cpp
       test/tool_mkdwarfs_main_global_dedup_test.cpp
       test/tool_mkdwarfs_main_input_list_test.cpp
       test/tool_mkdwarfs_main_metadata_test.cpp
-      test/tool_mkdwarfs_main_rebuild_test.cpp
       test/tool_mkdwarfs_main_recompress_test.cpp
       test/tool_mkdwarfs_main_sparse_test.cpp
-      test/tool_mkdwarfs_main_superblock_test.cpp
       test/tool_mkdwarfs_main_time_resolution_test.cpp
     )
 
@@ -844,23 +710,12 @@ if(WITH_TESTS)
     )
   endif()
 
-  if(WITH_TOOLS OR WITH_FUSE_DRIVER)
-    if(NOT WITH_TOOLS)
-      find_program(MKDWARFS_EXE NAMES mkdwarfs mkdwarfs.exe)
-      find_program(DWARFSCK_EXE NAMES dwarfsck dwarfsck.exe)
-      find_program(DWARFSEXTRACT_EXE NAMES dwarfsextract dwarfsextract.exe)
+  if(WITH_TOOLS AND WITH_MAN_OPTION)
+    list(APPEND DWARFS_TESTS pager_test)
+    add_executable(pager_test_helper test/pager_test_helper.cpp)
+    if(NOT ONLY_TOOLS_TEST)
+      list(APPEND DWARFS_TESTS manpage_test)
     endif()
-    if(WITH_TOOLS OR (MKDWARFS_EXE AND DWARFSCK_EXE AND DWARFSEXTRACT_EXE))
-      list(APPEND DWARFS_TESTS tools_test)
-      if(WITH_MAN_OPTION)
-        list(APPEND DWARFS_TESTS pager_test)
-        add_executable(pager_test_helper test/pager_test_helper.cpp)
-      endif()
-    endif()
-  endif()
-
-  if((WITH_TOOLS OR WITH_FUSE_DRIVER) AND WITH_MAN_OPTION AND NOT ONLY_TOOLS_TEST)
-    list(APPEND DWARFS_TESTS manpage_test)
   endif()
 
   add_library(dwarfs_test_main OBJECT test/test_main.cpp)
@@ -919,31 +774,7 @@ if(WITH_TESTS)
   if(TARGET manpage_test)
     if(WITH_TOOLS)
       target_compile_definitions(manpage_test PRIVATE DWARFS_WITH_TOOLS)
-      target_link_libraries(manpage_test PRIVATE mkdwarfs_main dwarfsck_main dwarfsextract_main)
-    endif()
-    if(TARGET dwarfs_main)
-      target_compile_definitions(manpage_test PRIVATE DWARFS_WITH_FUSE_DRIVER)
-      target_link_libraries(manpage_test PRIVATE dwarfs_main)
-    endif()
-  endif()
-
-  if(TARGET tools_test)
-    target_compile_definitions(tools_test PRIVATE
-      $<$<AND:$<BOOL:${WITH_UNIVERSAL_BINARY}>,$<BOOL:${WITH_TOOLS}>>:DWARFS_HAVE_UNIVERSAL_BINARY>
-      $<$<AND:$<BOOL:${WITH_FUSE_EXTRACT_BINARY}>,$<BOOL:${WITH_TOOLS}>>:DWARFS_HAVE_FUSE_EXTRACT_BINARY>
-      $<$<AND:$<BOOL:${WITH_TOOLS}>,$<NOT:$<BOOL:${ONLY_UNIVERSAL_BINARIES}>>>:DWARFS_WITH_TOOLS>
-      $<$<AND:$<BOOL:${WITH_FUSE_DRIVER}>,$<NOT:$<BOOL:${ONLY_UNIVERSAL_BINARIES}>>>:DWARFS_WITH_FUSE_DRIVER>
-      $<$<BOOL:${MKDWARFS_EXE}>:MKDWARFS_BINARY=\"${MKDWARFS_EXE}\">
-      $<$<BOOL:${DWARFSCK_EXE}>:DWARFSCK_BINARY=\"${DWARFSCK_EXE}\">
-      $<$<BOOL:${DWARFSEXTRACT_EXE}>:DWARFSEXTRACT_BINARY=\"${DWARFSEXTRACT_EXE}\">
-      $<$<BOOL:${CMAKE_CROSSCOMPILING}>:DWARFS_CROSSCOMPILING_EMULATOR=\"${CMAKE_CROSSCOMPILING_EMULATOR}\">
-    )
-    if(NOT WIN32)
-      string(REPLACE ";" ":" DWARFS_CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH}")
-      target_compile_definitions(tools_test PRIVATE
-        DWARFS_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"
-        $<$<BOOL:${CMAKE_PREFIX_PATH}>:DWARFS_CMAKE_PREFIX_PATH=\"${DWARFS_CMAKE_PREFIX_PATH}\">
-      )
+      target_link_libraries(manpage_test PRIVATE mkdwarfs_main)
     endif()
   endif()
 
@@ -985,7 +816,7 @@ if(WITH_TESTS)
     )
   endforeach()
 
-  foreach(tgt dwarfs_categorizer_tests tools_test)
+  foreach(tgt dwarfs_categorizer_tests)
     if(TARGET ${tgt})
       gtest_discover_tests(${tgt}
         DISCOVERY_TIMEOUT 120
@@ -1327,51 +1158,6 @@ endforeach()
 foreach(tgt ${TEST_TARGETS})
   target_link_libraries(${tgt} PRIVATE dwarfs_writer dwarfs_rewrite dwarfs_extractor)
 endforeach()
-
-if(STATIC_BUILD_DO_NOT_USE)
-  if(WITH_UNIVERSAL_BINARY OR WITH_FUSE_EXTRACT_BINARY)
-    # Build stub for self-extracting universal binary.
-    add_executable(sfxstub_zstd sfx/stub.c)
-    target_compile_options(sfxstub_zstd PRIVATE -O2)
-
-    add_executable(sfxstub_zstd_minimal sfx/stub.c)
-    target_compile_options(sfxstub_zstd_minimal PRIVATE -Oz)
-    target_compile_definitions(sfxstub_zstd_minimal PRIVATE
-      DYNAMIC_BMI2=0
-      HUF_FORCE_DECOMPRESS_X1=1
-      ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1
-      # ZSTD_NO_INLINE=1
-      # HUF_DISABLE_FAST_DECODE=1
-    )
-
-    if(LIBLZ4_FOUND)
-      add_executable(sfxstub_lz4 sfx/stub.c)
-      target_compile_definitions(sfxstub_lz4 PRIVATE DWARFS_SFX_STUB_USE_LZ4=1)
-      target_link_libraries(sfxstub_lz4 PRIVATE PkgConfig::XXHASH PkgConfig::LIBLZ4)
-    endif()
-
-    foreach(tgt sfxstub_zstd sfxstub_zstd_minimal sfxstub_lz4)
-      if(TARGET ${tgt})
-        target_compile_definitions(${tgt} PRIVATE
-          NANOPRINTF_USE_FIELD_WIDTH_FORMAT_SPECIFIERS=1
-          NANOPRINTF_USE_PRECISION_FORMAT_SPECIFIERS=0
-          NANOPRINTF_USE_FLOAT_FORMAT_SPECIFIERS=0
-          NANOPRINTF_USE_LARGE_FORMAT_SPECIFIERS=1
-          NANOPRINTF_USE_SMALL_FORMAT_SPECIFIERS=0
-          NANOPRINTF_USE_BINARY_FORMAT_SPECIFIERS=0
-          NANOPRINTF_USE_WRITEBACK_FORMAT_SPECIFIERS=0
-          NANOPRINTF_USE_ALT_FORM_FLAG=0
-          NANOPRINTF_VISIBILITY_STATIC=1
-          NANOPRINTF_IMPLEMENTATION=1
-        )
-        target_compile_options(${tgt} PRIVATE -fno-stack-protector -fno-asynchronous-unwind-tables)
-        target_link_options(${tgt} PRIVATE -Wl,--build-id=none)
-        list(APPEND BINARY_TARGETS ${tgt})
-        list(APPEND SFXSTUB_TARGETS ${tgt})
-      endif()
-    endforeach()
-  endif()
-endif(STATIC_BUILD_DO_NOT_USE)
 
 foreach(tgt ${TEST_TARGETS})
   foreach(num IN ITEMS 1 2 3)

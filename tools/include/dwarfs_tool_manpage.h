@@ -33,8 +33,5 @@
 namespace dwarfs::tool::manpage {
 
 document get_mkdwarfs_manpage();
-document get_dwarfs_manpage();
-document get_dwarfsck_manpage();
-document get_dwarfsextract_manpage();
 
 } // namespace dwarfs::tool::manpage

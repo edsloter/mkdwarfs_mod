@@ -60,12 +60,6 @@ struct tool_defs {
 std::map<std::string, tool_defs> const tools = {
 #ifdef DWARFS_WITH_TOOLS
     {"mkdwarfs", {manpage::get_mkdwarfs_manpage(), mkdwarfs_main, "-H", false}},
-    {"dwarfsck", {manpage::get_dwarfsck_manpage(), dwarfsck_main, "-h", false}},
-    {"dwarfsextract",
-     {manpage::get_dwarfsextract_manpage(), dwarfsextract_main, "-h", false}},
-#endif
-#ifdef DWARFS_WITH_FUSE_DRIVER
-    {"dwarfs", {manpage::get_dwarfs_manpage(), dwarfs_main, "-h", true}},
 #endif
 };
 
@@ -74,14 +68,6 @@ auto const render_tests = ranges::views::keys(tools) | ranges::to<std::vector>;
 std::array const coverage_tests{
 #ifdef DWARFS_WITH_TOOLS
     "mkdwarfs"s,
-    "dwarfsck"s,
-    "dwarfsextract"s,
-#endif
-#ifdef DWARFS_WITH_FUSE_DRIVER
-#ifndef DWARFS_TEST_RUNNING_ON_ASAN
-    // FUSE driver is leaky, so we don't run this test under ASAN
-    "dwarfs"s,
-#endif
 #endif
 };
 
@@ -241,22 +227,6 @@ TEST_P(manpage_coverage_test, options) {
     man_opts.erase("libmagic-category");
     man_opts.erase("libmagic-database");
     man_opts.erase("libmagic-max-bytes");
-  }
-#endif
-
-  if (tool_name == "dwarfsextract") {
-#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
-    man_opts.erase("format");
-    man_opts.erase("format-filters");
-    man_opts.erase("format-options");
-#endif
-    man_opts.erase("pattern");
-  }
-
-#ifndef DWARFS_PERFMON_ENABLED
-  if (tool_name == "dwarfsextract" || tool_name == "dwarfsck") {
-    man_opts.erase("perfmon");
-    man_opts.erase("perfmon-trace");
   }
 #endif
 

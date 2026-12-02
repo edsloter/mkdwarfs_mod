@@ -37,48 +37,8 @@ TEST(mkdwarfs_main_test, no_cmdline_args) {
   EXPECT_THAT(t.out(), ::testing::HasSubstr("--help"));
 }
 
-TEST(dwarfsck_main_test, no_cmdline_args) {
-  dwarfsck_tester t;
-  auto exit_code = t.run({});
-  EXPECT_EQ(exit_code, 0);
-  EXPECT_TRUE(t.err().empty());
-  EXPECT_FALSE(t.out().empty());
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("Usage: dwarfsck"));
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("--help"));
-}
-
-TEST(dwarfsextract_main_test, no_cmdline_args) {
-  dwarfsextract_tester t;
-  auto exit_code = t.run({});
-  EXPECT_EQ(exit_code, 0);
-  EXPECT_TRUE(t.err().empty());
-  EXPECT_FALSE(t.out().empty());
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("Usage: dwarfsextract"));
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("--help"));
-}
-
 TEST(mkdwarfs_main_test, invalid_cmdline_args) {
   mkdwarfs_tester t;
-  auto exit_code = t.run({"--some-invalid-option"});
-  EXPECT_EQ(exit_code, 1);
-  EXPECT_FALSE(t.err().empty());
-  EXPECT_TRUE(t.out().empty());
-  EXPECT_THAT(t.err(), ::testing::HasSubstr(
-                           "unrecognised option '--some-invalid-option'"));
-}
-
-TEST(dwarfsck_main_test, invalid_cmdline_args) {
-  dwarfsck_tester t;
-  auto exit_code = t.run({"--some-invalid-option"});
-  EXPECT_EQ(exit_code, 1);
-  EXPECT_FALSE(t.err().empty());
-  EXPECT_TRUE(t.out().empty());
-  EXPECT_THAT(t.err(), ::testing::HasSubstr(
-                           "unrecognised option '--some-invalid-option'"));
-}
-
-TEST(dwarfsextract_main_test, invalid_cmdline_args) {
-  dwarfsextract_tester t;
   auto exit_code = t.run({"--some-invalid-option"});
   EXPECT_EQ(exit_code, 1);
   EXPECT_FALSE(t.err().empty());
@@ -116,20 +76,4 @@ TEST(mkdwarfs_main_test, cmdline_long_help_arg) {
   EXPECT_THAT(t.out(), ::testing::HasSubstr("Categories:"));
 }
 
-TEST(dwarfsck_main_test, cmdline_help_arg) {
-  dwarfsck_tester t;
-  auto exit_code = t.run({"--help"});
-  EXPECT_EQ(exit_code, 0);
-  EXPECT_TRUE(t.err().empty());
-  EXPECT_FALSE(t.out().empty());
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("Usage: dwarfsck"));
-}
 
-TEST(dwarfsextract_main_test, cmdline_help_arg) {
-  dwarfsextract_tester t;
-  auto exit_code = t.run({"--help"});
-  EXPECT_EQ(exit_code, 0);
-  EXPECT_TRUE(t.err().empty());
-  EXPECT_FALSE(t.out().empty());
-  EXPECT_THAT(t.out(), ::testing::HasSubstr("Usage: dwarfsextract"));
-}

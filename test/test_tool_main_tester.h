@@ -180,28 +180,6 @@ std::string
 build_test_image(std::vector<std::string> extra_args = {},
                  std::map<std::string, std::string> const& extra_files = {});
 
-class dwarfsck_tester : public tester_common {
- public:
-  dwarfsck_tester();
-  explicit dwarfsck_tester(std::shared_ptr<test::os_access_mock> pos);
-
-  static dwarfsck_tester create_with_image();
-  static dwarfsck_tester
-  create_with_image(std::string image,
-                    std::string const& image_file = "image.dwarfs");
-};
-
-class dwarfsextract_tester : public tester_common {
- public:
-  dwarfsextract_tester();
-  explicit dwarfsextract_tester(std::shared_ptr<test::os_access_mock> pos);
-
-  static dwarfsextract_tester create_with_image();
-  static dwarfsextract_tester
-  create_with_image(std::string image,
-                    std::string const& image_file = "image.dwarfs");
-};
-
 std::tuple<std::optional<reader::filesystem_v2>, mkdwarfs_tester>
 build_with_args(std::vector<std::string> opt_args = {},
                 bool sync_output_image = false);
@@ -211,9 +189,6 @@ get_all_fs_paths(reader::filesystem_v2 const& fs);
 std::set<uint64_t> get_all_fs_times(reader::filesystem_v2 const& fs);
 std::set<uint64_t> get_all_fs_uids(reader::filesystem_v2 const& fs);
 std::set<uint64_t> get_all_fs_gids(reader::filesystem_v2 const& fs);
-
-std::unordered_map<std::string, std::string>
-get_md5_checksums(std::string image);
 
 nlohmann::json fsinfo_json(reader::filesystem_v2 const& fs, int level);
 nlohmann::json fsinfo_json_features(reader::filesystem_v2 const& fs);

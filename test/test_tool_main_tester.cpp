@@ -308,41 +308,6 @@ tester_common::fs_from_stdout(reader::filesystem_options const& opt) {
   return fs_from_data(out(), opt);
 }
 
-dwarfsck_tester::dwarfsck_tester(std::shared_ptr<test::os_access_mock> pos)
-    : tester_common(tool::dwarfsck_main, "dwarfsck", std::move(pos)) {}
-
-dwarfsck_tester::dwarfsck_tester()
-    : dwarfsck_tester(std::make_shared<test::os_access_mock>()) {}
-
-dwarfsck_tester
-dwarfsck_tester::create_with_image(std::string image,
-                                   std::string const& image_file) {
-  return make_tester_with_image<dwarfsck_tester>(std::move(image), image_file);
-}
-
-dwarfsck_tester dwarfsck_tester::create_with_image() {
-  return create_with_image(build_test_image());
-}
-
-dwarfsextract_tester::dwarfsextract_tester(
-    std::shared_ptr<test::os_access_mock> pos)
-    : tester_common(tool::dwarfsextract_main, "dwarfsextract", std::move(pos)) {
-}
-
-dwarfsextract_tester::dwarfsextract_tester()
-    : dwarfsextract_tester(std::make_shared<test::os_access_mock>()) {}
-
-dwarfsextract_tester
-dwarfsextract_tester::create_with_image(std::string image,
-                                        std::string const& image_file) {
-  return make_tester_with_image<dwarfsextract_tester>(std::move(image),
-                                                      image_file);
-}
-
-dwarfsextract_tester dwarfsextract_tester::create_with_image() {
-  return create_with_image(build_test_image());
-}
-
 std::string
 build_test_image(std::vector<std::string> extra_args,
                  std::map<std::string, std::string> const& extra_files) {
@@ -407,32 +372,6 @@ std::set<uint64_t> get_all_fs_gids(reader::filesystem_v2 const& fs) {
     gids.insert(st.gid());
   });
   return gids;
-}
-
-std::unordered_map<std::string, std::string>
-get_md5_checksums(std::string image) {
-  auto t = dwarfsck_tester::create_with_image(std::move(image));
-  if (t.run({"image.dwarfs", "--checksum=md5"}) != 0) {
-    throw std::runtime_error("Failed to run dwarfsck: " + t.err());
-  }
-  auto out = t.out();
-
-  std::unordered_map<std::string, std::string> checksums;
-
-  for (auto line : split_to<std::vector<std::string_view>>(out, '\n')) {
-    if (line.empty()) {
-      continue;
-    }
-    auto pos = line.find("  ");
-    if (pos == std::string::npos) {
-      throw std::runtime_error("Invalid checksum line: " + std::string(line));
-    }
-    auto hash = line.substr(0, pos);
-    auto file = line.substr(pos + 2);
-    checksums.emplace(file, hash);
-  }
-
-  return checksums;
 }
 
 nlohmann::json fsinfo_json(reader::filesystem_v2 const& fs, int level) {

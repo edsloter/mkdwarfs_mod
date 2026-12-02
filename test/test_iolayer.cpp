@@ -188,9 +188,10 @@ class test_input_stream : public input_stream {
 class test_output_stream : public output_stream {
  public:
   test_output_stream(std::filesystem::path const& path, std::error_code& ec,
-                     test_file_access const* tfa)
+                     test_file_access const* tfa, bool append = false)
       : path_{path}
-      , tfa_{tfa} {
+      , tfa_{tfa}
+      , append_{append} {
     if (path_.empty()) {
       ec = std::make_error_code(std::errc::no_such_file_or_directory);
     }
@@ -204,6 +205,10 @@ class test_output_stream : public output_stream {
   void close(std::error_code& ec) override {
     if (auto error = tfa_->get_close_error(path_)) {
       ec = error.value();
+    } else if (append_) {
+      auto existing = tfa_->get_file(path_);
+      tfa_->set_file(path_,
+                     (existing ? *existing : std::string{}) + os_.str());
     } else {
       tfa_->set_file(path_, os_.str());
     }
@@ -221,6 +226,7 @@ class test_output_stream : public output_stream {
   std::ostringstream os_;
   std::filesystem::path path_;
   test_file_access const* tfa_;
+  bool append_{false};
 };
 
 class test_input_output_stream : public input_output_stream {
@@ -411,6 +417,47 @@ test_file_access::open_output_binary(std::filesystem::path const& path) const {
   return rv;
 }
 
+std::unique_ptr<output_stream>
+test_file_access::open_output_binary_append(std::filesystem::path const& path,
+                                            std::error_code& ec) const {
+  ++output_binary_open_count_;
+  ec.clear();
+  auto rv = std::make_unique<test_output_stream>(path, ec, this, true);
+  if (ec) {
+    rv.reset();
+  }
+  return rv;
+}
+
+std::unique_ptr<output_stream>
+test_file_access::open_output_binary_append(
+    std::filesystem::path const& path) const {
+  std::error_code ec;
+  auto rv = open_output_binary_append(path, ec);
+  if (ec) {
+    throw std::system_error(
+        ec, fmt::format("open_output_binary_append('{}')", path.string()));
+  }
+  return rv;
+}
+
+void test_file_access::rename(std::filesystem::path const& from,
+                              std::filesystem::path const& to,
+                              std::error_code& ec) const {
+  ec.clear();
+  if (from == to) {
+    return;
+  }
+  auto it = files_.find(from);
+  if (it == files_.end()) {
+    ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    return;
+  }
+  auto value = std::move(it->second);
+  files_.erase(it);
+  files_.insert_or_assign(to, std::move(value));
+}
+
 std::unique_ptr<input_output_stream>
 test_file_access::open(std::filesystem::path const& path,
                        std::ios_base::openmode mode,
@@ -462,6 +509,13 @@ test_file_access::get_open_error(std::filesystem::path const& path) const {
   if (auto it = open_errors_.find(path); it != open_errors_.end()) {
     return it->second;
   }
+  auto const s = path.string();
+  if (s.size() > 4 && s.ends_with(".tmp")) {
+    if (auto it = open_errors_.find(std::filesystem::path(s.substr(0, s.size() - 4)));
+        it != open_errors_.end()) {
+      return it->second;
+    }
+  }
   return std::nullopt;
 }
 
@@ -469,6 +523,13 @@ std::optional<std::error_code>
 test_file_access::get_close_error(std::filesystem::path const& path) const {
   if (auto it = close_errors_.find(path); it != close_errors_.end()) {
     return it->second;
+  }
+  auto const s = path.string();
+  if (s.size() > 4 && s.ends_with(".tmp")) {
+    if (auto it = close_errors_.find(std::filesystem::path(s.substr(0, s.size() - 4)));
+        it != close_errors_.end()) {
+      return it->second;
+    }
   }
   return std::nullopt;
 }

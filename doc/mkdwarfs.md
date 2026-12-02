@@ -297,7 +297,7 @@ Most other options are concerned with compression tuning:
   the duplicate data (and keeping file hashing would only add I/O without
   saving space).
 
-- `--min=`*size*, `--max=`*size*:
+- `--min=`*size*:
   Enable hierarchical, multi-pass global de-duplication (requires
   `--dedup-global`). Instead of a single CDC pass at the target chunk size,
   chunk sizes from *max* down to *min* (in powers of two) are tried, which can
@@ -307,6 +307,16 @@ Most other options are concerned with compression tuning:
   the data, so it is usually slower for little or no gain; it is mainly useful
   for inputs with mixed edit granularities.
 
+- `--max=`*size*:
+  Set the coarsest chunk size for hierarchical, multi-pass global
+  de-duplication (requires `--dedup-global`). The finest level is configured
+  with `--min`, and chunk sizes from *max* down to *min* (in powers of two)
+  are tried, which can find additional duplicates when files are edited at
+  different granularities. *max* must be a power of two, at least *min*, and at
+  most a quarter of the block size. This costs several passes over the data, so
+  it is usually slower for little or no gain; it is mainly useful for inputs
+  with mixed edit granularities.
+
 - `--max-index-memory=`*size*:
   Maximum amount of RAM used by the global de-duplication index (only with
   `--dedup-global`). When the limit is exceeded, index entries are spilled to
@@ -315,6 +325,14 @@ Most other options are concerned with compression tuning:
   reads and can slow a build down by orders of magnitude. As a rule of thumb,
   allow roughly 30-50 bytes per unique chunk (which is about 30 GiB for a
   450 GiB input de-duplicated at `1k`).
+
+- `--hash-batch-bytes=`*size*:
+  Maximum amount of chunk data that is batched and hashed in one parallel
+  pass during global de-duplication (only with `--dedup-global`). Batches are
+  assembled from the collected fragments and hashed concurrently by the worker
+  pool, which keeps multi-threaded hashing while bounding the temporary memory
+  used for batching. The default is `256m` (256 MiB), or the value of
+  `--max-index-memory` when set.
 
 - `--checkpoint-dir=`*path*:
   Journal scan results (and, with `--dedup-global`, the de-duplication index)

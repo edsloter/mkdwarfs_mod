@@ -505,13 +505,44 @@ file_scanner_<LoggerPolicy>::by_inode_group(inode_identity const& identity,
 template <typename LoggerPolicy>
 void file_scanner_<LoggerPolicy>::add_file(file_handle p) {
   auto const file_id = p.id();
+  auto const identity = p.get_inode_identity();
 
-  if (auto* files = by_inode_group(p.get_inode_identity(), true)) {
+  // Physical inode aliases with nlink==1 can occur when dereferencing is
+  // active (e.g. the same physical file reached through different symlink
+  // paths in different source trees).  Grouping them by inode identity would
+  // violate the nlink invariant, so keep them independent.
+  if (p.num_hard_links() <= 1) {
+    bool const has_conflicting_group = identity |
+        match{
+            [this](unique_inode_id const& id) {
+              if (auto ix = by_inode_id_->index_of(id)) {
+                return !by_inode_id_store_[*ix].second.empty();
+              }
+              return false;
+            },
+            [this](scoped_inode_id const& id) {
+              if (scoped_by_inode_id_) {
+                if (auto ix = scoped_by_inode_id_->index_of(id)) {
+                  return !scoped_by_inode_id_store_[*ix].second.empty();
+                }
+              }
+              return false;
+            },
+            [](std::monostate) { return false; },
+        };
+    if (has_conflicting_group) {
+      independent_store_.push_back(file_id);
+      return;
+    }
+  }
+
+  if (auto* files = by_inode_group(identity, true)) {
     files->push_back(file_id);
   } else {
     independent_store_.push_back(file_id);
   }
 }
+
 
 template <typename LoggerPolicy>
 uint64_t file_scanner_<LoggerPolicy>::compute_start_hash(file_handle p) {

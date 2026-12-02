@@ -101,6 +101,12 @@ class file_access {
   open_output_binary_append(std::filesystem::path const& path,
                             std::error_code& ec) const = 0;
 
+  // Atomically replaces the file at `to` with the file at `from`, overwriting
+  // any existing destination. Used to publish a fully written temporary image.
+  virtual void
+  rename(std::filesystem::path const& from, std::filesystem::path const& to,
+         std::error_code& ec) const = 0;
+
   virtual std::unique_ptr<input_output_stream>
   open(std::filesystem::path const& path,
        std::ios_base::openmode mode) const = 0;

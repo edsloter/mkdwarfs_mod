@@ -23,10 +23,9 @@
 # This script:
 #   - installs all required build dependencies via the system package
 #     manager (apt, dnf, pacman or zypper)
-#   - configures and builds mkdwarfs, dwarfsextract, dwarfsck (plus the
-#     dwarfs FUSE driver when libfuse3 is available)
-#   - runs a smoke test that verifies the --dedup-global option works and
-#     the resulting image extracts correctly
+#   - configures and builds mkdwarfs
+#   - runs a smoke test that verifies the --dedup-global option works
+#     and the resulting image is written correctly
 #
 # Usage:
 #   ./build_mkdwarfs_mod.sh [options]
@@ -37,7 +36,6 @@
 #   --jobs N            parallel build jobs    (default: nproc, env BUILD_JOBS)
 #   --static            fully static binaries (no shared library dependencies;
 #                       needs the static variants of all libraries installed)
-#   --no-fuse           do not build the dwarfs FUSE driver
 #   --with-tests        also build and run the global-dedup test suite
 #   --skip-smoke-test   skip the round-trip smoke test
 #   --skip-deps         skip dependency installation (use installed packages)
@@ -53,7 +51,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build-mod}"
 BUILD_TYPE="${BUILD_TYPE:-RelWithDebInfo}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-WITH_FUSE=0
 WITH_TESTS=0
 STATIC_BUILD=0
 SKIP_SMOKE_TEST=0
@@ -70,7 +67,6 @@ while [ $# -gt 0 ]; do
         --build-type)   BUILD_TYPE="$2"; shift 2 ;;
         --jobs)         BUILD_JOBS="$2"; shift 2 ;;
         --static)       STATIC_BUILD=1; shift ;;
-        --no-fuse)      WITH_FUSE=0; shift ;;
         --with-tests)   WITH_TESTS=1; shift ;;
         --skip-smoke-test) SKIP_SMOKE_TEST=1; shift ;;
         --skip-deps)    SKIP_DEPS=1; shift ;;
@@ -154,19 +150,18 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         nlohmann-json3-dev
         libutfcpp-dev
         libhowardhinnant-date-dev
-        libfuse3-dev
     )
 
     DNF_PACKAGES=(
         gcc-c++ cmake ninja-build pkgconf git ccache
         boost-chrono boost-filesystem boost-program-options boost-thread boost-uuid
         openssl-devel libxxhash-devel libzstd-devel lz4-devel xz-devel brotli-devel
-        libarchive-devel flac-devel json-devel utf8cpp-devel fuse3-devel
+        libarchive-devel flac-devel json-devel utf8cpp-devel
     )
 
     ARCH_PACKAGES=(
         base-devel cmake ninja pkgconf git ccache
-        boost openssl libxxhash zstd lz4 xz brotli libarchive flac nlohmann-json utf8cpp fuse3
+        boost openssl libxxhash zstd lz4 xz brotli libarchive flac nlohmann-json utf8cpp
     )
 
     ZYPPER_PACKAGES=(
@@ -175,7 +170,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         libboost_thread-devel libboost_chrono-devel libboost_uuid-devel
         libopenssl-devel libxxhash-devel libzstd-devel liblz4-devel
         liblzma-devel brotli-devel libarchive-devel libflac-devel
-        nlohmann_json-devel utf8cpp-devel fuse3-devel
+        nlohmann_json-devel utf8cpp-devel
     )
 
     if have apt-get; then
@@ -198,11 +193,11 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
     else
         echo "  Unsupported package manager (need apt/dnf/pacman/zypper)."
         echo "  Please install the required dependencies manually; see"
-        echo "  https://github.com/mhx/darfs/blob/main/README.md for a list."
+        echo "  https://github.com/mhx/dwarfs/blob/main/README.md for a list."
         echo ""
         echo "  Required libraries: boost (chrono, filesystem, program_options,"
         echo "  thread, uuid), openssl/libcrypto, xxhash, zstd, lz4, lzma, brotli,"
-        echo "  libarchive, flac, nlohmann-json, fuse3 (optional, for the driver)"
+        echo "  libarchive, flac, nlohmann-json"
         echo ""
         echo "  Re-run with --skip-deps once the packages are installed."
         exit 1
@@ -258,15 +253,6 @@ if have ninja; then
     CMAKE_ARGS+=(-G Ninja)
 fi
 
-if [ "$WITH_FUSE" -eq 1 ] && pkg-config --exists fuse3 2>/dev/null; then
-    CMAKE_ARGS+=(-DWITH_FUSE_DRIVER=ON)
-elif [ "$WITH_FUSE" -eq 1 ]; then
-    echo "  libfuse3 not found - building without the dwarfs FUSE driver."
-    CMAKE_ARGS+=(-DWITH_FUSE_DRIVER=OFF)
-else
-    CMAKE_ARGS+=(-DWITH_FUSE_DRIVER=OFF)
-fi
-
 if [ "$WITH_TESTS" -eq 1 ]; then
     CMAKE_ARGS+=(-DWITH_TESTS=ON)
 fi
@@ -284,7 +270,7 @@ if [ "$STATIC_BUILD" -eq 1 ]; then
     missing=""
     for lib in z zstd lz4 lzma ssl crypto archive \
                boost_filesystem boost_program_options boost_thread \
-               boost_chrono fuse3; do
+               boost_chrono; do
         if ! find /usr/lib /usr/local/lib -name "lib${lib}.a" 2>/dev/null \
             | grep -q .; then
             missing="$missing ${lib}.a"
@@ -369,9 +355,6 @@ cmake "${CMAKE_ARGS[@]}"
 step "Building..."
 
 TARGETS=(mkdwarfs)
-if [ "$WITH_FUSE" -eq 1 ] && pkg-config --exists fuse3 2>/dev/null; then
-    TARGETS+=(dwarfs-bin) # CMake target name; output is 'dwarfs'
-fi
 
 cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j "$BUILD_JOBS"
 

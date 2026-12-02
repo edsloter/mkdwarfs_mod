@@ -5,9 +5,14 @@
 > (`README`, build instructions, usage, and release binaries).
 
 A fork of [mhx/dwarfs](https://github.com/mhx/dwarfs) (upstream `main` as of
-2026-11-05; upstream release at the time: v0.15.8) adding
-**global byte-level (chunk-level) deduplication** before compression, plus
+2026-12-01; upstream release: v0.15.10) adding **global byte-level
+(chunk-level) deduplication** before compression, resumable builds, and
 all-in-one build scripts with full static binary support.
+
+This repository intentionally builds **only `mkdwarfs`**. The other DwarFS
+tools (`dwarfs`, `dwarfsck`, `dwarfsextract`, `pxattr`, and the universal
+binaries) are not built here; images produced by this fork remain fully
+compatible with them.
 
 ---
 
@@ -46,6 +51,10 @@ instead of hashing chunk by chunk on a single thread:
 - **Multi-pass:** when using `--min`/`--max`, the coarser-to-finer CDC
   passes are still processed sequentially, as finer passes depend on the
   results of coarser ones.
+- **Bounded batches:** `--hash-batch-bytes` caps the amount of chunk data
+  hashed in one parallel batch (default 256 MiB, or the value of
+  `--max-index-memory` when that is set), bounding temporary memory without
+  giving up multi-threaded hashing.
 
 
 ### Static binaries
@@ -99,8 +108,7 @@ powershell -ExecutionPolicy Bypass -File .\build_mkdwarfs_mod.ps1 `
     -BuildDir D:\builds\dwarfs-mod `
     -VcpkgRoot D:\tools\vcpkg `
     -Static `
-    -WithTests `
-    -NoFuseDriver
+    -WithTests
 ```
 
 ### `--dedup-global` syntax
@@ -174,7 +182,7 @@ memory for data that deduplicates at the coarser levels.
 mkdwarfs -i in -o out.dwarfs -C zstd --dedup-global --min 4k --max 128m
 ```
 
-This runs 8 CDC passes: 128m → 64m → 32m → 16m → 8m → 4m → 2m → 1m → 512k →
+This runs 16 CDC passes: 128m → 64m → 32m → 16m → 8m → 4m → 2m → 1m → 512k →
 256k → 128k → 64k → 32k → 16k → 8k → 4k.  Unmatched regions from each pass
 are excluded from finer passes.
 
@@ -194,6 +202,45 @@ are excluded from finer passes.
 
 Levels are processed sequentially for determinism.  Files within each level
 are processed in streaming order (one extent at a time, no full-file buffering).
+
+### Checkpoint / resume
+
+Global deduplication is a multi-pass, full-input scan, so a long build can be
+expensive to restart from scratch.  This fork can checkpoint its progress and
+resume an interrupted build without re-reading or re-hashing file data.
+
+Checkpointing is **automatically enabled** when `--dedup-global` is used.  The
+default location is `<output>.checkpoint`; override it with `--checkpoint-dir`.
+
+```bash
+# Interrupted build: just re-run the same command. A matching checkpoint is
+# discovered automatically and the build resumes where it left off.
+mkdwarfs -i in -o out.dwarfs -C zstd --dedup-global --max-index-memory 64g
+
+# Explicit checkpoint directory
+mkdwarfs -i in -o out.dwarfs -C zstd --dedup-global --checkpoint-dir ./my.ckpt
+
+# Force resume from an explicit checkpoint directory
+mkdwarfs -i in -o out.dwarfs -C zstd --dedup-global --checkpoint-dir ./my.ckpt --checkpoint-resume
+```
+
+| Flag | Description |
+|------|-------------|
+| `--checkpoint-dir=PATH` | Checkpoint directory (default with `--dedup-global`: `<output>.checkpoint`) |
+| `--checkpoint-resume` | Resume from the journal in `--checkpoint-dir`; if omitted with `--dedup-global`, a matching journal is auto-discovered |
+| `--checkpoint-keep` | Keep the checkpoint after a successful build (normally it is removed) |
+| `--checkpoint-interval=SIZE` | Bytes of input between checkpoints (default `2g`) |
+
+The on-disk checkpoint consists of a `phase1.journal` and a `phase2.state` file
+plus the sorted chunk-index spill files (`dedup_index.log` / `dedup_index.meta`).
+Resuming validates the checkpoint against the current input path and
+configuration; volatile command-line differences (output path, compression
+level, worker counts) do not invalidate a checkpoint, but changes to the input
+or dedup parameters do.
+
+Pressing **Ctrl+C** writes a checkpoint before exiting, so an interrupted build
+can be resumed by simply running the same command again.  This only applies
+when checkpointing is active (`--dedup-global` or an explicit `--checkpoint-dir`).
 
 ### Overhead
 
@@ -287,25 +334,32 @@ DwarFS tools.  The format is unchanged — no new metadata, no new block types.
 | Stock `dwarfs` FUSE-mounts with correct content | Pass |
 | Cross-platform: Linux image → Windows extract | Pass |
 | Cross-platform: Windows image → Linux extract | Pass |
-| Official v0.15.7 binaries vs our v0.15.5 fork | Pass |
+| Official v0.15.10 upstream binaries vs this fork | Pass |
+
+Images are compatible because this fork only changes how `mkdwarfs` *chooses*
+chunks and blocks; the resulting image uses the standard DwarFS format.  Use
+the matching or newer upstream release to read images produced here.
 
 ---
 
 ## What Was Modified
 
-Only the **writer/make** portion of DwarFS was modified.  The reader,
-mounter, extractor, and on-disk format are **unchanged**.
+The changes are confined to the **writer/make** path of DwarFS.  The reader,
+mounter, extractor, and on-disk format are **unchanged**.  The repository is
+also pruned to build only `mkdwarfs`, with the other tool sources and their
+manpages/completions/tests removed.
 
 ### New files
 
 | File | Purpose |
 |------|---------|
 | `include/dwarfs/writer/internal/cdc_chunker.h` | CDC chunker with gear-hash table, two-phase normalized masks |
+| `include/dwarfs/writer/internal/checkpoint_journal.h` | Checkpoint journal format and phase state (resume support) |
 | `include/dwarfs/writer/internal/global_dedup_index.h` | Content-addressed chunk index with disk spillover (phmap flat_hash_map, XXH3-128, sorted temp files) |
 | `include/dwarfs/writer/internal/global_dedup_segmenter.h` | Segmenter interface for global dedup mode |
 | `src/writer/internal/global_dedup_segmenter.cpp` | Implementation: single-pass and multi-pass CDC → hash → index → deferred write |
-| `test/cdc_chunker_test.cpp` | 6 unit tests for CDC chunker |
-| `test/tool_mkdwarfs_main_global_dedup_test.cpp` | 6 integration tests |
+| `test/cdc_chunker_test.cpp` | Unit tests for the CDC chunker |
+| `test/tool_mkdwarfs_main_global_dedup_test.cpp` | Integration tests for global dedup |
 | `build_mkdwarfs_mod.sh` | Linux all-in-one build script |
 | `build_mkdwarfs_mod.ps1` | Windows all-in-one build script |
 
@@ -313,27 +367,35 @@ mounter, extractor, and on-disk format are **unchanged**.
 
 | File | Change |
 |------|--------|
-| `tools/src/mkdwarfs_main.cpp` | `--dedup-global`, `--file-dedup`, `--min`, `--max`, `--max-index-memory` flag parsing |
-| `tools/src/dwarfs_main.cpp` | Cherry-picked upstream fix (gh #375): don't canonicalize mountpoint on Windows |
-| `tools/src/dwarfsck_main.cpp` | `vm.count()` → `vm.count()` (boost DLL compat) |
-| `tools/src/dwarfsextract_main.cpp` | Same boost DLL compat fix |
-| `src/writer/scanner.cpp` | Route to global dedup segmenter when enabled |
+| `tools/src/mkdwarfs_main.cpp` | `--dedup-global`, `--file-dedup`, `--min`, `--max`, `--max-index-memory`, `--hash-batch-bytes`, and checkpoint flags; auto-discovery of checkpoints; checkpoint on Ctrl+C |
+| `src/writer/scanner.cpp` | Route to global dedup segmenter, checkpoint journal read/write, resume plumbing |
 | `src/writer/segmenter.cpp` | Thread-ordering support for category streams |
 | `src/writer/segmenter_factory.cpp` | Factory selection for global dedup mode |
-| `src/writer/console_writer.cpp` | Display global dedup stats |
+| `src/writer/filesystem_writer.cpp` | Quiescent snapshot/restore for resuming a partial image |
+| `src/writer/internal/block_manager.cpp` | Snapshot/restore of logical→physical block mapping for checkpoints |
+| `src/internal/worker_group.cpp` | Propagate worker exceptions to `wait()` instead of hanging |
+| `src/file_access_generic.cpp` | Append-mode output stream for resuming a partial image |
+| `src/util.cpp` | Accept `b`/`B` (explicit byte) suffix in `parse_size_with_unit` |
+| `src/writer/internal/provisional_entry.cpp` | MSVC `if constexpr` fix for path separator comparison |
+| `src/writer/categorizer/libmagic_categorizer.cpp` | `vm.contains()` → `vm.count()` for boost DLL compatibility |
+| `include/dwarfs/file_access.h` | Declare append-mode output stream |
+| `include/dwarfs/writer/scanner_options.h` | Global dedup and checkpoint options |
 | `include/dwarfs/writer/segmenter.h` | Thread-segmented category interface + multi-pass config |
 | `include/dwarfs/writer/segmenter_factory.h` | Factory options for dedup params (min, max, index memory) |
+| `include/dwarfs/writer/internal/block_manager.h` | Checkpoint snapshot types |
+| `include/dwarfs/writer/internal/filesystem_writer_detail.h` | Writer checkpoint state |
+| `include/dwarfs/writer/internal/fragment_chunkable.h` | Keep `file_view` alive during parallel hashing |
 | `include/dwarfs/writer/internal/progress.h` | Global dedup progress counters |
-| `src/writer/internal/provisional_entry.cpp` | Cross-platform path separator fix (MSVC) |
-| `cmake/libdwarfs.cmake` | Added global_dedup_segmenter.cpp + PkgConfig::XXHASH |
-| `CMakeLists.txt` | `STATIC_BUILD_DO_NOT_USE` made Windows-aware (MSVC guard) |
-| `doc/mkdwarfs.md` | Documentation for `--dedup-global` flag |
+| `cmake/libdwarfs.cmake` | Added `global_dedup_segmenter.cpp` + `PkgConfig::XXHASH` |
+| `CMakeLists.txt` | mkdwarfs-only targets, manpage/test wiring, Windows-aware static build |
+| `doc/mkdwarfs.md` | Documentation for global dedup and checkpoint options |
+| `test/utils_test.cpp` | Coverage for the new `b`/`B` size suffix |
 
 ---
 
 ## License
 
 New source files are © 2026 Edward Sloter and licensed under
-[AGPLv3](../LICENSES/AGPL-3.0.txt). Modified original files retain the
-license of the original. See the [`LICENSES/`](../LICENSES) folder for the
+[AGPLv3](LICENSES/AGPL-3.0.txt). Modified original files retain the
+license of the original. See the [`LICENSES/`](LICENSES) folder for the
 full license texts of all dependencies.

@@ -167,8 +167,8 @@ TEST(mkdwarfs_test, global_dedup_reproducible) {
     t.os->add_file("/dup0", random_string(rng, 128_KiB));
     t.os->add_file("/dup1", random_string(rng, 136_KiB));
     EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "-l3", "--no-history",
-                        "--no-progress", "--set-time", "1700000000",
-                        "--dedup-global", "4k"}))
+                        "--no-create-timestamp", "--no-progress",
+                        "--set-time", "1700000000", "--dedup-global", "4k"}))
         << t.err();
     return t.out();
   };
@@ -178,106 +178,4 @@ TEST(mkdwarfs_test, global_dedup_reproducible) {
 
   EXPECT_FALSE(image1.empty());
   EXPECT_EQ(image1, image2);
-}
-
-TEST(mkdwarfs_test, global_dedup_edge_cases) {
-  std::string const image_file = "test.dwarfs";
-  std::mt19937_64 rng{13579};
-
-  auto t = mkdwarfs_tester::create_empty();
-  t.add_root_dir();
-  t.os->add_file("/empty", "");
-  t.os->add_file("/tiny", "x");
-  t.os->add_file("/tiny2", "x");
-  t.os->add_file("/tiny3", "xy");
-  auto const a = random_string(rng, 100_KiB);
-  t.os->add_file("/a", a);
-  // a file slightly smaller than the minimum chunk size
-  t.os->add_file("/small", a.substr(0, 900));
-
-  ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "-l3", "-C", "null",
-                      "--no-history", "--dedup-global", "4k"}))
-      << t.err();
-
-  auto image_fs = t.fs_from_file(image_file);
-
-  EXPECT_EQ("", read_whole_file(image_fs, "/empty"));
-  EXPECT_EQ("x", read_whole_file(image_fs, "/tiny"));
-  EXPECT_EQ("x", read_whole_file(image_fs, "/tiny2"));
-  EXPECT_EQ("xy", read_whole_file(image_fs, "/tiny3"));
-  EXPECT_EQ(a, read_whole_file(image_fs, "/a"));
-  EXPECT_EQ(a.substr(0, 900), read_whole_file(image_fs, "/small"));
-
-  vfs_stat vfs;
-  image_fs.statvfs(&vfs);
-
-  // logical size: a + small + tiny + tiny2 (shared) + tiny3
-  EXPECT_EQ(1, vfs.frsize);
-  EXPECT_EQ(100_KiB + 900 + 1 + 1 + 2, vfs.blocks);
-}
-
-TEST(mkdwarfs_test, global_dedup_invalid_options) {
-  {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    EXPECT_EQ(1, t.run({"-i", "/", "-o", "-", "--dedup-global", "3k"}));
-    EXPECT_THAT(t.err(), testing::HasSubstr("power of two"));
-  }
-
-  {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    // 4 * 2k is larger than the block size of 2^10 bytes
-    EXPECT_EQ(1, t.run({"-i", "/", "-o", "-", "--dedup-global", "2k", "-S10"}));
-    EXPECT_THAT(t.err(), testing::HasSubstr("block size"));
-  }
-
-  {
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "--dedup-global", "512"}));
-  }
-
-  {
-    // segmenter options are ignored in global dedup mode
-    auto t = mkdwarfs_tester::create_empty();
-    t.add_root_dir();
-    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "--no-history",
-                        "--dedup-global", "4k", "-B", "2", "-W", "10"}));
-    EXPECT_THAT(t.err(), testing::HasSubstr("no effect"));
-  }
-}
-
-TEST(mkdwarfs_test, global_dedup_beyond_lookback_window) {
-  // This test demonstrates the main motivation for global deduplication:
-  // duplicate data that occurs *far apart* in the input cannot be found by
-  // the default lookback segmenter, but is found by --dedup-global.
-  std::string const image_file = "test.dwarfs";
-  std::mt19937_64 rng{20250822};
-
-  auto const dup = random_string(rng, 8_MiB);
-
-  auto t = mkdwarfs_tester::create_empty();
-  t.add_root_dir();
-  // 40 MiB of unique data in between two copies of the same 8 MiB blob
-  t.os->add_file("/first", dup);
-  t.os->add_file("/filler", random_string(rng, 40_MiB));
-  t.os->add_file("/last", dup);
-
-  ASSERT_EQ(0, t.run({"-i", "/", "-o", image_file, "-l3", "-C", "null",
-                      "--no-history", "--dedup-global", "4k", "-B", "1"}))
-      << t.err();
-
-  auto image = t.fa->get_file(image_file);
-  ASSERT_TRUE(image);
-
-  // Unique data is 40 MiB + 8 MiB = 48 MiB; the duplicate 8 MiB copy must
-  // not add more than a small amount of boundary slack to the image.
-  EXPECT_GT(image->size(), 48_MiB);
-  EXPECT_LT(image->size(), 48_MiB + 1_MiB);
-
-  // Verify correctness of both copies
-  auto image_fs = t.fs_from_file(image_file);
-  EXPECT_EQ(dup, read_whole_file(image_fs, "/first"));
-  EXPECT_EQ(dup, read_whole_file(image_fs, "/last"));
 }

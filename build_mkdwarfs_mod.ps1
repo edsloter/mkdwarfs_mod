@@ -8,10 +8,8 @@
     - locates Visual Studio 2022 and CMake
     - clones/updates vcpkg (pinned to the manifest baseline) and builds all
       third-party dependencies via vcpkg manifest mode
-    - configures and builds mkdwarfs.exe, dwarfsextract.exe and dwarfsck.exe
-      (plus the dwarfs.exe FUSE driver if the WinFsp SDK is installed)
-    - runs a smoke test that verifies the --dedup-global option works and
-      the resulting image extracts correctly
+    - configures and builds mkdwarfs.exe
+    - runs a smoke test that verifies the --dedup-global option works
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\build_mkdwarfs_mod.ps1
@@ -60,12 +58,6 @@ param(
 
     # Skip the smoke test at the end
     [switch]$SkipSmokeTest,
-
-    # Force building the dwarfs.exe FUSE driver (requires WinFsp SDK)
-    [switch]$ForceFuseDriver,
-
-    # Disable building the dwarfs.exe FUSE driver
-    [switch]$NoFuseDriver,
 
     # Build fully static binaries (no runtime DLLs needed)
     [switch]$Static
@@ -187,12 +179,6 @@ Write-Host "  vcpkg ready: $vcpkgExe"
 
 Write-Step 'Configuring CMake...'
 
-# FUSE driver on Windows needs the WinFsp SDK
-$buildFuse = $false
-
-$fuseFlag = 'OFF'
-if ($buildFuse) { $fuseFlag = 'ON' }
-
 # Use the release-only vcpkg triplet. With the default triplet, CMake's
 # pkg-config integration can pick up *debug* libraries (the debug pkgconfig
 # directory comes first in CMAKE_PREFIX_PATH), which would silently link
@@ -264,7 +250,6 @@ if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
 Write-Step "Building ($Config)..."
 
 $targets = @('mkdwarfs')
-if ($buildFuse) { $targets += 'dwarfs-bin' } # CMake target name; output is dwarfs.exe
 
 & cmake --build $BuildDir --config $Config --target @targets -j
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
@@ -303,7 +288,6 @@ Write-Host '  --dedup-global support verified.' -ForegroundColor Green
 Write-Host ""
 Write-Host "Binaries:" -ForegroundColor Yellow
 $binaryNames = @('mkdwarfs.exe')
-if ($buildFuse) { $binaryNames += 'dwarfs.exe' }
 foreach ($name in $binaryNames) {
     $p = Get-BinPath $name
     Write-Host ("  {0,-20} {1,10:N1} MB" -f $name, ((Get-Item $p).Length / 1MB))

@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <ctime>
@@ -69,10 +71,14 @@
 #include <dwarfs/decompressor_registry.h>
 #include <dwarfs/error.h>
 #include <dwarfs/file_access.h>
+#include <dwarfs/filesystem_digests.h>
+#include <dwarfs/fs_source_os.h>
+#include <dwarfs/superblock_editor.h>
 #include <dwarfs/integral_value_parser.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/match.h>
 #include <dwarfs/os_access.h>
+#include <dwarfs/reader/compute_fs_digests.h>
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/container/sorted_array_map.h>
@@ -95,6 +101,7 @@
 #include <dwarfs/writer/filesystem_writer_options.h>
 #include <dwarfs/writer/filter_debug.h>
 #include <dwarfs/writer/fragment_order_parser.h>
+#include <dwarfs/writer/input_entry_reader.h>
 #include <dwarfs/writer/rule_based_entry_filter.h>
 #include <dwarfs/writer/scanner.h>
 #include <dwarfs/writer/scanner_options.h>
@@ -136,17 +143,10 @@ constexpr container::sorted_array_map debug_filter_modes{
 
 // Replace `to` with `from`, overwriting any existing file. Kept non-throwing
 // so callers can report the error through the normal logging path.
-void replace_file_atomically(std::filesystem::path const& from,
-                             std::filesystem::path const& to,
-                             std::error_code& ec) {
-  std::filesystem::rename(from, to, ec);
-  if (ec) {
-    // Some implementations refuse to overwrite an existing destination.
-    std::error_code ignored;
-    std::filesystem::remove(to, ignored);
-    ec.clear();
-    std::filesystem::rename(from, to, ec);
-  }
+void replace_file_atomically(iolayer const& iol, std::filesystem::path const& from,
+                            std::filesystem::path const& to,
+                            std::error_code& ec) {
+  iol.file->rename(from, to, ec);
 }
 
 constexpr size_t min_block_size_bits{10};
@@ -447,6 +447,18 @@ class time_value_tsv_logger {
   std::chrono::steady_clock::time_point start_time_;
 };
 
+std::uint64_t parse_timestamp(std::string const& value) {
+  if (value == "now") {
+    return std::time(nullptr);
+  }
+  if (auto const val = try_to<std::uint64_t>(value)) {
+    return *val;
+  }
+  return std::chrono::duration_cast<std::chrono::seconds>(
+              parse_time_point(value).time_since_epoch())
+      .count();
+}
+
 } // namespace
 
 int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
@@ -467,27 +479,37 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   }()};
 
   writer::segmenter_factory::config sf_config;
-  sys_string path_str, input_list_str, output_str, header_str;
+  sys_string path_str, input_list_str, output_str, header_str, fs_label,
+      root_like_str;
+  std::vector<sys_string> source_path_strs;
   std::string memory_limit, schema_compression, metadata_compression, timestamp,
       time_resolution, progress_mode, recompress_opts, pack_metadata,
       file_hash_algo, debug_filter, max_similarity_size, chmod_str,
-      history_compression, recompress_categories;
+      history_compression, recompress_categories, image_size_alignment_str,
+      rebuild_metadata_source_os_hint, uuid_str, superblock_digests_str,
+      root_mode_str, root_time_str, synthetic_time_str, dereference_str,
+      input_list_format_str;
   std::vector<sys_string> filter;
   std::vector<std::string> order, max_lookback_blocks, window_size, window_step,
       bloom_filter_size, compression;
   std::string dedup_global, dedup_min_str, dedup_max_str,
       max_index_memory_str, checkpoint_dir_str, checkpoint_interval_str,
       hash_batch_bytes_str;
-  size_t num_workers, num_scanner_workers, num_segmenter_workers;
+  size_t num_workers, num_scanner_workers, num_walk_workers,
+      num_segmenter_workers;
    bool no_progress = false, remove_header = false, no_section_index = false,
        force_overwrite = false, no_history = false, no_sparse_files = false,
        no_history_timestamps = false, no_history_command_line = false,
        rebuild_metadata = false, change_block_size = false, no_check = false,
        file_dedup = false, checkpoint_resume = false, checkpoint_keep = false,
-       no_dedupe = false;
+       no_dedupe = false, no_superblock = false, no_superblock_init = false,
+       clear_label = false, no_backwards_compat = false, reproducible = false,
+       estimate_compression_memory = false;
   unsigned level;
   int compress_niceness;
   uint16_t uid, gid;
+  file_stat::uid_type root_uid;
+  file_stat::gid_type root_gid;
   categorize_optval categorizer_list;
 
   integral_value_parser<size_t> max_lookback_parser;
@@ -498,6 +520,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   writer::scanner_options options;
   logger_options logopts;
+
+  auto const input_list_formats = writer::input_entry_reader_factory::names();
+  auto const input_list_format_desc = fmt::format(
+      "input list format ({})", fmt::join(input_list_formats, ", "));
 
   auto order_desc = "inode fragments order (" +
                     dwarfs::writer::fragment_order_parser::choices() + ")";
@@ -510,6 +536,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       fmt::format("show effect of filter rules without producing an image ({})",
                   fmt::join(ranges::views::keys(debug_filter_modes), ", "));
 
+  auto const uuid_desc =
+      fmt::format("set UUID in superblock ({}, {}, keep, or RFC 9562 string)",
+                  superblock_editor::kUuidRandom, superblock_editor::kUuidNil);
+
   auto hash_list = checksum::available_algorithms();
 
   auto file_hash_desc = fmt::format(
@@ -520,6 +550,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   auto categorize_desc =
       fmt::format("enable categorizers in the given order ({})",
                   fmt::join(catreg.categorizer_names(), ", "));
+
+  auto const source_os_hint_desc =
+      fmt::format("hint for source OS when rebuilding metadata ({})",
+                  fmt::join(get_fs_source_os_names(), ", "));
 
   auto lvl_def_val = [](auto opt) {
     return fmt::format("arg (={})", levels[default_level].*opt);
@@ -545,6 +579,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po_sys_value<sys_string>(&input_list_str),
         "file containing list of file paths relative to root directory "
         "or - for stdin")
+    ("input-list-format",
+        po::value<std::string>(&input_list_format_str)->default_value("plain"),
+        input_list_format_desc.c_str())
     ("output,o",
         po_sys_value<sys_string>(&output_str),
         "filesystem output name or - for stdout")
@@ -573,6 +610,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("compress-niceness",
         po::value<int>(&compress_niceness)->default_value(5),
         "compression worker threads niceness")
+    ("num-walk-workers",
+        po::value<size_t>(&num_walk_workers)->default_value(4),
+        "number of directory walking worker threads")
     ("num-scanner-workers",
         po::value<size_t>(&num_scanner_workers)
           ->value_name(dep_def_val("num-workers")),
@@ -581,6 +621,12 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po::value<size_t>(&num_segmenter_workers)
           ->value_name(dep_def_val("num-workers")),
         "number of segmenter worker threads")
+    ("num-file-prep-workers",
+        po::value<size_t>(&options.num_file_prep_workers)->default_value(2),
+        "file preparation workers (0: synchronous preparation)")
+    ("file-prep-queue-size",
+        po::value<size_t>(&options.file_prep_queue_size)->default_value(64),
+        "maximum outstanding file preparations per category")
     ("memory-limit,L",
         po::value<std::string>(&memory_limit)->default_value("auto"),
         "block manager memory limit")
@@ -590,6 +636,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("rebuild-metadata",
         po::value<bool>(&rebuild_metadata)->zero_tokens(),
         "fully rebuild metadata")
+    ("rebuild-metadata-source-os-hint",
+        po::value<std::string>(&rebuild_metadata_source_os_hint),
+        source_os_hint_desc.c_str())
     ("change-block-size",
         po::value<bool>(&change_block_size)->zero_tokens(),
         "change block size when recompressing")
@@ -643,12 +692,36 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po::value<bool>(&remove_header)->zero_tokens(),
         "remove any header present before filesystem data"
         " (use with --recompress)")
+    ("no-superblock",
+        po::value<bool>(&no_superblock)->zero_tokens(),
+        "don't add superblock to filesystem")
+    ("no-superblock-init",
+        po::value<bool>(&no_superblock_init)->zero_tokens(),
+        "don't initialize superblock fields after writing filesystem")
+    ("superblock-digests",
+        po::value<std::string>(&superblock_digests_str)->default_value("auto"),
+        "digests to store in superblock (auto, none, attr, tree, both)")
+    ("clear-label",
+        po::value<bool>(&clear_label)->zero_tokens(),
+        "clear inherited filesystem label")
+    ("label",
+        po_sys_value<sys_string>(&fs_label),
+        "set filesystem label to this string")
+    ("uuid",
+        po::value<std::string>(&uuid_str),
+        uuid_desc.c_str())
+    ("image-size-alignment",
+        po::value<std::string>(&image_size_alignment_str),
+        "make output image size a multiple of this value (must be a power of 2)")
     ("no-section-index",
         po::value<bool>(&no_section_index)->zero_tokens(),
         "don't add section index to file system")
     ("no-history",
         po::value<bool>(&no_history)->zero_tokens(),
         "don't add history to file system")
+    ("reproducible",
+        po::value<bool>(&reproducible)->zero_tokens(),
+        "omit non-deterministic timestamps and use a nil superblock UUID")
     ("no-history-timestamps",
         po::value<bool>(&no_history_timestamps)->zero_tokens(),
         "don't add timestamps to file system history")
@@ -658,6 +731,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("hollow",
         po::value<bool>(&options.hollow_filesystem)->zero_tokens(),
         "create hollow filesystem (only zero-filled files)")
+    ("no-backwards-compat",
+        po::value<bool>(&no_backwards_compat)->zero_tokens(),
+        "don't try to produce a backwards compatible filesystem")
     ;
 
   po::options_description segmenter_opts("Segmenter options");
@@ -753,6 +829,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po::value<std::string>(&history_compression)
           ->value_name(lvl_def_val(&level_defaults::schema_history_compression)),
         "history compression algorithm")
+    ("estimate-compression-memory",
+        po::value<bool>(&estimate_compression_memory)->zero_tokens(),
+        "estimate compression algorithm per-thread memory usage")
     ;
 
   po::options_description filter_opts("Filter options");
@@ -764,6 +843,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("debug-filter",
         po::value<std::string>(&debug_filter)->implicit_value("all"),
         debug_filter_desc.c_str())
+    ("dereference",
+        po::value<std::string>(&dereference_str)->implicit_value("symlinks"),
+        "follow symlinks (symlinks or external-symlinks)")
     ("remove-empty-dirs",
         po::value<bool>(&options.remove_empty_dirs)->zero_tokens(),
         "remove empty directories in file system")
@@ -792,6 +874,24 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("time-resolution",
         po::value<std::string>(&time_resolution),
         "resolution of inode timestamps (default: 1s)")
+    ("synthetic-time",
+        po::value<std::string>(&synthetic_time_str),
+        "default timestamp for synthetic input-list entries (unixtime or 'now')")
+    ("root-mode",
+        po::value<std::string>(&root_mode_str),
+        "set root directory permissions (octal)")
+    ("root-owner",
+        po::value<file_stat::uid_type>(&root_uid),
+        "set root directory owner (uid)")
+    ("root-group",
+        po::value<file_stat::gid_type>(&root_gid),
+        "set root directory group (gid)")
+    ("root-time",
+        po::value<std::string>(&root_time_str),
+        "set root directory timestamps (unixtime or 'now')")
+    ("root-like",
+        po_sys_value<sys_string>(&root_like_str),
+        "take root directory metadata from an existing directory")
     ("no-category-names",
         po::value<bool>(&options.metadata.no_category_names)->zero_tokens(),
         "don't add category names to file system")
@@ -820,6 +920,16 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   catreg.add_options(opts);
 
+  po::options_description positional_opts;
+  positional_opts.add_options()(
+      "source-path",
+      po_sys_value<std::vector<sys_string>>(&source_path_strs)->composing(),
+      "positional source paths");
+  po::options_description parse_opts;
+  parse_opts.add(opts).add(positional_opts);
+  po::positional_options_description positional;
+  positional.add("source-path", -1);
+
   po::variables_map vm;
 
   std::vector<std::string> command_line;
@@ -830,13 +940,16 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   }
 
   try {
-    auto parsed = po::parse_command_line(argc, argv, opts);
+    auto parsed = po::basic_command_line_parser<sys_char>(argc, argv)
+                      .options(parse_opts)
+                      .positional(positional)
+                      .run();
 
     po::store(parsed, vm);
     po::notify(vm);
 
     auto unrecognized =
-        po::collect_unrecognized(parsed.options, po::include_positional);
+        po::collect_unrecognized(parsed.options, po::exclude_positional);
 
     if (!unrecognized.empty()) {
       iol.err << "error: unrecognized argument(s) '"
@@ -926,12 +1039,42 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     return 0;
   }
 
-  if (vm.count("help") or
-      !(vm.count("input") or vm.count("input-list")) or
-      (!vm.count("output") and !vm.count("debug-filter"))) {
-    iol.out << tool::tool_header("mkdwarfs", extra_deps) << usage << "\n"
-            << basic_opts << "\n";
-    return 0;
+  if (vm.count("help") or argc == 1) {
+    if (!estimate_compression_memory) {
+      iol.out << tool::tool_header("mkdwarfs", extra_deps) << usage << "\n"
+              << basic_opts << "\n";
+      return 0;
+    }
+  }
+
+  if (!estimate_compression_memory and !(vm.count("input") or vm.count("input-list")) and
+      source_path_strs.empty()) {
+    iol.err << "error: no input specified\n";
+    return 1;
+  }
+
+  if (!estimate_compression_memory and !vm.count("output") and !vm.count("debug-filter")) {
+    iol.err << "error: no output specified\n";
+    return 1;
+  }
+
+  if (estimate_compression_memory && vm.count("output")) {
+    iol.err << "error: --estimate-compression-memory cannot be combined with --output\n";
+    return 1;
+  }
+
+  if (!source_path_strs.empty() &&
+      (vm.count("input") || vm.count("input-list"))) {
+    iol.err << "error: positional sources cannot be combined with "
+               "--input or --input-list\n";
+    return 1;
+  }
+
+  bool const recompress_tmp =
+      vm.count("recompress") || rebuild_metadata || change_block_size;
+  if (recompress_tmp && !source_path_strs.empty()) {
+    iol.err << "error: positional sources cannot be used when recompressing\n";
+    return 1;
   }
 
   if (level >= levels.size()) {
@@ -972,12 +1115,31 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     return 1;
   }
 
+  if (reproducible) {
+    if (vm.count("uuid") && uuid_str != superblock_editor::kUuidNil) {
+      iol.err << "error: --reproducible cannot be combined with --uuid="
+              << uuid_str << "; only --uuid=nil is allowed\n";
+      return 1;
+    }
+    options.metadata.no_create_timestamp = true;
+    no_history_timestamps = true;
+  }
+
   std::filesystem::path path(path_str);
-  std::optional<std::vector<std::filesystem::path>> input_list;
+  std::unique_ptr<writer::input_entry_reader> input_list_reader;
+  std::optional<std::vector<std::filesystem::path>> plain_input_list;
+  std::unique_ptr<std::istringstream> plain_stream_holder;
 
   if (vm.count("input-list")) {
     if (vm.count("filter")) {
       iol.err << "error: cannot combine --input-list and --filter\n";
+      return 1;
+    }
+
+    if (std::ranges::find(input_list_formats, input_list_format_str) ==
+        input_list_formats.end()) {
+      iol.err << "error: invalid --input-list-format: "
+              << input_list_format_str << "\n";
       return 1;
     }
 
@@ -989,34 +1151,31 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       path = iol.os->current_path();
     }
 
+    path = iol.os->canonical(path);
+
     std::filesystem::path input_list_path(input_list_str);
-    std::unique_ptr<input_stream> ifs;
-    std::istream* is;
+    writer::entry_reader_stream stream;
 
     if (input_list_path == "-") {
-      is = &iol.in;
+      stream = &iol.in;
     } else {
       std::error_code ec;
-      ifs = iol.file->open_input(input_list_path, ec);
-
+      auto ifs = iol.file->open_input(input_list_path, ec);
       if (ec) {
         iol.err << "cannot open input list file '" << input_list_path
                 << "': " << ec.message() << "\n";
         return 1;
       }
-
-      is = &ifs->is();
+      stream = std::move(ifs);
     }
 
-    std::string line;
-    input_list.emplace();
-
-    while (std::getline(*is, line)) {
-      std::filesystem::path p(line);
-      if (p.has_root_directory()) {
-        p = iol.os->canonical(p);
-      }
-      input_list->emplace_back(std::move(p));
+    stream_logger input_lgr(iol.term, iol.err, *iol.os);
+    try {
+      input_list_reader = writer::input_entry_reader_factory::create(
+          input_list_format_str, input_lgr, *iol.os, std::move(stream), path);
+    } catch (std::exception const& e) {
+      iol.err << "error: cannot read input list: " << e.what() << "\n";
+      return 1;
     }
   }
 
@@ -1024,6 +1183,19 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   bool recompress =
       vm.count("recompress") || rebuild_metadata || change_block_size;
+  std::optional<fs_source_os> source_os_hint;
+
+  if ((rebuild_metadata || change_block_size) &&
+      vm.count("rebuild-metadata-source-os-hint")) {
+    auto os = parse_fs_source_os(rebuild_metadata_source_os_hint);
+    if (!os) {
+      iol.err << "error: invalid source OS hint: "
+              << rebuild_metadata_source_os_hint << "\n";
+      return 1;
+    }
+    source_os_hint = *os;
+  }
+
   utility::rewrite_options rw_opts;
   if (recompress) {
     std::unordered_map<std::string, unsigned> const modes{
@@ -1086,6 +1258,113 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   }
 
   options.num_segmenter_workers = num_segmenter_workers;
+  options.num_walk_workers = num_walk_workers;
+
+  if (vm.count("dereference")) {
+    if (dereference_str == "symlinks") {
+      options.dereference = writer::dereference_mode::symlinks;
+    } else if (dereference_str == "external-symlinks") {
+      options.dereference = writer::dereference_mode::external_symlinks;
+    } else {
+      iol.err << "error: invalid --dereference mode '" << dereference_str
+              << "' (expected symlinks or external-symlinks)\n";
+      return 1;
+    }
+  }
+
+  if (recompress && vm.count("dereference")) {
+    iol.err << "error: --dereference cannot be used when recompressing\n";
+    return 1;
+  }
+
+  writer::scan_root_attributes root_attributes;
+
+  if (vm.count("root-mode")) {
+    std::string_view mode{root_mode_str};
+    if (mode.starts_with("0o") || mode.starts_with("0O")) {
+      mode.remove_prefix(2);
+    }
+    unsigned parsed_mode{};
+    auto const [end, ec] =
+        std::from_chars(mode.data(), mode.data() + mode.size(), parsed_mode, 8);
+    if (mode.empty() || ec != std::errc{} || end != mode.data() + mode.size() ||
+        parsed_mode > 07777) {
+      iol.err << "error: invalid --root-mode '" << root_mode_str << "'\n";
+      return 1;
+    }
+    root_attributes.mode = static_cast<file_stat::mode_type>(parsed_mode);
+  }
+
+  if (vm.count("root-owner")) {
+    root_attributes.uid = root_uid;
+  }
+  if (vm.count("root-group")) {
+    root_attributes.gid = root_gid;
+  }
+  if (vm.count("root-time")) {
+    try {
+      auto const time = parse_timestamp(root_time_str);
+      if (!std::in_range<file_stat::time_type>(time)) {
+        iol.err << "error: --root-time is out of range\n";
+        return 1;
+      }
+      root_attributes.time = static_cast<file_stat::time_type>(time);
+    } catch (std::exception const& e) {
+      iol.err << "error: invalid --root-time: " << e.what() << "\n";
+      return 1;
+    }
+  }
+
+  std::optional<file_stat::time_type> explicit_synthetic_time;
+  if (vm.count("synthetic-time")) {
+    if (!vm.count("input-list")) {
+      iol.err << "error: --synthetic-time requires --input-list\n";
+      return 1;
+    }
+    try {
+      auto const time = parse_timestamp(synthetic_time_str);
+      if (!std::in_range<file_stat::time_type>(time)) {
+        iol.err << "error: --synthetic-time is out of range\n";
+        return 1;
+      }
+      explicit_synthetic_time = static_cast<file_stat::time_type>(time);
+    } catch (std::exception const& e) {
+      iol.err << "error: invalid --synthetic-time: " << e.what() << "\n";
+      return 1;
+    }
+  }
+
+  if (recompress && (vm.count("root-mode") || vm.count("root-owner") ||
+                     vm.count("root-group") || vm.count("root-time") ||
+                     vm.count("root-like"))) {
+    iol.err << "error: root directory options cannot be used when "
+               "recompressing\n";
+    return 1;
+  }
+
+  std::optional<file_stat> root_metadata;
+  if (vm.count("root-like")) {
+    auto const rpath = std::filesystem::path{root_like_str};
+    try {
+      auto const resolved = iol.os->canonical(rpath);
+      auto st = iol.os->symlink_info(resolved);
+      if (auto const ec = st.error()) {
+        iol.err << "error: cannot stat --root-like directory '" << rpath
+                << "': " << ec.message() << "\n";
+        return 1;
+      }
+      if (!st.is_directory()) {
+        iol.err << "error: --root-like path '" << rpath
+                << "' is not a directory\n";
+        return 1;
+      }
+      root_metadata.emplace(std::move(st));
+    } catch (std::exception const& e) {
+      iol.err << "error: cannot stat --root-like directory '" << rpath
+              << "': " << e.what() << "\n";
+      return 1;
+    }
+  }
 
   std::vector<writer::debug_filter_entry> debug_filter_entries;
 
@@ -1298,7 +1577,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   LOG_PROXY(debug_logger_policy, lgr);
 
-  if (vm.count("file-hash")) {
+  if (vm.count("file-hash") && !estimate_compression_memory) {
     LOG_WARN << "the '--file-hash' option is deprecated and will be removed in "
                 "a future version";
     if (file_hash_algo == "none") {
@@ -1310,6 +1589,62 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   if (options.hollow_filesystem) {
     LOG_WARN
         << "creating hollow filesystem, no actual file data will be stored";
+  }
+
+  std::optional<std::uint64_t> source_date_epoch;
+
+  if (auto const value = iol.os->getenv("SOURCE_DATE_EPOCH")) {
+    if (recompress) {
+      LOG_WARN << "SOURCE_DATE_EPOCH is ignored when rewriting a filesystem";
+    } else {
+      std::uint64_t epoch{};
+      auto const [end, ec] =
+          std::from_chars(value->data(), value->data() + value->size(), epoch);
+
+      if (ec != std::errc{} || end != value->data() + value->size() ||
+          !std::in_range<std::time_t>(epoch) ||
+          !std::in_range<file_stat::time_type>(epoch)) {
+        LOG_ERROR << "invalid SOURCE_DATE_EPOCH: expected a non-negative Unix "
+                     "timestamp";
+        return 1;
+      }
+
+      source_date_epoch = epoch;
+      options.metadata.create_timestamp = epoch;
+
+      if (!vm.count("set-time")) {
+        options.metadata.max_file_timestamp =
+            static_cast<file_stat::time_type>(epoch);
+      }
+    }
+  }
+
+  std::optional<file_stat::time_type> synthetic_time;
+
+  if (vm.count("input-list")) {
+    if (explicit_synthetic_time) {
+      synthetic_time = *explicit_synthetic_time;
+    } else if (source_date_epoch) {
+      synthetic_time = static_cast<file_stat::time_type>(*source_date_epoch);
+    } else if (std::filesystem::path{input_list_str} != "-") {
+      try {
+        auto const list_path = iol.os->canonical(input_list_str);
+        auto const st = iol.os->symlink_info(list_path);
+        if (auto ec = st.error()) {
+          throw std::system_error(ec, list_path.string());
+        }
+        synthetic_time = st.mtime();
+      } catch (std::system_error const& e) {
+        LOG_WARN << "cannot determine input-list file timestamp: "
+                 << exception_str(e);
+      }
+    }
+
+    if (!synthetic_time) {
+      synthetic_time =
+          reproducible ? file_stat::time_type{0}
+                       : static_cast<file_stat::time_type>(std::time(nullptr));
+    }
   }
 
   if (auto const res = options.metadata.time_resolution) {
@@ -1330,7 +1665,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   writer::writer_progress::update_function_type updater;
 
-  if (options.debug_filter_function) {
+  if (options.debug_filter_function || estimate_compression_memory) {
     updater = [](writer::writer_progress&, bool) {};
   } else {
     updater = [&](writer::writer_progress& p, bool last) {
@@ -1389,7 +1724,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   if (checkpoint_dir_str.empty() && !dedup_global.empty() &&
       dedup_global != "off" && !options.debug_filter_function &&
-      sys_string_to_string(output_str) != "-") {
+      !estimate_compression_memory && sys_string_to_string(output_str) != "-") {
     checkpoint_dir_str = sys_string_to_string(output_str) + ".checkpoint";
     LOG_INFO << "global de-duplication enabled: defaulting checkpoint directory to '"
              << checkpoint_dir_str << "'";
@@ -1524,7 +1859,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   uint64_t resume_image_size = 0;
 
   if (!checkpoint_dir_str.empty() && checkpoint_resume && output != "-" &&
-      !options.debug_filter_function) {
+      !options.debug_filter_function && !estimate_compression_memory) {
     auto const p2_path =
         std::filesystem::path(checkpoint_dir_str) / "phase2.state";
     auto tmp_path = output;
@@ -1554,8 +1889,17 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     }
   }
 
-  if (!options.debug_filter_function) {
+  if (!options.debug_filter_function && !estimate_compression_memory) {
     if (output != "-") {
+      std::error_code ec_equiv;
+      if (recompress && iol.file->equivalent(output, path, ec_equiv)) {
+        LOG_ERROR << "refusing to overwrite input file system";
+        return 1;
+      }
+      if (ec_equiv) {
+        LOG_DEBUG << "file equivalence check failed: " << ec_equiv.message();
+      }
+
       if (iol.file->exists(output) && !force_overwrite) {
         LOG_ERROR << "output file already exists, use --force to overwrite";
         return 1;
@@ -1580,36 +1924,12 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         }
         LOG_INFO << "resuming build: appending to existing image ("
                  << size_with_unit(resume_image_size) << ")";
-        auto stream = iol.file->open_output_binary_append(temp_output, ec);
-        if (ec) {
-          LOG_ERROR << "cannot reopen output file '" << temp_output
-                    << "' for append: " << ec.message();
-          return 1;
-        }
-        assert(stream);
-        os.emplace<std::unique_ptr<output_stream>>(std::move(stream));
       } else {
-        {
-          std::error_code rec;
-          std::filesystem::remove(temp_output, rec);
-        }
-
-        auto stream = iol.file->open_output_binary(temp_output, ec);
-
-        if (ec) {
-          LOG_ERROR << "cannot open output file '" << temp_output
-                    << "': " << ec.message();
-          return 1;
-        }
-
-        assert(stream);
-
-        LOG_VERBOSE << "writing output to temporary file '" << temp_output
-                    << "' (moved to '" << output << "' on success)";
-
-        os.emplace<std::unique_ptr<output_stream>>(std::move(stream));
+        std::error_code rec;
+        std::filesystem::remove(temp_output, rec);
       }
     } else {
+      no_superblock_init = true;
       ensure_binary_mode(iol.out);
     }
   } else {
@@ -1651,10 +1971,15 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   std::shared_ptr<writer::category_resolver> cat_resolver;
 
   if (recompress) {
-    input_filesystem.emplace(
-        lgr, *iol.os, path,
-        reader::filesystem_options{
-            .image_offset = reader::filesystem_options::IMAGE_OFFSET_AUTO});
+    try {
+      input_filesystem.emplace(
+          lgr, *iol.os, path,
+          reader::filesystem_options{
+              .image_offset = reader::filesystem_options::IMAGE_OFFSET_AUTO});
+    } catch (std::exception const& e) {
+      LOG_ERROR << "could not open input filesystem: " << e.what();
+      return 1;
+    }
 
     if (!no_check) {
       LOG_INFO << "checking input filesystem...";
@@ -1689,27 +2014,29 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   size_t mem_limit = 0;
 
-  {
-    auto const output_block_size = recompress && !change_block_size
-                                       ? input_filesystem->block_size()
-                                       : UINT64_C(1)
-                                             << sf_config.block_size_bits;
+  if (!estimate_compression_memory) {
+    {
+      auto const output_block_size = recompress && !change_block_size
+                                         ? input_filesystem->block_size()
+                                         : UINT64_C(1)
+                                               << sf_config.block_size_bits;
 
-    if (memory_limit == "auto") {
-      mem_limit = compute_memory_limit(output_block_size, num_workers);
-      LOG_VERBOSE << "using memory limit of " << size_with_unit(mem_limit);
-    } else {
-      mem_limit = parse_size_with_unit(memory_limit);
-    }
+      if (memory_limit == "auto") {
+        mem_limit = compute_memory_limit(output_block_size, num_workers);
+        LOG_VERBOSE << "using memory limit of " << size_with_unit(mem_limit);
+      } else {
+        mem_limit = parse_size_with_unit(memory_limit);
+      }
 
-    // TODO:
-    if (auto const min_memory_req = num_workers * output_block_size;
-        mem_limit < min_memory_req /* && compression != "null" */) {
-      LOG_WARN << "low memory limit (" << size_with_unit(mem_limit)
-               << "), need " << size_with_unit(min_memory_req)
-               << " to efficiently compress "
-               << size_with_unit(output_block_size) << " blocks with "
-               << num_workers << " threads";
+      // TODO:
+      if (auto const min_memory_req = num_workers * output_block_size;
+          mem_limit < min_memory_req /* && compression != "null" */) {
+        LOG_WARN << "low memory limit (" << size_with_unit(mem_limit)
+                 << "), need " << size_with_unit(min_memory_req)
+                 << " to efficiently compress "
+                 << size_with_unit(output_block_size) << " blocks with "
+                 << num_workers << " threads";
+      }
     }
   }
 
@@ -1920,7 +2247,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   if (sf_config.hash_batch_bytes == 0) {
     sf_config.hash_batch_bytes = size_t{256} * 1024 * 1024;
   }
-  if (sf_config.hash_batch_bytes > 0) {
+  if (sf_config.hash_batch_bytes > 0 && !estimate_compression_memory) {
     LOG_INFO << "global dedup hash batch size: "
              << size_with_unit(sf_config.hash_batch_bytes);
   }
@@ -1933,11 +2260,245 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                             std::numeric_limits<size_t>::max(),
                             compress_niceness);
 
+  uint64_t const image_size_alignment =
+      vm.count("image-size-alignment")
+          ? parse_size_with_unit(image_size_alignment_str)
+          : 1;
+
+  if (!std::has_single_bit(image_size_alignment)) {
+    LOG_ERROR
+        << "the argument to '--image-size-alignment' must be a power of 2";
+    return 1;
+  }
+
+  if (vm.count("label") && clear_label) {
+    LOG_ERROR << "'--label' and '--clear-label' are mutually exclusive";
+    return 1;
+  }
+
+  bool const want_attr_digest = superblock_digests_str == "auto" ||
+                                superblock_digests_str == "both" ||
+                                superblock_digests_str == "attr";
+  bool const want_tree_digest = superblock_digests_str == "auto" ||
+                                superblock_digests_str == "both" ||
+                                superblock_digests_str == "tree";
+  if (superblock_digests_str != "auto" && superblock_digests_str != "both" &&
+      superblock_digests_str != "none" && superblock_digests_str != "attr" &&
+      superblock_digests_str != "tree") {
+    LOG_ERROR << "invalid '--superblock-digests' mode: "
+              << superblock_digests_str;
+    return 1;
+  }
+
+  if (!no_backwards_compat) {
+    if (vm.count("label")) {
+      LOG_ERROR << "the '--label' option requires '--no-backwards-compat'";
+      return 1;
+    }
+    if (vm.count("uuid")) {
+      LOG_ERROR << "the '--uuid' option requires '--no-backwards-compat'";
+      return 1;
+    }
+    if (clear_label) {
+      LOG_ERROR << "'--clear-label' requires '--no-backwards-compat'";
+      return 1;
+    }
+    if (superblock_digests_str != "auto" && superblock_digests_str != "none") {
+      LOG_ERROR << "'--superblock-digests' requires a superblock";
+      return 1;
+    }
+    no_superblock = true;
+  }
+
+  if (no_superblock) {
+    if (clear_label) {
+      LOG_ERROR << "'--clear-label' cannot be used with '--no-superblock'";
+      return 1;
+    }
+    if (superblock_digests_str != "auto" &&
+        (want_attr_digest || want_tree_digest)) {
+      LOG_ERROR << "cannot request digests without a superblock";
+      return 1;
+    }
+    if (vm.count("label")) {
+      LOG_ERROR << "the '--label' option cannot be used with '--no-superblock'";
+      return 1;
+    }
+    if (vm.count("uuid")) {
+      LOG_ERROR << "the '--uuid' option cannot be used with '--no-superblock'";
+      return 1;
+    }
+  } else {
+    try {
+      if (reproducible) {
+        uuid_str = superblock_editor::kUuidNil;
+      } else if (!vm.count("uuid")) {
+        if (recompress && input_filesystem && input_filesystem->has_superblock()) {
+          uuid_str = "keep";
+        } else {
+          uuid_str = superblock_editor::kUuidRandom;
+        }
+      }
+
+      if (uuid_str == "keep") {
+        if (!recompress) {
+          LOG_ERROR << "'--uuid=keep' can only be used when recompressing an "
+                       "existing filesystem";
+          return 1;
+        }
+        if (!input_filesystem || !input_filesystem->has_superblock()) {
+          LOG_ERROR << "'--uuid=keep' requires a source superblock";
+          return 1;
+        }
+        if (auto existing_uuid = input_filesystem->filesystem_uuid()) {
+          uuid_str = *existing_uuid;
+        } else {
+          uuid_str = superblock_editor::kUuidNil;
+        }
+      }
+    } catch (std::exception const& e) {
+      LOG_ERROR << "invalid UUID: " << e.what();
+      return 1;
+    }
+  }
+
   writer::filesystem_writer_options fswopts;
   fswopts.max_queue_size = mem_limit;
   fswopts.worst_case_block_size = UINT64_C(1) << sf_config.block_size_bits;
   fswopts.remove_header = remove_header;
   fswopts.no_section_index = no_section_index;
+  fswopts.no_superblock = no_superblock;
+  fswopts.no_backwards_compat = no_backwards_compat;
+
+  if (vm.count("image-size-alignment")) {
+    fswopts.image_size_alignment = image_size_alignment;
+  } else if (input_filesystem.has_value()) {
+    fswopts.image_size_alignment = input_filesystem->image_size_alignment();
+  }
+
+  if (!no_superblock) {
+    fswopts.uuid = uuid_str;
+  }
+
+  if (vm.count("label")) {
+    fswopts.fs_label = sys_string_to_string(fs_label);
+  } else if (!clear_label && input_filesystem.has_value()) {
+    fswopts.fs_label = input_filesystem->filesystem_label();
+  }
+
+  if (!no_superblock) {
+    try {
+      superblock_editor::builder().set_fs_label(fswopts.fs_label);
+    } catch (std::exception const& e) {
+      LOG_ERROR << "invalid filesystem label: " << e.what();
+      return 1;
+    }
+  }
+
+  if (recompress && input_filesystem.has_value()) {
+    auto digests = input_filesystem->digests();
+
+    if (rebuild_metadata || change_block_size) {
+      digests.attr_digest.reset();
+    }
+
+    if (!want_attr_digest) {
+      digests.attr_digest.reset();
+    }
+
+    if (!want_tree_digest) {
+      digests.tree_digest.reset();
+    }
+
+    if (digests.attr_digest || digests.tree_digest) {
+      fswopts.digests = digests;
+    }
+  }
+
+  if (!no_superblock && no_superblock_init &&
+      (superblock_digests_str == "attr" || superblock_digests_str == "tree" ||
+       superblock_digests_str == "both")) {
+    bool const have_attr = fswopts.digests && fswopts.digests->attr_digest;
+    bool const have_tree = fswopts.digests && fswopts.digests->tree_digest;
+
+    if ((want_attr_digest && !have_attr) || (want_tree_digest && !have_tree)) {
+      LOG_ERROR << "requested superblock digests cannot be produced without "
+                   "post-write initialization";
+      return 1;
+    }
+  }
+
+  writer::categorized_option<block_compressor> compression_opt;
+  writer::contextual_option_parser cop("--compression", compression_opt, cp,
+                                       compressor_parser);
+  compression_opt.set_default(
+      block_compressor(std::string(defaults.data_compression)));
+
+  try {
+    cop.parse(compression);
+    categorizer_list.add_implicit_defaults(cop);
+    LOG_VERBOSE << cop.as_string();
+
+    if (estimate_compression_memory) {
+      auto bc = compression_opt.get();
+      auto mem_req = bc.estimate_memory_usage(fswopts.worst_case_block_size);
+      iol.out << bc.describe() << " will use up to " << size_with_unit(mem_req)
+              << " per worker thread to compress "
+              << size_with_unit(fswopts.worst_case_block_size) << " blocks\n";
+      return 0;
+    }
+
+    {
+      auto bc = compression_opt.get();
+      if (!bc.metadata_requirements().empty()) {
+        throw std::runtime_error(
+            fmt::format("compression '{}' cannot be used without a category: "
+                        "metadata requirements not met",
+                        bc.describe()));
+      }
+    }
+
+    if (!recompress) {
+      compression_opt.visit_contextual([catmgr = options.inode.categorizer_mgr](
+                                           auto cat,
+                                           block_compressor const& bc) {
+        try {
+          catmgr->set_metadata_requirements(cat, bc.metadata_requirements());
+        } catch (std::exception const& e) {
+          throw std::runtime_error(
+              fmt::format("compression '{}' cannot be used for category '{}': "
+                          "metadata requirements not met ({})",
+                          bc.describe(), catmgr->category_name(cat), e.what()));
+        }
+      });
+    }
+  } catch (std::exception const& e) {
+    LOG_ERROR << e.what();
+    return 1;
+  }
+
+  if (!options.debug_filter_function && !estimate_compression_memory &&
+      output != "-") {
+    std::error_code ec;
+    auto stream = resuming_output
+                      ? iol.file->open_output_binary_append(temp_output, ec)
+                      : iol.file->open_output_binary(temp_output, ec);
+
+    if (ec) {
+      LOG_ERROR << "cannot open output file '" << temp_output
+                << "': " << ec.message();
+      return 1;
+    }
+
+    assert(stream);
+
+    if (!resuming_output) {
+      LOG_VERBOSE << "writing output to temporary file '" << temp_output
+                  << "' (moved to '" << output << "' on success)";
+    }
+
+    os.emplace<std::unique_ptr<output_stream>>(std::move(stream));
+  }
 
   std::optional<writer::filesystem_writer> fsw;
 
@@ -1957,25 +2518,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     fsw->add_section_compressor(section_type::METADATA_V2, metadata_bc);
     fsw->add_section_compressor(section_type::HISTORY, history_bc);
 
-    writer::categorized_option<block_compressor> compression_opt;
-    writer::contextual_option_parser cop("--compression", compression_opt, cp,
-                                         compressor_parser);
-    compression_opt.set_default(
-        block_compressor(std::string(defaults.data_compression)));
-    cop.parse(compression);
-    categorizer_list.add_implicit_defaults(cop);
-    LOG_VERBOSE << cop.as_string();
-
     {
       auto bc = compression_opt.get();
-
-      if (!bc.metadata_requirements().empty()) {
-        throw std::runtime_error(
-            fmt::format("compression '{}' cannot be used without a category: "
-                        "metadata requirements not met",
-                        bc.describe()));
-      }
-
       fsw->add_default_compressor(std::move(bc));
     }
 
@@ -1985,18 +2529,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
             fsw->add_category_compressor(cat, bc);
           });
     } else {
-      compression_opt.visit_contextual([catmgr = options.inode.categorizer_mgr,
-                                        &fsw](auto cat,
+      compression_opt.visit_contextual([&fsw](auto cat,
                                               block_compressor const& bc) {
-        try {
-          catmgr->set_metadata_requirements(cat, bc.metadata_requirements());
-          fsw->add_category_compressor(cat, bc);
-        } catch (std::exception const& e) {
-          throw std::runtime_error(
-              fmt::format("compression '{}' cannot be used for category '{}': "
-                          "metadata requirements not met ({})",
-                          bc.describe(), catmgr->category_name(cat), e.what()));
-        }
+        fsw->add_category_compressor(cat, bc);
       });
     }
   } catch (std::exception const& e) {
@@ -2010,6 +2545,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     if (recompress) {
       if (rebuild_metadata || change_block_size) {
         rw_opts.rebuild_metadata = options.metadata;
+        rw_opts.rebuild_metadata->source_os_hint = source_os_hint;
       }
       if (change_block_size) {
         rw_opts.change_block_size = UINT64_C(1) << sf_config.block_size_bits;
@@ -2037,8 +2573,48 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
       std::vector<writer::scan_source> sources;
 
-      if (input_list) {
-        for (auto const& p : *input_list) {
+      if (!source_path_strs.empty()) {
+        sources.reserve(source_path_strs.size());
+
+        for (auto const& source_str : source_path_strs) {
+          if (source_str.empty()) {
+            iol.err << "error: empty source path\n";
+            return 1;
+          }
+
+          std::filesystem::path source_path(source_str);
+          bool const contents = source_str.back() == static_cast<sys_char>('/') ||
+#ifdef _WIN32
+                                source_str.back() == static_cast<sys_char>('\\') ||
+#endif
+                                source_path.filename() == ".";
+
+          if (source_path.is_relative()) {
+            source_path = iol.os->current_path() / source_path;
+          }
+
+          if (contents) {
+            source_path = iol.os->canonical(source_path);
+            if (source_path.has_relative_path() && !source_path.has_filename()) {
+              source_path = source_path.parent_path();
+            }
+          } else {
+            source_path = source_path.lexically_normal();
+          }
+
+          sources.push_back({.path = std::move(source_path),
+                             .mode = contents ? writer::scan_source_mode::contents
+                                              : writer::scan_source_mode::entry});
+        }
+      } else if (input_list_reader) {
+        sources.push_back({.path = path,
+                           .input_entries = std::move(input_list_reader),
+                           .mode = writer::scan_source_mode::contents});
+        if (synthetic_time) {
+          sources.back().synthetic_time = synthetic_time;
+        }
+      } else if (plain_input_list) {
+        for (auto const& p : *plain_input_list) {
           sources.push_back({.path = p, .mode = writer::scan_source_mode::entry});
         }
       } else {
@@ -2048,7 +2624,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       s.scan(*fsw,
              {.sources = std::move(sources),
               .fa = iol.file,
-              .extra_deps = extra_deps},
+              .extra_deps = extra_deps,
+              .root_metadata = std::move(root_metadata),
+              .root_attributes = root_attributes},
              prog);
 
       options.inode.categorizer_mgr.reset();
@@ -2103,11 +2681,73 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     }
   }
 
+  if (!no_superblock && !no_superblock_init) {
+    try {
+      auto& init_path = temp_output.empty() ? output : temp_output;
+      superblock_editor ed;
+      auto ios = iol.file->open(init_path, std::ios::in | std::ios::out |
+                                               std::ios::binary);
+      auto& stream = ios->ios();
+
+      ed.read(stream);
+
+      stream.seekg(0, std::ios::end);
+      ed.init_fs_size(stream.tellg() - ed.image_offset());
+
+      bool const need_attr = want_attr_digest && !ed.attr_digest();
+      bool const need_tree = want_tree_digest && !ed.tree_digest();
+
+      if (need_attr || need_tree) {
+        reader::filesystem_v2 fs(
+            lgr, *iol.os, init_path,
+            reader::filesystem_options{
+                .image_offset = reader::filesystem_options::IMAGE_OFFSET_AUTO});
+
+        reader::filesystem_digests_config const cfg{
+            .compute_tree_digest = need_tree,
+            .num_worker_threads = num_workers,
+        };
+
+        auto const digests =
+            reader::compute_filesystem_digests(lgr, *iol.os, fs, cfg);
+
+        if (ed.digest_algo() == digest_algorithm::UNINITIALIZED) {
+          ed.set_digests(digests.algorithm, digests.scheme_version,
+                         need_attr ? std::optional{digests.attr_digest.span()}
+                                   : std::nullopt,
+                         need_tree ? std::optional{digests.tree_digest.span()}
+                                   : std::nullopt);
+        } else {
+          if (ed.digest_algo() != digests.algorithm ||
+              ed.digest_scheme_version() != digests.scheme_version) {
+            throw std::runtime_error(
+                "unsupported digest algorithm or scheme version");
+          }
+
+          if (need_attr) {
+            ed.set_attr_digest(digests.attr_digest.span());
+          }
+
+          if (need_tree) {
+            ed.set_tree_digest(digests.tree_digest.span());
+          }
+        }
+      }
+
+      ed.update(stream);
+
+      ios->close();
+    } catch (std::exception const& e) {
+      LOG_ERROR << "failed to update superblock: " << e.what();
+      return 1;
+    }
+  }
+
   // The image was written and closed successfully, so it is safe to make it
   // visible under its final name now.
   if (!temp_output.empty()) {
     std::error_code ec;
-    replace_file_atomically(temp_output, output, ec);
+    replace_file_atomically(iol, temp_output, output, ec);
     if (ec) {
       LOG_ERROR << "failed to move '" << temp_output << "' to '" << output
                 << "': " << ec.message();

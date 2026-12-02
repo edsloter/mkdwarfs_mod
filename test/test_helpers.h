@@ -350,6 +350,16 @@ class test_file_access : public file_access {
   std::unique_ptr<output_stream>
   open_output_binary(std::filesystem::path const& path) const override;
 
+  std::unique_ptr<output_stream>
+  open_output_binary_append(std::filesystem::path const& path,
+                            std::error_code& ec) const override;
+  std::unique_ptr<output_stream>
+  open_output_binary_append(std::filesystem::path const& path) const override;
+
+  void
+  rename(std::filesystem::path const& from, std::filesystem::path const& to,
+         std::error_code& ec) const override;
+
   std::unique_ptr<input_output_stream>
   open(std::filesystem::path const& path,
        std::ios_base::openmode mode) const override;

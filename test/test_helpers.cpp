@@ -557,6 +557,9 @@ os_access_mock::opendir(fs::path const& path) const {
 }
 
 file_stat os_access_mock::symlink_info(fs::path const& path) const {
+  if (path == "." || path == ".\\") {
+    return make_file_stat(root_->status);
+  }
   auto const lookup = path.has_filename() ? path : path.parent_path();
   auto* de = find(lookup);
 
