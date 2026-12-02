@@ -695,12 +695,15 @@ if(WITH_TESTS)
       test/tool_main_cmdline_test.cpp
       test/tool_main_logging_test.cpp
       test/tool_mkdwarfs_main_basic_test.cpp
+      test/tool_mkdwarfs_main_build_test.cpp
       test/tool_mkdwarfs_main_dereference_test.cpp
       test/tool_mkdwarfs_main_global_dedup_test.cpp
       test/tool_mkdwarfs_main_input_list_test.cpp
       test/tool_mkdwarfs_main_metadata_test.cpp
+      test/tool_mkdwarfs_main_rebuild_test.cpp
       test/tool_mkdwarfs_main_recompress_test.cpp
       test/tool_mkdwarfs_main_sparse_test.cpp
+      test/tool_mkdwarfs_main_superblock_test.cpp
       test/tool_mkdwarfs_main_time_resolution_test.cpp
     )
 

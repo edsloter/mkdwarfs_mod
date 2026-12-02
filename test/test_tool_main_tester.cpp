@@ -21,12 +21,24 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+
+#include <fmt/format.h>
+
+#include <xxhash.h>
+
+#include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/string.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs_tool_main.h>
 
+#include "test_logger.h"
 #include "test_tool_main_tester.h"
 
 namespace dwarfs::test {
@@ -392,6 +404,102 @@ nlohmann::json fsinfo_json_metadata(reader::filesystem_v2 const& fs) {
 
 std::string fsinfo_dump(reader::filesystem_v2 const& fs, int level) {
   return fs.dump({.features = reader::fsinfo_features::for_level(level)});
+}
+
+namespace {
+
+std::string md5_hex(std::string const& data) {
+  static constexpr std::array<uint32_t, 64> k = {{
+      0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+      0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+      0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+      0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+      0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+      0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+      0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+      0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u}};
+  static constexpr std::array<uint32_t, 64> s = {{
+      7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+      5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+      4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+      6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21}};
+
+  uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu, d0 = 0x10325476u;
+  auto const* msg = reinterpret_cast<unsigned char const*>(data.data());
+  size_t const len = data.size();
+  uint64_t const bitlen = static_cast<uint64_t>(len) * 8;
+
+  size_t padded = ((len + 9 + 63) / 64) * 64;
+  std::string buf(padded, '\0');
+  std::memcpy(buf.data(), msg, len);
+  buf[len] = static_cast<char>(0x80);
+  for (int i = 0; i < 8; ++i) {
+    buf[padded - 8 + i] = static_cast<char>((bitlen >> (8 * i)) & 0xff);
+  }
+
+  for (size_t off = 0; off < padded; off += 64) {
+    uint32_t m[16];
+    for (int i = 0; i < 16; ++i) {
+      size_t j = off + i * 4;
+      m[i] = static_cast<uint32_t>(static_cast<unsigned char>(buf[j])) |
+             (static_cast<uint32_t>(static_cast<unsigned char>(buf[j + 1])) << 8) |
+             (static_cast<uint32_t>(static_cast<unsigned char>(buf[j + 2])) << 16) |
+             (static_cast<uint32_t>(static_cast<unsigned char>(buf[j + 3])) << 24);
+    }
+    uint32_t A = a0, B = b0, C = c0, D = d0;
+    for (uint32_t i = 0; i < 64; ++i) {
+      uint32_t f, g;
+      if (i < 16) { f = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { f = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { f = C ^ (B | ~D); g = (7 * i) % 16; }
+      uint32_t tmp = D;
+      D = C;
+      C = B;
+      uint32_t x = A + f + k[i] + m[g];
+      B = B + ((x << s[i]) | (x >> (32 - s[i])));
+      A = tmp;
+    }
+    a0 += A; b0 += B; c0 += C; d0 += D;
+  }
+
+  std::array<unsigned char, 16> d{};
+  auto w = [&](uint32_t v, int o) {
+    for (int i = 0; i < 4; ++i) d[o + i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+  };
+  w(a0, 0); w(b0, 4); w(c0, 8); w(d0, 12);
+  return fmt::format("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                     d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]);
+}
+
+} // namespace
+
+std::unordered_map<std::string, std::string>
+get_md5_checksums(std::string image) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             fmt::format("dwarfs-md5-{}.dwarfs", reinterpret_cast<uintptr_t>(&image));
+  {
+    std::ofstream ofs(tmp, std::ios::binary);
+    ofs.write(image.data(), static_cast<std::streamsize>(image.size()));
+  }
+
+  test::test_logger lgr;
+  test::os_access_mock os;
+  auto mm = test::make_real_file_view(tmp);
+  reader::filesystem_v2 fs(lgr, os, mm);
+
+  std::unordered_map<std::string, std::string> checksums;
+  fs.walk([&](auto const& e) {
+    auto ino = e.inode();
+    if (ino.is_regular_file()) {
+      auto data = fs.read_string(ino.inode_num());
+      checksums.emplace(e.unix_path(), md5_hex(data));
+    }
+  });
+
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  return checksums;
 }
 
 } // namespace dwarfs::test

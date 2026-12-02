@@ -1260,6 +1260,12 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   options.num_segmenter_workers = num_segmenter_workers;
   options.num_walk_workers = num_walk_workers;
 
+  if (options.num_file_prep_workers > 0 && options.file_prep_queue_size == 0) {
+    iol.err << "error: --file-prep-queue-size must be positive when "
+               "file preparation is enabled\n";
+    return 1;
+  }
+
   if (vm.count("dereference")) {
     if (dereference_str == "symlinks") {
       options.dereference = writer::dereference_mode::symlinks;
@@ -1563,6 +1569,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                       : kProgressRefreshInterval;
 
   std::unique_ptr<input_stream> header_ifs;
+  std::optional<file_size_t> image_offset;
 
   if (!header_str.empty()) {
     std::filesystem::path header(header_str);
@@ -1573,6 +1580,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
               << "': " << ec.message() << "\n";
       return 1;
     }
+    auto& is = header_ifs->is();
+    is.seekg(0, std::ios::end);
+    image_offset = static_cast<file_size_t>(is.tellg());
+    is.seekg(0, std::ios::beg);
   }
 
   LOG_PROXY(debug_logger_policy, lgr);
@@ -1942,6 +1953,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   if (options.enable_history) {
     options.history.with_timestamps = !no_history_timestamps;
     rw_opts.history.with_timestamps = !no_history_timestamps;
+    options.history.timestamp = source_date_epoch;
 
     if (!no_history_command_line) {
       options.command_line_arguments = command_line;
@@ -1979,6 +1991,21 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     } catch (std::exception const& e) {
       LOG_ERROR << "could not open input filesystem: " << e.what();
       return 1;
+    }
+
+    if (input_filesystem->version() > FS_VERSION_CURRENT) {
+      if (!no_backwards_compat) {
+        LOG_WARN
+            << "disabling backwards compatibility for input filesystem version "
+            << input_filesystem->version();
+        no_backwards_compat = true;
+      }
+    }
+
+    if (!remove_header) {
+      if (auto const off = input_filesystem->image_offset(); off > 0) {
+        image_offset = static_cast<file_size_t>(off);
+      }
     }
 
     if (!no_check) {
@@ -2688,6 +2715,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       auto ios = iol.file->open(init_path, std::ios::in | std::ios::out |
                                                std::ios::binary);
       auto& stream = ios->ios();
+
+      if (image_offset) {
+        stream.seekg(static_cast<std::streamoff>(*image_offset), std::ios::beg);
+      }
 
       ed.read(stream);
 
