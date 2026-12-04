@@ -253,6 +253,8 @@ build_progress_snapshot capture_progress(progress const& p) {
   s.compressed_size = p.compressed_size;
   s.blocks_written = p.blocks_written;
   s.saved_by_segmentation = p.saved_by_segmentation;
+  s.chunk_count = p.chunk_count;
+  s.saved_by_global_dedup = p.saved_by_global_dedup;
   return s;
 }
 
@@ -273,6 +275,8 @@ void restore_progress(progress& p, build_progress_snapshot const& s) {
   p.compressed_size = s.compressed_size;
   p.blocks_written = s.blocks_written;
   p.saved_by_segmentation = s.saved_by_segmentation;
+  p.chunk_count = s.chunk_count;
+  p.saved_by_global_dedup = s.saved_by_global_dedup;
 }
 
 class visitor_base : public entry_handle_visitor {

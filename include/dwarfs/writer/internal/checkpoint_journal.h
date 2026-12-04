@@ -81,8 +81,10 @@ inline std::atomic<bool> checkpoint_interrupt_requested{false};
  *  - Phase 2 counters that describe already-committed output (everything up
  *    to the last durable checkpoint).
  *
- * Counters that are naturally rebuilt during a Phase 2 replay (e.g. the
- * chunk count) are deliberately not part of this snapshot.
+ * Counters that are naturally rebuilt during a Phase 2 replay are not part
+ * of this snapshot unless explicitly noted. `chunk_count` and
+ * `saved_by_global_dedup` are persisted because they are accumulated during
+ * segmentation and not reconstructed from resumed block metadata.
  */
 struct build_progress_snapshot {
   uint64_t original_size{0};
@@ -101,7 +103,50 @@ struct build_progress_snapshot {
   uint64_t compressed_size{0};
   uint64_t blocks_written{0};
   uint64_t saved_by_segmentation{0};
+  uint64_t chunk_count{0};
+  uint64_t saved_by_global_dedup{0};
 };
+
+struct build_progress_snapshot_v3 {
+  uint64_t original_size{0};
+  uint64_t symlink_size{0};
+  uint64_t allocated_original_size{0};
+  uint64_t saved_by_deduplication{0};
+  uint64_t allocated_saved_by_deduplication{0};
+  uint64_t duplicate_files{0};
+  uint64_t hash_bytes{0};
+  uint64_t similarity_bytes{0};
+  uint64_t files_scanned{0};
+  uint64_t inodes_scanned{0};
+  uint64_t fragments_found{0};
+  uint64_t filesystem_size{0};
+  uint64_t block_count{0};
+  uint64_t compressed_size{0};
+  uint64_t blocks_written{0};
+  uint64_t saved_by_segmentation{0};
+};
+
+inline build_progress_snapshot
+from_v3_snapshot(build_progress_snapshot_v3 const& s) {
+  build_progress_snapshot r;
+  r.original_size = s.original_size;
+  r.symlink_size = s.symlink_size;
+  r.allocated_original_size = s.allocated_original_size;
+  r.saved_by_deduplication = s.saved_by_deduplication;
+  r.allocated_saved_by_deduplication = s.allocated_saved_by_deduplication;
+  r.duplicate_files = s.duplicate_files;
+  r.hash_bytes = s.hash_bytes;
+  r.similarity_bytes = s.similarity_bytes;
+  r.files_scanned = s.files_scanned;
+  r.inodes_scanned = s.inodes_scanned;
+  r.fragments_found = s.fragments_found;
+  r.filesystem_size = s.filesystem_size;
+  r.block_count = s.block_count;
+  r.compressed_size = s.compressed_size;
+  r.blocks_written = s.blocks_written;
+  r.saved_by_segmentation = s.saved_by_segmentation;
+  return r;
+}
 
 struct phase1_fragment {
   uint32_t category{0};
@@ -159,6 +204,16 @@ struct journal_trailer {
   build_progress_snapshot progress;
 };
 
+struct journal_trailer_v3 {
+  uint64_t inode_count;
+  uint64_t file_count;
+  uint64_t unique_inode_count;
+  uint64_t file_inode_count;
+  uint64_t inputs_hash;
+  uint64_t config_hash;
+  build_progress_snapshot_v3 progress;
+};
+
 struct disk_fragment {
   uint32_t category;
   int32_t subcategory;
@@ -186,7 +241,7 @@ struct disk_file {
 #pragma pack(pop)
 
 inline constexpr char kPhase1Magic[8] = {'D', 'W', 'R', 'S', 'P', '1', 'J', ' '};
-inline constexpr uint32_t kPhase1Version = 3;
+inline constexpr uint32_t kPhase1Version = 4;
 
 inline void write_exact(std::FILE* f, void const* p, size_t n) {
   if (n != 0 && std::fwrite(p, 1, n, f) != n) {
@@ -414,7 +469,7 @@ read_phase1_journal(std::filesystem::path const& path) {
   journal_header hdr{};
   read_exact(f, &hdr, sizeof(hdr));
   if (std::memcmp(hdr.magic, kPhase1Magic, sizeof(hdr.magic)) != 0 ||
-      (hdr.version != 2 && hdr.version != kPhase1Version)) {
+      (hdr.version < 2 || hdr.version > kPhase1Version)) {
     throw std::runtime_error("checkpoint journal '" + path.string() +
                              "' has an invalid or unsupported header");
   }
@@ -428,7 +483,19 @@ read_phase1_journal(std::filesystem::path const& path) {
 
     if (tag == kTagTrailer) {
       journal_trailer tr{};
-      read_exact(f, &tr, sizeof(tr));
+      if (hdr.version >= 4) {
+        read_exact(f, &tr, sizeof(tr));
+      } else {
+        journal_trailer_v3 tr3{};
+        read_exact(f, &tr3, sizeof(tr3));
+        tr.inode_count = tr3.inode_count;
+        tr.file_count = tr3.file_count;
+        tr.unique_inode_count = tr3.unique_inode_count;
+        tr.file_inode_count = tr3.file_inode_count;
+        tr.inputs_hash = tr3.inputs_hash;
+        tr.config_hash = tr3.config_hash;
+        tr.progress = from_v3_snapshot(tr3.progress);
+      }
       if (tr.inputs_hash != hdr.inputs_hash ||
           tr.config_hash != hdr.config_hash) {
         throw std::runtime_error("checkpoint journal '" + path.string() +
@@ -549,7 +616,7 @@ struct phase2_state {
 namespace detail {
 
 inline constexpr char kPhase2Magic[8] = {'D', 'W', 'R', 'S', 'P', '2', 'S', ' '};
-inline constexpr uint32_t kPhase2Version = 3;
+inline constexpr uint32_t kPhase2Version = 4;
 inline constexpr char kPhase2Tag = 'S';
 
 #pragma pack(push, 1)
@@ -679,7 +746,7 @@ inline phase2_state read_phase2_state(std::filesystem::path const& path) {
   phase2_header hdr{};
   read_exact(f, &hdr, sizeof(hdr));
   if (std::memcmp(hdr.magic, kPhase2Magic, sizeof(hdr.magic)) != 0 ||
-      (hdr.version != 2 && hdr.version != kPhase2Version)) {
+      (hdr.version < 2 || hdr.version > kPhase2Version)) {
     throw std::runtime_error("phase 2 checkpoint state '" + path.string() +
                              "' has an invalid or unsupported header");
   }
@@ -700,7 +767,13 @@ inline phase2_state read_phase2_state(std::filesystem::path const& path) {
   read_exact(f, &st.section_number, sizeof(uint64_t));
   read_exact(f, &st.image_size, sizeof(uint64_t));
   read_exact(f, &st.header_size, sizeof(uint64_t));
-  read_exact(f, &st.progress, sizeof(st.progress));
+  if (hdr.version >= 4) {
+    read_exact(f, &st.progress, sizeof(st.progress));
+  } else {
+    build_progress_snapshot_v3 v3{};
+    read_exact(f, &v3, sizeof(v3));
+    st.progress = from_v3_snapshot(v3);
+  }
 
   uint64_t sic = 0;
   read_exact(f, &sic, sizeof(uint64_t));

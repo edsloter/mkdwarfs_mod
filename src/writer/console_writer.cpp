@@ -234,14 +234,24 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
                            : p.saved_by_deduplication.load();
     auto const dedup_size = size_with_unit(dedup);
     auto const segment_size = size_with_unit(p.saved_by_segmentation);
+    auto const global_dedup = p.saved_by_global_dedup.load();
+    auto const global_dedup_size = size_with_unit(global_dedup);
 
-    lines.push_back(line({
+    line_fields dedup_fields{
         {fmt::format("saved by deduplication: {}", dedup_size),
          fmt::format("dedup: {}", dedup_size)},
         {fmt::format(" ({:L} files)", p.duplicate_files.load()), "", 40},
         {fmt::format(", saved by segmenting: {}", segment_size),
          fmt::format(", segments: {}", segment_size), 70},
-    }));
+    };
+
+    if (global_dedup > 0) {
+      dedup_fields.push_back(
+          {fmt::format(", global dedup: {}", global_dedup_size),
+           fmt::format(", gd: {}", global_dedup_size), 70});
+    }
+
+    lines.push_back(line(std::move(dedup_fields)));
   }
 
   auto const blocks = fmt::format("{:L}", p.block_count.load());
