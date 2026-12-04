@@ -290,10 +290,19 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
   line_fields compressed;
 
   if (opts.display == console_writer::NORMAL) {
+    auto const bc = static_cast<uint64_t>(p.block_count.load());
+    auto const fs_size = p.filesystem_size.load();
+    auto const orig = p.original_size.load();
+    auto est_blocks = bc;
+    if (bc > 0 && fs_size > 0 && orig > fs_size) {
+      est_blocks = std::max<uint64_t>(bc, (orig * bc + fs_size - 1) / fs_size);
+    }
+    auto const est_str = fmt::format("{:L}", est_blocks);
     compressed.push_back(
-        {fmt::format("compressed filesystem: {:L} blocks/{} written",
-                     p.blocks_written.load(), compressed_size),
-         fmt::format("compressed: {}", compressed_size)});
+        {fmt::format("compressed filesystem: {:L} blocks/{} written, expected {} blocks",
+                     p.blocks_written.load(), compressed_size, est_str),
+         fmt::format("compressed: {:L}/{} blks",
+                     p.blocks_written.load(), est_str)});
   } else {
     compressed.push_back(
         {fmt::format("compressed filesystem: {:L}/{} blocks/{} written",
