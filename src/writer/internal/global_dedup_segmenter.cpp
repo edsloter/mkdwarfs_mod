@@ -39,8 +39,15 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -213,7 +220,8 @@ class global_dedup_segmenter_ final : public segmenter::impl {
       LOG_VERBOSE << cfg_.context << "global dedup multi-pass: "
                   << levels_.size() << " levels from "
                   << size_with_unit(levels_.front().avg_size) << " down to "
-                  << size_with_unit(levels_.back().avg_size);
+                  << size_with_unit(levels_.back().avg_size)
+                  << (cfg_.dedup_pipeline ? " (pipeline requested, using legacy multi-pass path)" : "");
     } else {
       LOG_VERBOSE << cfg_.context << "global dedup using CDC with target "
                   << size_with_unit(params_.avg_size) << " ["
@@ -222,7 +230,8 @@ class global_dedup_segmenter_ final : public segmenter::impl {
                   << (params_.granularity > 1
                           ? fmt::format(", {}-byte granularity",
                                         params_.granularity)
-                          : std::string());
+                          : std::string())
+                  << (cfg_.dedup_pipeline ? " (pipeline enabled)" : "");
     }
   }
 
@@ -259,7 +268,29 @@ class global_dedup_segmenter_ final : public segmenter::impl {
                                 size_with_unit(index_->spill_file_disk_bytes()) +
                                 " on disk)"
                           : std::string())
-                  << ")";
+                  << ", index lock find/insert "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::nanoseconds(index_->find_lock_ns())).count()
+                  << "/"
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::nanoseconds(index_->insert_lock_ns())).count()
+                  << "ms)";
+      if (pipeline_extents_ > 0) {
+        LOG_VERBOSE << cfg_.context << "global dedup pipeline total: "
+                    << pipeline_extents_ << " extents, spilled "
+                    << size_with_unit(pipeline_spill_bytes_)
+                    << ", probe hits/misses " << pipeline_probe_hits_ << "/"
+                    << pipeline_probe_misses_ << ", queue wait "
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::nanoseconds(pipeline_queue_wait_ns_))
+                           .count()
+                    << "ms, commit "
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::nanoseconds(pipeline_commit_ns_))
+                           .count()
+                    << "ms, payload read "
+                    << size_with_unit(pipeline_payload_read_bytes_);
+      }
     }
   }
 
@@ -293,7 +324,13 @@ class global_dedup_segmenter_ final : public segmenter::impl {
 
       if (ext.supports_raw_bytes()) {
         auto const raw = ext.raw_bytes();
-        process_raw_extent(chkable, raw);
+        if (cfg_.dedup_pipeline && cfg_.hash_worker_pool) {
+          process_raw_extent_pipelined(chkable, raw);
+        } else if (cfg_.hash_worker_pool) {
+          process_raw_extent_parallel(chkable, raw);
+        } else {
+          process_raw_extent(chkable, raw);
+        }
         update_progress(raw.size());
       } else {
         process_queued_extent(chkable, ext);
@@ -544,7 +581,7 @@ class global_dedup_segmenter_ final : public segmenter::impl {
         flush_progress();
       }
 
-      if (auto const* loc = index_->find(key)) {
+      if (auto loc = index_->find(key)) {
         DWARFS_CHECK(loc->size == chunk_len,
                      "global dedup: chunk size mismatch for identical hash");
         ++stats_.chunks_total;
@@ -583,7 +620,7 @@ class global_dedup_segmenter_ final : public segmenter::impl {
 
     global_dedup_index::key_type const key{lo, hi};
 
-    if (auto const* loc = index_->find(key)) {
+    if (auto loc = index_->find(key)) {
       DWARFS_CHECK(loc->size == len,
                    "global dedup: chunk size mismatch for identical hash");
       chkable.add_chunk(loc->block, loc->offset, loc->size);
@@ -634,6 +671,308 @@ class global_dedup_segmenter_ final : public segmenter::impl {
     size_t data_offset{0};
     uint8_t const* base{nullptr};
   };
+
+  // =========================================================================
+  // Pipelined parallel hashing / ordered de-duplication (gated by flag)
+  // =========================================================================
+
+  struct pipeline_record {
+    uint64_t seq{0};
+    uint64_t lo{0};
+    uint64_t hi{0};
+    uint32_t len{0};
+    uint64_t payload_off{0};
+    std::atomic<uint8_t> probe_state{0}; // 0=none,1=miss,2=hit
+    global_dedup_index::chunk_location probe_loc{};
+  };
+
+  void process_raw_extent_pipelined(chunkable& chkable,
+                                    std::span<std::byte const> data) {
+    auto const* const p = reinterpret_cast<uint8_t const*>(data.data());
+    auto const size = data.size();
+    if (size == 0) {
+      return;
+    }
+
+    auto spill_path = cfg_.dedup_spill_dir / ("payload-" + std::to_string(reinterpret_cast<uintptr_t>(&chkable)) + "-" + std::to_string(pipeline_spill_id_++) + ".spill");
+    std::error_code spill_ec;
+    std::filesystem::create_directories(cfg_.dedup_spill_dir, spill_ec);
+    std::fstream spill_w(spill_path, std::ios::out | std::ios::binary | std::ios::trunc);
+    std::ifstream spill_r(spill_path, std::ios::binary);
+    if (!spill_w.is_open() || !spill_r.is_open()) {
+      spill_w.close();
+      spill_r.close();
+      std::filesystem::remove(spill_path, spill_ec);
+      process_raw_extent_parallel(chkable, data);
+      return;
+    }
+
+    std::mutex mtx;
+    std::condition_variable cv_not_full;
+    std::condition_variable cv_not_empty;
+    std::deque<std::shared_ptr<pipeline_record>> q;
+    bool done = false;
+    bool failed = false;
+    std::exception_ptr ep;
+    size_t queued_bytes = 0;
+    uint64_t next_seq = 0;
+    size_t const max_queue_bytes = cfg_.dedup_queue_bytes > 0 ? cfg_.dedup_queue_bytes : (size_t{512} * 1024 * 1024);
+    std::atomic<uint64_t> spill_bytes_written{0};
+    std::atomic<uint64_t> probe_hits{0};
+    std::atomic<uint64_t> probe_misses{0};
+    std::atomic<uint64_t> queue_wait_ns{0};
+    std::atomic<uint64_t> commit_ns{0};
+    std::atomic<uint64_t> payload_read_bytes{0};
+
+
+    auto commit_thread = std::thread([&]() {
+      try {
+        std::vector<uint8_t> buf;
+        for (;;) {
+          std::shared_ptr<pipeline_record> rec;
+          {
+            std::unique_lock lk(mtx);
+            cv_not_empty.wait(lk, [&] { return done || !q.empty(); });
+            if (q.empty()) {
+              if (done) break;
+              continue;
+            }
+            rec = q.front();
+            q.pop_front();
+            if (queued_bytes >= rec->len) {
+              queued_bytes -= rec->len;
+            } else {
+              queued_bytes = 0;
+            }
+            cv_not_full.notify_all();
+          }
+
+          auto const tc0 = std::chrono::steady_clock::now();
+          global_dedup_index::key_type const key{rec->lo, rec->hi};
+          if (rec->probe_state.load(std::memory_order_acquire) == 2) {
+            auto const& loc = rec->probe_loc;
+            DWARFS_CHECK(loc.size == rec->len,
+                         "global dedup: chunk size mismatch for identical hash");
+            chkable.add_chunk(loc.block, loc.offset, loc.size);
+            ++prog_.chunk_count;
+            prog_.saved_by_global_dedup += rec->len;
+            ++stats_.chunks_referenced;
+            stats_.bytes_referenced += rec->len;
+            bytes_since_checkpoint_ += rec->len;
+            maybe_checkpoint();
+            commit_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tc0).count()), std::memory_order_relaxed);
+            continue;
+          }
+
+          // probable miss - recheck under commit (insert path is serialized here)
+          if (auto loc = index_->find(key)) {
+            DWARFS_CHECK(loc->size == rec->len,
+                         "global dedup: chunk size mismatch for identical hash");
+            chkable.add_chunk(loc->block, loc->offset, loc->size);
+            ++prog_.chunk_count;
+            prog_.saved_by_global_dedup += rec->len;
+            ++stats_.chunks_referenced;
+            stats_.bytes_referenced += rec->len;
+            bytes_since_checkpoint_ += rec->len;
+            maybe_checkpoint();
+            commit_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tc0).count()), std::memory_order_relaxed);
+            continue;
+          }
+
+          buf.resize(rec->len);
+          spill_r.clear();
+          spill_r.seekg(static_cast<std::streamoff>(rec->payload_off));
+          spill_r.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(rec->len));
+          if (!spill_r) {
+            throw std::runtime_error("failed to read dedup spill payload");
+          }
+          payload_read_bytes.fetch_add(rec->len, std::memory_order_relaxed);
+
+          handle_chunk_with_hash(chkable, buf.data(), rec->len, rec->lo, rec->hi);
+          commit_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tc0).count()), std::memory_order_relaxed);
+        }
+      } catch (...) {
+        std::lock_guard lk(mtx);
+        if (!failed) {
+          failed = true;
+          ep = std::current_exception();
+        }
+        done = true;
+        cv_not_full.notify_all();
+      }
+    });
+
+    auto enqueue_records = [&](std::vector<std::shared_ptr<pipeline_record>>& recs, std::vector<uint8_t> const& payloads) {
+      uint64_t base_off = 0;
+      if (!payloads.empty()) {
+        std::lock_guard lk(mtx);
+        spill_w.clear();
+        spill_w.seekp(0, std::ios::end);
+        base_off = static_cast<uint64_t>(spill_w.tellp());
+        spill_w.write(reinterpret_cast<char const*>(payloads.data()), static_cast<std::streamsize>(payloads.size()));
+        if (!spill_w) {
+          throw std::runtime_error("failed to write dedup spill payload");
+        }
+        spill_w.flush();
+        spill_bytes_written.fetch_add(payloads.size(), std::memory_order_relaxed);
+      }
+
+      size_t off = 0;
+      for (auto& r : recs) {
+        if (r->probe_state.load(std::memory_order_acquire) == 2) {
+          r->payload_off = 0;
+          continue;
+        }
+        r->payload_off = base_off + off;
+        off += r->len;
+      }
+
+      std::unique_lock lk(mtx);
+      for (auto& r : recs) {
+        auto const tw0 = std::chrono::steady_clock::now();
+        cv_not_full.wait(lk, [&] { return failed || queued_bytes + r->len <= max_queue_bytes || q.empty(); });
+        queue_wait_ns.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - tw0)
+                                      .count()),
+            std::memory_order_relaxed);
+        if (failed) {
+          if (ep) std::rethrow_exception(ep);
+          throw std::runtime_error("dedup pipeline commit failed");
+        }
+        queued_bytes += r->len;
+        q.push_back(r);
+        cv_not_empty.notify_one();
+      }
+    };
+
+    try {
+      size_t pos = 0;
+      size_t const batch_limit = cfg_.hash_batch_bytes > 0 ? cfg_.hash_batch_bytes : (size_t{1} << 30);
+
+      while (pos < size) {
+        if (dwarfs::writer::internal::checkpoint_interrupt_requested.load()) {
+          throw std::runtime_error("interrupted by user");
+        }
+
+        std::vector<std::pair<size_t, size_t>> refs;
+        size_t batch_bytes = 0;
+        size_t i = pos;
+        while (i < size) {
+          cdc_hasher cdc;
+          size_t len = size - i;
+          size_t j = i;
+          while (j < size) {
+            cdc.update(p[j]);
+            ++j;
+            if (cdc_should_cut(params_, cdc.value(), j - i)) {
+              len = j - i;
+              break;
+            }
+          }
+          refs.emplace_back(i, len);
+          batch_bytes += len;
+          i += len;
+          if (batch_bytes >= batch_limit) {
+            break;
+          }
+        }
+
+        std::vector<XXH128_hash_t> hashes(refs.size());
+        for (size_t k = 0; k < refs.size(); ++k) {
+          cfg_.hash_worker_pool->add_job([this, &hashes, &refs, p, k] mutable {
+            hashes[k] = XXH3_128bits(p + refs[k].first, refs[k].second);
+          });
+        }
+        cfg_.hash_worker_pool->wait();
+
+        std::vector<std::shared_ptr<pipeline_record>> recs;
+        recs.reserve(refs.size());
+        std::vector<uint8_t> payloads;
+        payloads.reserve(batch_bytes);
+        for (size_t k = 0; k < refs.size(); ++k) {
+          auto const off = refs[k].first;
+          auto const len = refs[k].second;
+          auto const h = hashes[k];
+          auto r = std::make_shared<pipeline_record>();
+          r->seq = next_seq++;
+          r->lo = h.low64;
+          r->hi = h.high64;
+          r->len = static_cast<uint32_t>(len);
+          recs.push_back(std::move(r));
+          auto const* src = p + off;
+          payloads.insert(payloads.end(), src, src + len);
+        }
+
+        {
+          std::lock_guard lk(mtx);
+          if (failed) {
+            if (ep) std::rethrow_exception(ep);
+            throw std::runtime_error("dedup pipeline commit failed");
+          }
+        }
+
+        enqueue_records(recs, payloads);
+        pos = i;
+      }
+    } catch (...) {
+      {
+        std::lock_guard lk(mtx);
+        failed = true;
+        if (!ep) ep = std::current_exception();
+        done = true;
+      }
+      cv_not_empty.notify_all();
+      cv_not_full.notify_all();
+      if (commit_thread.joinable()) commit_thread.join();
+      spill_w.close();
+      spill_r.close();
+      std::filesystem::remove(spill_path, spill_ec);
+      throw;
+    }
+
+    {
+      std::lock_guard lk(mtx);
+      done = true;
+    }
+    cv_not_empty.notify_all();
+    if (commit_thread.joinable()) commit_thread.join();
+    spill_w.close();
+    spill_r.close();
+    std::filesystem::remove(spill_path, spill_ec);
+
+    {
+      std::lock_guard lk(mtx);
+      if (failed) {
+        if (ep) std::rethrow_exception(ep);
+        throw std::runtime_error("dedup pipeline commit failed");
+      }
+    }
+
+    pipeline_spill_bytes_ += spill_bytes_written.load();
+    pipeline_probe_hits_ += probe_hits.load();
+    pipeline_probe_misses_ += probe_misses.load();
+    pipeline_queue_wait_ns_ += queue_wait_ns.load();
+    pipeline_commit_ns_ += commit_ns.load();
+    pipeline_payload_read_bytes_ += payload_read_bytes.load();
+    ++pipeline_extents_;
+
+    LOG_VERBOSE << cfg_.context << "global dedup pipeline: spilled "
+                << size_with_unit(spill_bytes_written.load())
+                << ", probe hits/misses " << probe_hits.load() << "/"
+                << probe_misses.load() << ", queue limit "
+                << size_with_unit(max_queue_bytes)
+                << ", queue wait "
+                << std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::nanoseconds(queue_wait_ns.load()))
+                       .count()
+                << "ms, commit "
+                << std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::nanoseconds(commit_ns.load()))
+                       .count()
+                << "ms, payload read "
+                << size_with_unit(payload_read_bytes.load());
+  }
 
   // =========================================================================
   // Batched parallel hashing / ordered de-duplication
@@ -783,7 +1122,13 @@ class global_dedup_segmenter_ final : public segmenter::impl {
         if (ext.size() == 0) {
           continue;
         }
-        process_raw_extent_parallel(chkable, ext.raw_bytes());
+        if (cfg_.dedup_pipeline && cfg_.hash_worker_pool) {
+          process_raw_extent_pipelined(chkable, ext.raw_bytes());
+        } else if (cfg_.hash_worker_pool) {
+          process_raw_extent_parallel(chkable, ext.raw_bytes());
+        } else {
+          process_raw_extent(chkable, ext.raw_bytes());
+        }
         update_progress(ext.size());
       }
 
@@ -925,6 +1270,14 @@ class global_dedup_segmenter_ final : public segmenter::impl {
   uint64_t bytes_since_checkpoint_{0};
 
   global_dedup_stats stats_;
+  uint64_t pipeline_spill_id_{0};
+  uint64_t pipeline_spill_bytes_{0};
+  uint64_t pipeline_probe_hits_{0};
+  uint64_t pipeline_probe_misses_{0};
+  uint64_t pipeline_queue_wait_ns_{0};
+  uint64_t pipeline_commit_ns_{0};
+  uint64_t pipeline_payload_read_bytes_{0};
+  uint64_t pipeline_extents_{0};
 };
 
 std::unique_ptr<segmenter::impl>

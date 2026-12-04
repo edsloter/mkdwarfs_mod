@@ -367,7 +367,7 @@ manpages/completions/tests removed.
 
 | File | Change |
 |------|--------|
-| `tools/src/mkdwarfs_main.cpp` | `--dedup-global`, `--file-dedup`, `--min`, `--max`, `--max-index-memory`, `--hash-batch-bytes`, and checkpoint flags; auto-discovery of checkpoints; checkpoint on Ctrl+C |
+| `tools/src/mkdwarfs_main.cpp` | `--dedup-global`, `--file-dedup`, `--min`, `--max`, `--max-index-memory`, `--hash-batch-bytes`, `--dedup-pipeline`, `--dedup-queue-bytes`, and checkpoint flags; auto-discovery of checkpoints; checkpoint on Ctrl+C |
 | `src/writer/scanner.cpp` | Route to global dedup segmenter, checkpoint journal read/write, resume plumbing |
 | `src/writer/segmenter.cpp` | Thread-ordering support for category streams |
 | `src/writer/segmenter_factory.cpp` | Factory selection for global dedup mode |

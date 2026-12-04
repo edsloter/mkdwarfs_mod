@@ -461,6 +461,44 @@ std::uint64_t parse_timestamp(std::string const& value) {
 
 } // namespace
 
+
+static int checkpoint_status_report(iolayer const& iol, std::string const& checkpoint_dir_str) {
+  auto const dir = std::filesystem::path(checkpoint_dir_str);
+  auto const manifest = writer::internal::read_checkpoint_manifest(dir);
+  bool ok = true;
+  iol.out << "checkpoint_dir: " << checkpoint_dir_str << "\n";
+  if (manifest.version > 0) {
+    iol.out << "manifest.version: " << manifest.version << "\n";
+    iol.out << "manifest.phase: " << manifest.phase << "\n";
+    iol.out << "manifest.inputs_hash: " << fmt::format("{:#x}", manifest.inputs_hash) << "\n";
+    iol.out << "manifest.config_hash: " << fmt::format("{:#x}", manifest.config_hash) << "\n";
+    iol.out << "manifest.image_size: " << manifest.image_size << "\n";
+    iol.out << "manifest.num_blocks: " << manifest.num_blocks << "\n";
+    if (!manifest.command.empty()) iol.out << "manifest.command: " << manifest.command << "\n";
+    if (!manifest.config_summary.empty()) iol.out << "manifest.config_summary: " << manifest.config_summary << "\n";
+  } else {
+    iol.out << "manifest: (missing or unreadable)\n";
+  }
+  auto const p1 = dir / "phase1.journal";
+  auto const p2 = dir / "phase2.state";
+  iol.out << "phase1.journal: " << (std::filesystem::exists(p1) ? "present" : "missing") << "\n";
+  iol.out << "phase2.state: " << (std::filesystem::exists(p2) ? "present" : "missing") << "\n";
+  if (std::filesystem::exists(p2)) {
+    try {
+      auto st = writer::internal::read_phase2_state(p2);
+      iol.out << "phase2.image_size: " << st.image_size << "\n";
+      iol.out << "phase2.num_blocks: " << st.num_blocks << "\n";
+      iol.out << "phase2.section_number: " << st.section_number << "\n";
+      iol.out << "phase2.index_durable_offset: " << st.index_durable_offset << "\n";
+      if (!st.command_line.empty()) iol.out << "phase2.command: " << st.command_line << "\n";
+      if (!st.config_summary.empty()) iol.out << "phase2.config_summary: " << st.config_summary << "\n";
+    } catch (std::exception const& e) {
+      iol.out << "phase2.state: invalid (" << e.what() << ")\n";
+      ok = false;
+    }
+  }
+  return ok ? 0 : 1;
+}
 int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   using namespace std::chrono_literals;
 
@@ -494,7 +532,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       bloom_filter_size, compression;
   std::string dedup_global, dedup_min_str, dedup_max_str,
       max_index_memory_str, checkpoint_dir_str, checkpoint_interval_str,
-      hash_batch_bytes_str;
+      hash_batch_bytes_str, dedup_queue_bytes_str;
+  bool dedup_pipeline = false;
   size_t num_workers, num_scanner_workers, num_walk_workers,
       num_segmenter_workers;
    bool no_progress = false, remove_header = false, no_section_index = false,
@@ -502,6 +541,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
        no_history_timestamps = false, no_history_command_line = false,
        rebuild_metadata = false, change_block_size = false, no_check = false,
        file_dedup = false, checkpoint_resume = false, checkpoint_keep = false,
+       checkpoint_restart = false, checkpoint_status = false,
        no_dedupe = false, no_superblock = false, no_superblock_init = false,
        clear_label = false, no_backwards_compat = false, reproducible = false,
        estimate_compression_memory = false;
@@ -792,6 +832,14 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         "global de-duplication (e.g. '256m', '1g'); bounds temporary memory "
         "while preserving multi-threaded hashing (default: 256m, or "
         "--max-index-memory when set)")
+    ("dedup-pipeline",
+        po::bool_switch(&dedup_pipeline),
+        "enable pipelined global dedup (parallel hashing/probing with ordered commit; "
+        "spills queue data to disk when needed; gated experimental mode)")
+    ("dedup-queue-bytes",
+        po::value<std::string>(&dedup_queue_bytes_str),
+        "maximum in-memory queue size for pipelined global dedup "
+        "(e.g. '512m', '2g'; default: 512m)")
     ("checkpoint-dir",
         po::value<std::string>(&checkpoint_dir_str),
         "directory used to journal scan results and the global dedup index so "
@@ -803,11 +851,18 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     ("checkpoint-keep",
         po::value<bool>(&checkpoint_keep)->zero_tokens(),
         "keep the phase 1 journal after a successful build (default: remove)")
+    ("checkpoint-restart",
+        po::value<bool>(&checkpoint_restart)->zero_tokens(),
+        "discard any existing checkpoint state in --checkpoint-dir and start "
+        "fresh (keeps checkpointing enabled for this run)")
+    ("checkpoint-status",
+        po::bool_switch(&checkpoint_status),
+        "inspect and validate checkpoint state in --checkpoint-dir, then exit")
     ("checkpoint-interval",
         po::value<std::string>(&checkpoint_interval_str),
         "amount of input data to process between phase 2 (block building) "
         "checkpoints when --checkpoint-dir is used with global de-duplication "
-        "(e.g. '512m', '2g'; default: 2g)")
+        "(e.g. '512m', '1g'; default: 1g)")
     ;
 
   po::options_description compressor_opts("Compressor options");
@@ -959,6 +1014,14 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   } catch (po::error const& e) {
     iol.err << "error: " << e.what() << "\n";
     return 1;
+  }
+
+  if (checkpoint_status) {
+    if (checkpoint_dir_str.empty()) {
+      iol.err << "error: --checkpoint-status requires --checkpoint-dir\n";
+      return 1;
+    }
+    return checkpoint_status_report(iol, checkpoint_dir_str);
   }
 
 #ifdef DWARFS_BUILTIN_MANPAGE
@@ -1741,6 +1804,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
              << checkpoint_dir_str << "'";
   }
 
+
   if (checkpoint_dir_str.empty()) {
     if (checkpoint_resume) {
       LOG_ERROR << "--checkpoint-resume requires --checkpoint-dir";
@@ -1759,8 +1823,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
     constexpr uint64_t kFnvOffset{UINT64_C(1469598103934665603)};
 
-    auto compute_config_hash = [&](size_t start_index) {
+    auto compute_config_info = [&](size_t start_index) {
       uint64_t h = kFnvOffset;
+      std::string summary;
       for (size_t i = start_index; i < command_line.size(); ++i) {
         auto const& tok = command_line[i];
         if (tok == "-o" || tok == "--output") {
@@ -1780,12 +1845,14 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         }
         h = fnv1a(tok, h);
         h = fnv1a("\n", h);
+        if (!summary.empty()) summary += ' ';
+        summary += tok;
       }
-      return h;
+      return std::pair{h, summary};
     };
 
-    uint64_t config_hash = compute_config_hash(1);
-    uint64_t legacy_config_hash = compute_config_hash(0);
+    auto [config_hash, config_summary] = compute_config_info(1);
+    uint64_t legacy_config_hash = compute_config_info(0).first;
 
     uint64_t inputs_hash = kFnvOffset;
     inputs_hash = fnv1a(sys_string_to_string(path_str), inputs_hash);
@@ -1810,9 +1877,32 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     options.checkpoint.inputs_hash = inputs_hash;
     options.checkpoint.config_hash = config_hash;
     options.checkpoint.legacy_config_hash = legacy_config_hash;
+    {
+      std::string cmd;
+      for (auto const& a : command_line) {
+        if (!cmd.empty()) cmd += ' ';
+        cmd += a;
+      }
+      options.checkpoint.command_line = std::move(cmd);
+      options.checkpoint.config_summary = std::move(config_summary);
+    }
 
     checkpoint_inputs_hash = inputs_hash;
     checkpoint_config_hash = config_hash;
+
+    if (checkpoint_restart && !checkpoint_dir_str.empty()) {
+      namespace fs = std::filesystem;
+      for (auto const& name :
+           {"phase1.journal", "phase1.journal.prev", "phase2.state",
+            "phase2.state.prev", "checkpoint.manifest", "dedup_index.log",
+            "dedup_index.meta"}) {
+        std::error_code ec;
+        fs::remove(options.checkpoint.dir / name, ec);
+      }
+      checkpoint_resume = false;
+      LOG_INFO << "checkpoint restart requested: discarded existing checkpoint state in '"
+               << checkpoint_dir_str << "'";
+    }
 
     // When checkpointing is on by default (global de-duplication), resume
     // automatically if a matching journal from an interrupted build exists.
@@ -1887,16 +1977,100 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
               st.signature.config_hash ==
                   options.checkpoint.legacy_config_hash)) &&
             st.image_size > 0) {
+          auto tmp_path = output;
+          tmp_path += ".tmp";
+          std::error_code sz_ec;
+          auto const tmp_sz = std::filesystem::file_size(tmp_path, sz_ec);
+          if (sz_ec) {
+            LOG_ERROR << "cannot stat temporary output '" << tmp_path
+                      << "': " << sz_ec.message()
+                      << "; refusing to resume to avoid wasting work.";
+            return 1;
+          }
+          if (tmp_sz < st.image_size) {
+            LOG_ERROR << "temporary output '" << tmp_path << "' size ("
+                      << tmp_sz << ") is smaller than checkpoint image size ("
+                      << st.image_size
+                      << "); refusing to resume to avoid wasting work. "
+                         "Remove the checkpoint directory or use --checkpoint-restart.";
+            return 1;
+          }
+          for (auto off : st.section_index) {
+            if (off >= st.image_size) {
+              LOG_ERROR << "checkpoint section index offset " << off
+                        << " is outside checkpoint image size " << st.image_size
+                        << "; checkpoint appears corrupt. Remove the checkpoint "
+                           "directory or use --checkpoint-restart.";
+              return 1;
+            }
+          }
+          if (st.header_size > st.image_size) {
+            LOG_ERROR << "checkpoint header_size " << st.header_size
+                      << " exceeds image_size " << st.image_size
+                      << "; checkpoint appears corrupt. Remove the checkpoint "
+                         "directory or use --checkpoint-restart.";
+            return 1;
+          }
           resuming_output = true;
           resume_image_size = st.image_size;
         } else {
-          LOG_WARN << "phase 2 checkpoint state does not match this job; "
-                      "starting from scratch";
+          std::string msg =
+              "phase 2 checkpoint state does not match this job: " +
+              p2_path.string();
+          if (!st.command_line.empty()) {
+            msg += "\n  checkpoint command: " + st.command_line;
+          }
+          if (!st.config_summary.empty()) {
+            msg += "\n  checkpoint config:  " + st.config_summary;
+          }
+          if (!options.checkpoint.config_summary.empty()) {
+            msg += "\n  current    config:  " + options.checkpoint.config_summary;
+          }
+          msg += "\n  checkpoint inputs_hash=" +
+                 fmt::format("{:#x}", st.signature.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", st.signature.config_hash);
+          msg += "\n  current    inputs_hash=" +
+                 fmt::format("{:#x}", expected.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", expected.config_hash);
+          msg +=
+              "\nRefusing to resume to avoid wasting work. "
+              "Fix the command/options to match, or remove the checkpoint "
+              "directory / use --checkpoint-restart to start fresh.";
+          LOG_ERROR << msg;
+          return 1;
         }
       } catch (std::exception const& e) {
-        LOG_WARN << "cannot read phase 2 checkpoint state '" << p2_path
-                 << "': " << e.what() << "; starting from scratch";
+        std::string msg = "cannot read phase 2 checkpoint state '" +
+                          p2_path.string() + "': " + e.what();
+        msg +=
+            "\nRefusing to resume to avoid wasting work. "
+            "Remove the checkpoint directory or use --checkpoint-restart to "
+            "start fresh if the checkpoint is corrupted.";
+        LOG_ERROR << msg;
+        return 1;
       }
+    }
+  }
+
+  if (!resuming_output && !checkpoint_dir_str.empty() && checkpoint_resume &&
+      output != "-" && !options.debug_filter_function &&
+      !estimate_compression_memory) {
+    auto const p2_path =
+        std::filesystem::path(checkpoint_dir_str) / "phase2.state";
+    auto tmp_path = output;
+    tmp_path += ".tmp";
+    std::error_code ec1, ec2;
+    if (std::filesystem::exists(p2_path, ec1) &&
+        !std::filesystem::exists(tmp_path, ec2)) {
+      LOG_ERROR
+          << "phase 2 checkpoint state exists but temporary output '"
+          << tmp_path
+          << "' is missing; refusing to resume to avoid wasting work. "
+             "Remove the checkpoint directory or use --checkpoint-restart to "
+             "start fresh.";
+      return 1;
     }
   }
 
@@ -2277,6 +2451,34 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   if (sf_config.hash_batch_bytes > 0 && !estimate_compression_memory) {
     LOG_INFO << "global dedup hash batch size: "
              << size_with_unit(sf_config.hash_batch_bytes);
+  }
+
+  sf_config.dedup_pipeline = dedup_pipeline && sf_config.global_dedup_chunk_size.has_value();
+  if (!dedup_queue_bytes_str.empty()) {
+    sf_config.dedup_queue_bytes = parse_size_with_unit(dedup_queue_bytes_str);
+  }
+  if (sf_config.dedup_queue_bytes == 0) {
+    sf_config.dedup_queue_bytes = size_t{512} * 1024 * 1024;
+  }
+  if (sf_config.dedup_pipeline) {
+    if (!checkpoint_dir_str.empty()) {
+      sf_config.dedup_spill_dir = std::filesystem::path(checkpoint_dir_str) / "dedup-spill";
+    } else if (!output_str.empty() && sys_string_to_string(output_str) != "-") {
+      sf_config.dedup_spill_dir = std::filesystem::path(sys_string_to_string(output_str) + ".dedup-spill");
+    } else {
+      sf_config.dedup_spill_dir = std::filesystem::temp_directory_path() / "mkdwarfs-dedup-spill";
+    }
+    std::error_code spill_ec;
+    std::filesystem::create_directories(sf_config.dedup_spill_dir, spill_ec);
+    if (spill_ec) {
+      LOG_WARN << "cannot create dedup spill dir '" << sf_config.dedup_spill_dir.string()
+               << "': " << spill_ec.message() << "; falling back to legacy dedup";
+      sf_config.dedup_pipeline = false;
+    } else {
+      LOG_INFO << "global dedup pipeline enabled: queue="
+               << size_with_unit(sf_config.dedup_queue_bytes)
+               << ", spill=" << sf_config.dedup_spill_dir.string();
+    }
   }
 
   block_compressor schema_bc(schema_compression);

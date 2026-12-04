@@ -23,10 +23,18 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace dwarfs::writer::internal {
 
@@ -178,7 +186,7 @@ struct disk_file {
 #pragma pack(pop)
 
 inline constexpr char kPhase1Magic[8] = {'D', 'W', 'R', 'S', 'P', '1', 'J', ' '};
-inline constexpr uint32_t kPhase1Version = 2;
+inline constexpr uint32_t kPhase1Version = 3;
 
 inline void write_exact(std::FILE* f, void const* p, size_t n) {
   if (n != 0 && std::fwrite(p, 1, n, f) != n) {
@@ -193,6 +201,99 @@ inline void read_exact(std::FILE* f, void* p, size_t n) {
 }
 
 } // namespace detail
+
+inline void sync_file(std::FILE* f) {
+  if (!f) return;
+  std::fflush(f);
+#ifdef _WIN32
+  _commit(_fileno(f));
+#else
+  ::fsync(fileno(f));
+#endif
+}
+
+inline void sync_file_path(std::filesystem::path const& p) {
+  std::FILE* f = std::fopen(p.string().c_str(), "rb");
+  if (!f) return;
+#ifdef _WIN32
+  _commit(_fileno(f));
+#else
+  ::fsync(fileno(f));
+#endif
+  std::fclose(f);
+}
+
+struct checkpoint_manifest {
+  uint32_t version{0};
+  std::string phase;
+  uint64_t inputs_hash{0};
+  uint64_t config_hash{0};
+  uint64_t image_size{0};
+  uint64_t num_blocks{0};
+  std::string command;
+  std::string config_summary;
+};
+
+inline void write_checkpoint_manifest(std::filesystem::path const& dir,
+                                       std::string_view phase,
+                                       checkpoint_job_signature sig,
+                                       std::string_view command_line,
+                                       uint64_t image_size = 0,
+                                       uint64_t num_blocks = 0,
+                                       std::string_view config_summary = {}) {
+  auto path = dir / "checkpoint.manifest";
+  auto tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      return;
+    }
+    ofs << "version=2\n";
+    ofs << "phase=" << phase << "\n";
+    ofs << "inputs_hash=" << sig.inputs_hash << "\n";
+    ofs << "config_hash=" << sig.config_hash << "\n";
+    ofs << "image_size=" << image_size << "\n";
+    ofs << "num_blocks=" << num_blocks << "\n";
+    ofs << "command=" << command_line << "\n";
+    if (!config_summary.empty()) {
+      ofs << "config_summary=" << config_summary << "\n";
+    }
+    ofs.flush();
+  }
+  sync_file_path(tmp);
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp, path, ec);
+  }
+  sync_file_path(path);
+}
+
+inline checkpoint_manifest read_checkpoint_manifest(std::filesystem::path const& dir) {
+  checkpoint_manifest m;
+  std::ifstream ifs(dir / "checkpoint.manifest", std::ios::binary);
+  if (!ifs) return m;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    auto pos = line.find('=');
+    if (pos == std::string::npos) continue;
+    auto key = line.substr(0, pos);
+    auto val = line.substr(pos + 1);
+    if (key == "version") m.version = static_cast<uint32_t>(std::stoul(val));
+    else if (key == "phase") m.phase = val;
+    else if (key == "inputs_hash") m.inputs_hash = std::stoull(val);
+    else if (key == "config_hash") m.config_hash = std::stoull(val);
+    else if (key == "image_size") m.image_size = std::stoull(val);
+    else if (key == "num_blocks") m.num_blocks = std::stoull(val);
+    else if (key == "command") m.command = val;
+    else if (key == "config_summary") m.config_summary = val;
+  }
+  return m;
+}
 
 class phase1_journal_writer {
  public:
@@ -256,7 +357,8 @@ class phase1_journal_writer {
   }
 
   void finish(uint64_t unique_inode_count, uint64_t file_inode_count,
-              build_progress_snapshot const& progress) {
+              build_progress_snapshot const& progress,
+              std::string_view command_line = {}) {
     detail::write_exact(file_, &detail::kTagTrailer, sizeof(uint8_t));
     detail::journal_trailer tr{};
     tr.inode_count = inode_count_;
@@ -267,9 +369,15 @@ class phase1_journal_writer {
     tr.config_hash = sig_.config_hash;
     tr.progress = progress;
     detail::write_exact(file_, &tr, sizeof(tr));
-    std::fflush(file_);
+    uint64_t cmd_len = static_cast<uint64_t>(command_line.size());
+    detail::write_exact(file_, &cmd_len, sizeof(cmd_len));
+    if (cmd_len > 0) {
+      detail::write_exact(file_, command_line.data(), static_cast<size_t>(cmd_len));
+    }
+    sync_file(file_);
     std::fclose(file_);
     file_ = nullptr;
+    write_checkpoint_manifest(path_.parent_path(), "phase1", sig_, command_line);
   }
 
  private:
@@ -285,6 +393,7 @@ struct phase1_journal_data {
   uint64_t unique_inode_count{0};
   uint64_t file_inode_count{0};
   build_progress_snapshot progress;
+  std::string command_line;
   std::vector<phase1_inode> inodes;
   std::vector<phase1_file> files;
 };
@@ -305,7 +414,7 @@ read_phase1_journal(std::filesystem::path const& path) {
   journal_header hdr{};
   read_exact(f, &hdr, sizeof(hdr));
   if (std::memcmp(hdr.magic, kPhase1Magic, sizeof(hdr.magic)) != 0 ||
-      hdr.version != kPhase1Version) {
+      (hdr.version != 2 && hdr.version != kPhase1Version)) {
     throw std::runtime_error("checkpoint journal '" + path.string() +
                              "' has an invalid or unsupported header");
   }
@@ -333,6 +442,14 @@ read_phase1_journal(std::filesystem::path const& path) {
       data.unique_inode_count = tr.unique_inode_count;
       data.file_inode_count = tr.file_inode_count;
       data.progress = tr.progress;
+      if (hdr.version >= 3) {
+        uint64_t cmd_len = 0;
+        read_exact(f, &cmd_len, sizeof(cmd_len));
+        if (cmd_len > 0) {
+          data.command_line.resize(static_cast<size_t>(cmd_len));
+          read_exact(f, data.command_line.data(), static_cast<size_t>(cmd_len));
+        }
+      }
       break;
     }
 
@@ -423,6 +540,8 @@ struct phase2_state {
   uint64_t image_size{0};
   uint64_t header_size{0};
   build_progress_snapshot progress;
+  std::string command_line;
+  std::string config_summary;
   std::vector<uint64_t> section_index;
   std::vector<phase2_block_entry> block_map;
 };
@@ -430,7 +549,7 @@ struct phase2_state {
 namespace detail {
 
 inline constexpr char kPhase2Magic[8] = {'D', 'W', 'R', 'S', 'P', '2', 'S', ' '};
-inline constexpr uint32_t kPhase2Version = 2;
+inline constexpr uint32_t kPhase2Version = 3;
 inline constexpr char kPhase2Tag = 'S';
 
 #pragma pack(push, 1)
@@ -500,12 +619,34 @@ inline void write_phase2_state(std::filesystem::path const& path,
     disk_phase2_block d{b.logical, b.physical, b.category, b.subcategory};
     write_exact(f, &d, sizeof(d));
   }
+  uint64_t const cmd_len = static_cast<uint64_t>(st.command_line.size());
+  write_exact(f, &cmd_len, sizeof(cmd_len));
+  if (cmd_len > 0) {
+    write_exact(f, st.command_line.data(), static_cast<size_t>(cmd_len));
+  }
+  uint64_t const cfg_len = static_cast<uint64_t>(st.config_summary.size());
+  write_exact(f, &cfg_len, sizeof(cfg_len));
+  if (cfg_len > 0) {
+    write_exact(f, st.config_summary.data(), static_cast<size_t>(cfg_len));
+  }
 
-  std::fflush(f);
+  sync_file(f);
   std::fclose(f);
   c.f = nullptr;
 
   std::error_code ec;
+  auto prev = path;
+  prev += ".prev";
+  if (std::filesystem::exists(path)) {
+    std::filesystem::remove(prev, ec);
+    ec.clear();
+    std::filesystem::rename(path, prev, ec);
+    if (ec) {
+      // Best-effort: keep going even if we couldn't save .prev
+      ec.clear();
+    }
+  }
+  ec.clear();
   std::filesystem::rename(tmp, path, ec);
   if (ec) {
     // Windows cannot rename over an existing file.
@@ -517,6 +658,10 @@ inline void write_phase2_state(std::filesystem::path const& path,
                                path.string() + "': " + ec.message());
     }
   }
+  sync_file_path(path);
+  write_checkpoint_manifest(path.parent_path(), "phase2", st.signature,
+                            st.command_line, st.image_size, st.num_blocks,
+                            st.config_summary);
 }
 
 inline phase2_state read_phase2_state(std::filesystem::path const& path) {
@@ -534,7 +679,7 @@ inline phase2_state read_phase2_state(std::filesystem::path const& path) {
   phase2_header hdr{};
   read_exact(f, &hdr, sizeof(hdr));
   if (std::memcmp(hdr.magic, kPhase2Magic, sizeof(hdr.magic)) != 0 ||
-      hdr.version != kPhase2Version) {
+      (hdr.version != 2 && hdr.version != kPhase2Version)) {
     throw std::runtime_error("phase 2 checkpoint state '" + path.string() +
                              "' has an invalid or unsupported header");
   }
@@ -571,6 +716,26 @@ inline phase2_state read_phase2_state(std::filesystem::path const& path) {
     disk_phase2_block d{};
     read_exact(f, &d, sizeof(d));
     st.block_map[i] = {d.logical, d.physical, d.category, d.subcategory};
+  }
+
+  if (hdr.version >= 3) {
+    uint64_t cmd_len = 0;
+    read_exact(f, &cmd_len, sizeof(cmd_len));
+    if (cmd_len > 0) {
+      st.command_line.resize(static_cast<size_t>(cmd_len));
+      read_exact(f, st.command_line.data(), static_cast<size_t>(cmd_len));
+    }
+    // v3+ extension: config_summary (tolerant read for forward compat)
+    try {
+      uint64_t cfg_len = 0;
+      read_exact(f, &cfg_len, sizeof(cfg_len));
+      if (cfg_len > 0 && cfg_len < 1'000'000) {
+        st.config_summary.resize(static_cast<size_t>(cfg_len));
+        read_exact(f, st.config_summary.data(), static_cast<size_t>(cfg_len));
+      }
+    } catch (...) {
+      // Older v3 state without config_summary - ignore
+    }
   }
 
   return st;

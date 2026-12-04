@@ -696,6 +696,7 @@ if(WITH_TESTS)
       test/tool_main_logging_test.cpp
       test/tool_mkdwarfs_main_basic_test.cpp
       test/tool_mkdwarfs_main_build_test.cpp
+      test/tool_mkdwarfs_main_checkpoint_test.cpp
       test/tool_mkdwarfs_main_dereference_test.cpp
       test/tool_mkdwarfs_main_global_dedup_test.cpp
       test/tool_mkdwarfs_main_input_list_test.cpp

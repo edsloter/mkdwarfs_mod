@@ -118,6 +118,9 @@ class segmenter_factory_ final : public segmenter_factory::impl {
       cfg.global_dedup_chunk_size = *cfg_.global_dedup_chunk_size;
       cfg.global_dedup_max_chunk_size = cfg_.global_dedup_max_chunk_size;
       cfg.checkpoint = checkpoint;
+      cfg.dedup_pipeline = cfg_.dedup_pipeline;
+      cfg.dedup_queue_bytes = cfg_.dedup_queue_bytes;
+      cfg.dedup_spill_dir = cfg_.dedup_spill_dir;
     }
 
     cfg.hash_worker_pool = hash_worker_pool;

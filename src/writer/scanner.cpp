@@ -1776,12 +1776,43 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
           LOG_INFO << "resuming from phase 1 checkpoint journal: "
                    << journal_path;
         } else {
-          LOG_WARN << "phase 1 checkpoint journal does not match this job; "
-                      "scanning from scratch";
+          std::string msg =
+              "phase 1 checkpoint journal does not match this job: " +
+              journal_path.string();
+          if (!jd.command_line.empty()) {
+            msg += "\n  checkpoint command: " + jd.command_line;
+          }
+          auto const manifest = read_checkpoint_manifest(options_.checkpoint.dir);
+          if (!manifest.config_summary.empty()) {
+            msg += "\n  checkpoint config:  " + manifest.config_summary;
+          }
+          if (!options_.checkpoint.config_summary.empty()) {
+            msg += "\n  current    config:  " + options_.checkpoint.config_summary;
+          }
+          msg += "\n  checkpoint inputs_hash=" +
+                 fmt::format("{:#x}", jd.signature.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", jd.signature.config_hash);
+          msg += "\n  current    inputs_hash=" +
+                 fmt::format("{:#x}", expected.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", expected.config_hash);
+          msg +=
+              "\nRefusing to resume to avoid wasting work. "
+              "Fix the command/options to match, or remove the checkpoint "
+              "directory / use --checkpoint-restart to start fresh.";
+          LOG_ERROR << msg;
+          DWARFS_THROW(runtime_error, msg);
         }
       } catch (std::exception const& e) {
-        LOG_WARN << "cannot read phase 1 checkpoint journal '" << journal_path
-                 << "': " << e.what() << "; scanning from scratch";
+        std::string msg = "cannot read phase 1 checkpoint journal '" +
+                          journal_path.string() + "': " + e.what();
+        msg +=
+            "\nRefusing to resume to avoid wasting work. "
+            "Remove the checkpoint directory or use --checkpoint-restart to "
+            "start fresh if the checkpoint is corrupted.";
+        LOG_ERROR << msg;
+        DWARFS_THROW(runtime_error, msg);
       }
     }
   }
@@ -1807,12 +1838,42 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
                    << size_with_unit(static_cast<uint64_t>(phase2_->image_size))
                    << ", " << phase2_->num_blocks << " blocks)";
         } else {
-          LOG_WARN << "phase 2 checkpoint state does not match this job; "
-                      "ignoring it";
+          std::string msg =
+              "phase 2 checkpoint state does not match this job: " +
+              p2_path.string();
+          if (!st.command_line.empty()) {
+            msg += "\n  checkpoint command: " + st.command_line;
+          }
+          if (!st.config_summary.empty()) {
+            msg += "\n  checkpoint config:  " + st.config_summary;
+          }
+          if (!options_.checkpoint.config_summary.empty()) {
+            msg += "\n  current    config:  " + options_.checkpoint.config_summary;
+          }
+          msg += "\n  checkpoint inputs_hash=" +
+                 fmt::format("{:#x}", st.signature.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", st.signature.config_hash);
+          msg += "\n  current    inputs_hash=" +
+                 fmt::format("{:#x}", expected.inputs_hash) +
+                 " config_hash=" +
+                 fmt::format("{:#x}", expected.config_hash);
+          msg +=
+              "\nRefusing to resume to avoid wasting work. "
+              "Fix the command/options to match, or remove the checkpoint "
+              "directory / use --checkpoint-restart to start fresh.";
+          LOG_ERROR << msg;
+          DWARFS_THROW(runtime_error, msg);
         }
       } catch (std::exception const& e) {
-        LOG_WARN << "cannot read phase 2 checkpoint state '" << p2_path << "': "
-                 << e.what() << "; ignoring it";
+        std::string msg = "cannot read phase 2 checkpoint state '" +
+                          p2_path.string() + "': " + e.what();
+        msg +=
+            "\nRefusing to resume to avoid wasting work. "
+            "Remove the checkpoint directory or use --checkpoint-restart to "
+            "start fresh if the checkpoint is corrupted.";
+        LOG_ERROR << msg;
+        DWARFS_THROW(runtime_error, msg);
       }
     }
   }
@@ -2070,7 +2131,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
     }
     writer.finish(num_unique_files,
                   static_cast<uint64_t>(first_device_inode - first_file_inode),
-                  capture_progress(prog));
+                  capture_progress(prog),
+                  options_.checkpoint.command_line);
   }
 
   auto ge_data = std::make_optional<global_entry_data>(options_.metadata);
@@ -2252,6 +2314,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
           phase2_state st;
           st.signature = {options_.checkpoint.inputs_hash,
                           options_.checkpoint.config_hash};
+          st.command_line = options_.checkpoint.command_line;
+          st.config_summary = options_.checkpoint.config_summary;
           st.index_durable_offset = index_off;
           st.num_blocks = num_blocks;
           st.section_number = wst.section_number;

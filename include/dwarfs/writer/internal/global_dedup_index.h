@@ -66,6 +66,10 @@
 
 #include <parallel_hashmap/phmap.h>
 
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+
 namespace dwarfs::writer::internal {
 
 /**
@@ -139,31 +143,42 @@ class global_dedup_index {
   global_dedup_index(global_dedup_index&&) = delete;
   global_dedup_index& operator=(global_dedup_index&&) = delete;
 
-  chunk_location const* find(key_type const& key) const {
-    // Check in-memory map first (most common case).
+  std::optional<chunk_location> find(key_type const& key) const {
+    auto const t0 = std::chrono::steady_clock::now();
+    std::shared_lock lk(mtx_);
+    find_lock_ns_.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count()),
+        std::memory_order_relaxed);
     auto it = map_.find(key);
     if (it != map_.end()) {
-      return &it->second;
+      return it->second;
     }
 
-    // Check spill files newest-first (most recent data is most likely to match
-    // during active scanning).
     for (auto it_sf = spill_files_.rbegin(); it_sf != spill_files_.rend();
          ++it_sf) {
-      if (auto const* loc = binary_search_file(*it_sf, key)) {
+      if (auto loc = binary_search_file(*it_sf, key)) {
         return loc;
       }
     }
 
-    return nullptr;
+    return std::nullopt;
   }
 
   void insert(key_type const& key, chunk_location const& loc) {
+    auto const t0 = std::chrono::steady_clock::now();
+    std::unique_lock lk(mtx_);
+    insert_lock_ns_.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count()),
+        std::memory_order_relaxed);
     if (map_.emplace(key, loc).second) {
       append_log_entry(make_disk_entry(key, loc));
     }
 
-    if (max_memory_ > 0 && memory_usage() > max_memory_) {
+    if (max_memory_ > 0 && memory_usage_unlocked() > max_memory_) {
       spill_to_disk();
     }
   }
@@ -177,12 +192,19 @@ class global_dedup_index {
   }
 
   uint64_t memory_usage() const {
+    std::shared_lock lk(mtx_);
+    return memory_usage_unlocked();
+  }
+
+  uint64_t memory_usage_unlocked() const {
     return map_.capacity() * sizeof(typename map_type::slot_type) +
            map_.capacity() + 1;
   }
 
   size_t spill_file_count() const { return spill_files_.size(); }
   size_t max_memory() const { return max_memory_; }
+  uint64_t find_lock_ns() const { return find_lock_ns_.load(std::memory_order_relaxed); }
+  uint64_t insert_lock_ns() const { return insert_lock_ns_.load(std::memory_order_relaxed); }
 
   uint64_t spill_file_disk_bytes() const {
     uint64_t total = 0;
@@ -550,13 +572,12 @@ class global_dedup_index {
     map_.rehash(0);
   }
 
-  chunk_location const* binary_search_file(spill_file const& sf,
-                                           key_type const& key) const {
+  std::optional<chunk_location> binary_search_file(spill_file const& sf,
+                                                   key_type const& key) const {
     if (sf.entry_count == 0 || !sf.file) {
-      return nullptr;
+      return std::nullopt;
     }
 
-    // Binary search by seeking — only reads kEntrySize bytes per comparison.
     size_t lo = 0;
     size_t hi = sf.entry_count;
 
@@ -566,7 +587,7 @@ class global_dedup_index {
 
       if (dwarfs_fseeko(sf.file.get(), mid * kEntrySize, SEEK_SET) != 0 ||
           std::fread(&mid_entry, kEntrySize, 1, sf.file.get()) != 1) {
-        return nullptr;
+        return std::nullopt;
       }
 
       if (mid_entry.key_hi < key.first ||
@@ -577,13 +598,11 @@ class global_dedup_index {
                   mid_entry.key_lo > key.second)) {
         hi = mid;
       } else {
-        // Found
-        last_found_ = entry_location(mid_entry);
-        return &last_found_;
+        return entry_location(mid_entry);
       }
     }
 
-    return nullptr;
+    return std::nullopt;
   }
 
   using map_type =
@@ -593,8 +612,9 @@ class global_dedup_index {
   std::filesystem::path tmp_dir_;
   int spill_file_counter_{0};
   std::vector<spill_file> spill_files_;
-  mutable chunk_location last_found_{};
-
+  mutable std::shared_mutex mtx_;
+  mutable std::atomic<uint64_t> find_lock_ns_{0};
+  mutable std::atomic<uint64_t> insert_lock_ns_{0};
   map_type map_;
 
   // Persistence state.

@@ -48,7 +48,9 @@ struct checkpoint_options {
   uint64_t config_hash{0};
   uint64_t legacy_config_hash{0}; // includes argv[0], for older journals
   bool phase2{false};
-  uint64_t phase2_interval_bytes{2ULL << 30};
+  uint64_t phase2_interval_bytes{1ULL << 30};
+  std::string command_line;
+  std::string config_summary;
 };
 
 enum class dereference_mode { none, symlinks, external_symlinks };

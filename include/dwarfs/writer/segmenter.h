@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -99,6 +100,12 @@ class segmenter {
     // Maximum bytes of chunk data to hash in one parallel batch. Larger
     // values improve parallelism but use more temporary memory.
     size_t hash_batch_bytes{256 * 1024 * 1024};
+
+    // Pipelined global dedup: decouple hashing, probing and ordered commit.
+    // Gated by flag; when false, legacy batch behavior is used.
+    bool dedup_pipeline{false};
+    size_t dedup_queue_bytes{512 * 1024 * 1024};
+    std::filesystem::path dedup_spill_dir;
   };
 
   using block_ready_cb = std::function<void(shared_byte_buffer, size_t logical_block_num)>;

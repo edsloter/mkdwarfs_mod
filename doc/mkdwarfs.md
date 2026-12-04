@@ -334,6 +334,19 @@ Most other options are concerned with compression tuning:
   used for batching. The default is `256m` (256 MiB), or the value of
   `--max-index-memory` when set.
 
+- `--dedup-pipeline`:
+  Enable pipelined global de-duplication (experimental, gated). Hashing,
+  read-only probing, and ordered commit run concurrently so hashing can continue
+  while matches are being resolved. Probable-miss chunk payloads may be spilled
+  to disk when the in-memory queue is bounded; definite hits skip payload spill.
+  Only effective with `--dedup-global`. Multi-pass CDC and non-raw/holey extent
+  paths currently fall back to the legacy path.
+
+- `--dedup-queue-bytes=`*size*:
+  Maximum in-memory queue size for `--dedup-pipeline` (e.g. `512m`, `2g`;
+  default: `512m`). When the queue is full, producers backpressure until the
+  ordered commit drains records.
+
 - `--checkpoint-dir=`*path*:
   Journal scan results (and, with `--dedup-global`, the de-duplication index)
   into *path* while the image is being built. If the build is interrupted, it
@@ -357,19 +370,26 @@ Most other options are concerned with compression tuning:
   last checkpoint needs to be redone.
 
 - `--checkpoint-resume`:
-  Resume the build described by the journal in `--checkpoint-dir`. If no
-  matching journal exists (for example after a successful build, or if the
-  input or options have changed), `mkdwarfs` logs a warning and starts from
-  scratch. Requires `--checkpoint-dir`.
+  Resume the build described by the journal in `--checkpoint-dir`. If a
+  checkpoint exists but does not match the current job (inputs/options
+  changed) or cannot be read, `mkdwarfs` reports the stored original command
+  and hashes and refuses to resume to avoid wasting work. Remove the
+  checkpoint directory or use `--checkpoint-restart` to start fresh.
+  Requires `--checkpoint-dir`.
 
 - `--checkpoint-keep`:
   Keep the scan journal after a successful build. By default the journal is
   removed once the image has been written, as it is no longer needed.
 
+- `--checkpoint-restart`:
+  Discard existing checkpoint state in `--checkpoint-dir` and start a fresh
+  build while keeping checkpointing enabled for this run. Use this when a
+  checkpoint is incompatible, corrupt, or you intentionally want to restart.
+
 - `--checkpoint-interval=`*value*:
   Amount of input data to process between phase 2 (block building)
   checkpoints when `--checkpoint-dir` is used together with `--dedup-global`
-  (e.g. `512m`, `2g`; default: `2g`). Smaller values reduce the amount of work
+  (e.g. `512m`, `2g`; default: `1g`). Smaller values reduce the amount of work
   that has to be replayed after an interruption, at the cost of more frequent
   (brief) writer drains. This option does not affect the resulting image.
 

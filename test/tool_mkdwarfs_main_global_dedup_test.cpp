@@ -179,3 +179,134 @@ TEST(mkdwarfs_test, global_dedup_reproducible) {
   EXPECT_FALSE(image1.empty());
   EXPECT_EQ(image1, image2);
 }
+
+TEST(mkdwarfs_test, global_dedup_pipeline_matches_legacy) {
+  auto build = [](bool pipeline) {
+    std::mt19937_64 rng{424242};
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    for (int i = 0; i < 12; ++i) {
+      t.os->add_file("/file" + std::to_string(i),
+                     random_string(rng, 128_KiB + i * 8_KiB));
+    }
+    t.os->add_file("/dup0", random_string(rng, 128_KiB));
+    t.os->add_file("/dup1", random_string(rng, 136_KiB));
+    std::vector<std::string> args = {
+        "-i", "/", "-o", "-", "-l3", "--no-history",
+        "--no-create-timestamp", "--no-progress",
+        "--set-time", "1700000000", "--dedup-global", "4k"};
+    if (pipeline) {
+      args.push_back("--dedup-pipeline");
+      args.push_back("--dedup-queue-bytes=1m");
+    }
+    EXPECT_EQ(0, t.run(args)) << t.err();
+    return std::pair{t.out(), std::move(t)};
+  };
+
+  auto [legacy_img, legacy_t] = build(false);
+  auto [pipe_img, pipe_t] = build(true);
+
+  ASSERT_FALSE(legacy_img.empty());
+  ASSERT_FALSE(pipe_img.empty());
+
+  auto legacy_fs = legacy_t.fs_from_data(legacy_img);
+  auto pipe_fs = pipe_t.fs_from_data(pipe_img);
+
+  for (int i = 0; i < 12; ++i) {
+    auto p = "/file" + std::to_string(i);
+    EXPECT_EQ(read_whole_file(legacy_fs, p), read_whole_file(pipe_fs, p));
+  }
+  EXPECT_EQ(read_whole_file(legacy_fs, "/dup0"), read_whole_file(pipe_fs, "/dup0"));
+  EXPECT_EQ(read_whole_file(legacy_fs, "/dup1"), read_whole_file(pipe_fs, "/dup1"));
+}
+
+TEST(mkdwarfs_test, global_dedup_pipeline_queue_sizes_deterministic) {
+  auto build = [](std::string_view q) {
+    std::mt19937_64 rng{424242};
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    for (int i = 0; i < 10; ++i) {
+      t.os->add_file("/file" + std::to_string(i),
+                     random_string(rng, 96_KiB + i * 4_KiB));
+    }
+    t.os->add_file("/dup0", random_string(rng, 128_KiB));
+    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "-l3", "--no-history",
+                        "--no-create-timestamp", "--no-progress",
+                        "--set-time", "1700000000", "--dedup-global", "4k",
+                        "--dedup-pipeline", std::string("--dedup-queue-bytes=") + std::string(q)}))
+        << t.err();
+    return std::pair{t.out(), std::move(t)};
+  };
+
+  auto [img1, t1] = build("64k");
+  auto [img2, t2] = build("8m");
+  ASSERT_FALSE(img1.empty());
+  ASSERT_FALSE(img2.empty());
+  auto fs1 = t1.fs_from_data(img1);
+  auto fs2 = t2.fs_from_data(img2);
+  for (int i = 0; i < 10; ++i) {
+    auto p = "/file" + std::to_string(i);
+    EXPECT_EQ(read_whole_file(fs1, p), read_whole_file(fs2, p));
+  }
+  EXPECT_EQ(read_whole_file(fs1, "/dup0"), read_whole_file(fs2, "/dup0"));
+}
+
+TEST(mkdwarfs_test, global_dedup_pipeline_reproducible) {
+  auto build = [] {
+    std::mt19937_64 rng{424242};
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    for (int i = 0; i < 10; ++i) {
+      t.os->add_file("/file" + std::to_string(i),
+                     random_string(rng, 128_KiB + i * 8_KiB));
+    }
+    t.os->add_file("/dup0", random_string(rng, 128_KiB));
+    t.os->add_file("/dup1", random_string(rng, 136_KiB));
+    EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "-l3", "--no-history",
+                        "--no-create-timestamp", "--no-progress",
+                        "--set-time", "1700000000", "--dedup-global", "4k",
+                        "--dedup-pipeline", "--dedup-queue-bytes=256k"}))
+        << t.err();
+    return t.out();
+  };
+
+  auto const image1 = build();
+  auto const image2 = build();
+  EXPECT_FALSE(image1.empty());
+  EXPECT_EQ(image1, image2);
+}
+
+TEST(mkdwarfs_test, global_dedup_pipeline_multipass_falls_back) {
+  auto build = [](bool pipeline) {
+    std::mt19937_64 rng{424242};
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    for (int i = 0; i < 8; ++i) {
+      t.os->add_file("/file" + std::to_string(i),
+                     random_string(rng, 128_KiB + i * 8_KiB));
+    }
+    t.os->add_file("/dup0", random_string(rng, 128_KiB));
+    std::vector<std::string> args = {
+        "-i", "/", "-o", "-", "-l3", "--no-history",
+        "--no-create-timestamp", "--no-progress",
+        "--set-time", "1700000000", "--dedup-global", "--min", "4k", "--max", "16k"};
+    if (pipeline) {
+      args.push_back("--dedup-pipeline");
+      args.push_back("--dedup-queue-bytes=64k");
+    }
+    EXPECT_EQ(0, t.run(args)) << t.err();
+    return std::pair{t.out(), std::move(t)};
+  };
+
+  auto [legacy_img, legacy_t] = build(false);
+  auto [pipe_img, pipe_t] = build(true);
+  ASSERT_FALSE(legacy_img.empty());
+  ASSERT_FALSE(pipe_img.empty());
+  auto legacy_fs = legacy_t.fs_from_data(legacy_img);
+  auto pipe_fs = pipe_t.fs_from_data(pipe_img);
+  for (int i = 0; i < 8; ++i) {
+    auto p = "/file" + std::to_string(i);
+    EXPECT_EQ(read_whole_file(legacy_fs, p), read_whole_file(pipe_fs, p));
+  }
+  EXPECT_EQ(read_whole_file(legacy_fs, "/dup0"), read_whole_file(pipe_fs, "/dup0"));
+}
