@@ -339,8 +339,22 @@ Most other options are concerned with compression tuning:
   read-only probing, and ordered commit run concurrently so hashing can continue
   while matches are being resolved. Probable-miss chunk payloads may be spilled
   to disk when the in-memory queue is bounded; definite hits skip payload spill.
-  Only effective with `--dedup-global`. Multi-pass CDC and non-raw/holey extent
-  paths currently fall back to the legacy path.
+  Only effective with `--dedup-global`. Non-raw/holey extent paths currently
+  fall back to the legacy path. Multi-pass CDC uses the legacy path unless
+  `--dedup-pipeline-multipass` is enabled.
+
+- `--dedup-pipeline-multipass`:
+  Enable experimental pipelined multi-pass CDC global de-duplication (gated).
+  Requires `--dedup-pipeline` and multi-pass `--dedup-global` min/max. CDC,
+  hashing, read-only probing, and ordered commit are pipelined per level while
+  preserving deterministic ordered commit and unmatched-region carryover.
+
+- `--dedup-staged-pipeline`:
+  Enable experimental staged global de-duplication (gated). Requires
+  `--dedup-pipeline`. Completes CDC+parallel hash and spills chunk metadata and
+  payload to disk, then performs parallel probe + ordered commit from the spill.
+  Current MVP: single-pass raw extents; other paths fall back to existing
+  pipeline/legacy behavior.
 
 - `--dedup-queue-bytes=`*size*:
   Maximum in-memory queue size for `--dedup-pipeline` (e.g. `512m`, `2g`;

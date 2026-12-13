@@ -104,6 +104,10 @@ class segmenter {
     // Pipelined global dedup: decouple hashing, probing and ordered commit.
     // Gated by flag; when false, legacy batch behavior is used.
     bool dedup_pipeline{false};
+    // Experimental: pipeline multi-pass CDC (requires dedup_pipeline). Gated.
+    bool dedup_pipeline_multipass{false};
+    // Experimental staged mode: complete CDC+hash and spill to disk, then probe+commit.
+    bool dedup_staged_pipeline{false};
     size_t dedup_queue_bytes{512 * 1024 * 1024};
     std::filesystem::path dedup_spill_dir;
   };

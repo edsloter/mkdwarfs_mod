@@ -534,6 +534,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       max_index_memory_str, checkpoint_dir_str, checkpoint_interval_str,
       hash_batch_bytes_str, dedup_queue_bytes_str;
   bool dedup_pipeline = false;
+  bool dedup_pipeline_multipass = false;
+  bool dedup_staged_pipeline = false;
   size_t num_workers, num_scanner_workers, num_walk_workers,
       num_segmenter_workers;
    bool no_progress = false, remove_header = false, no_section_index = false,
@@ -836,6 +838,14 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         po::bool_switch(&dedup_pipeline),
         "enable pipelined global dedup (parallel hashing/probing with ordered commit; "
         "spills queue data to disk when needed; gated experimental mode)")
+    ("dedup-pipeline-multipass",
+        po::bool_switch(&dedup_pipeline_multipass),
+        "enable experimental pipelined multi-pass CDC global dedup (requires "
+        "--dedup-pipeline; preserves ordered commit)")
+    ("dedup-staged-pipeline",
+        po::bool_switch(&dedup_staged_pipeline),
+        "enable experimental staged global dedup: complete CDC+hash, spill to disk, "
+        "then parallel probe + ordered commit (requires --dedup-pipeline)")
     ("dedup-queue-bytes",
         po::value<std::string>(&dedup_queue_bytes_str),
         "maximum in-memory queue size for pipelined global dedup "
@@ -2480,6 +2490,21 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                << ", spill=" << sf_config.dedup_spill_dir.string();
     }
   }
+  sf_config.dedup_pipeline_multipass =
+      sf_config.dedup_pipeline && dedup_pipeline_multipass &&
+      sf_config.global_dedup_max_chunk_size > 0;
+  if (dedup_pipeline_multipass && !sf_config.dedup_pipeline_multipass) {
+    LOG_WARN << "--dedup-pipeline-multipass requires --dedup-pipeline and multi-pass --dedup-global min/max; ignoring";
+  } else if (sf_config.dedup_pipeline_multipass) {
+    LOG_INFO << "global dedup pipeline multipass enabled (experimental)";
+  }
+  sf_config.dedup_staged_pipeline =
+      sf_config.dedup_pipeline && dedup_staged_pipeline;
+  if (dedup_staged_pipeline && !sf_config.dedup_staged_pipeline) {
+    LOG_WARN << "--dedup-staged-pipeline requires --dedup-pipeline; ignoring";
+  } else if (sf_config.dedup_staged_pipeline) {
+    LOG_INFO << "global dedup staged pipeline enabled (experimental): CDC+hash will complete before probe+commit";
+  }
 
   block_compressor schema_bc(schema_compression);
   block_compressor metadata_bc(metadata_compression);
@@ -2994,6 +3019,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     std::filesystem::remove(options.checkpoint.dir / "phase2.state", ec);
     std::filesystem::remove(options.checkpoint.dir / "dedup_index.log", ec);
     std::filesystem::remove(options.checkpoint.dir / "dedup_index.meta", ec);
+    std::filesystem::remove_all(options.checkpoint.dir, ec);
   }
 
   auto errors = prog.errors();

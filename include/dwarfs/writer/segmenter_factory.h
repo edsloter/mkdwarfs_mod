@@ -72,6 +72,10 @@ class segmenter_factory {
     size_t hash_batch_bytes{256 * 1024 * 1024};
     // Pipelined global dedup (gated by flag).
     bool dedup_pipeline{false};
+    // Experimental: pipeline multi-pass CDC (requires dedup_pipeline). Gated.
+    bool dedup_pipeline_multipass{false};
+    // Experimental staged mode: complete CDC+hash and spill to disk, then probe+commit.
+    bool dedup_staged_pipeline{false};
     size_t dedup_queue_bytes{512 * 1024 * 1024};
     std::filesystem::path dedup_spill_dir;
     // When set, the global dedup index is persisted in this directory so it
