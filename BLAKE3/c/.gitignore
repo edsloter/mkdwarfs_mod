@@ -1,6 +1,6 @@
-blake3
-example
-example_tbb
+/blake3
+/example
+/example_tbb
 build/
 *.o
 
