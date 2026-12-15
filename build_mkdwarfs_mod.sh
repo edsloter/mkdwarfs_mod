@@ -301,6 +301,7 @@ if [ "$STATIC_BUILD" -eq 1 ]; then
     # We expand the group to include all common transitive deps.
     CMAKE_ARGS+=(
         -DSTATIC_BUILD_DO_NOT_USE=ON
+        -DBUILD_SHARED_LIBS=OFF
         -DCMAKE_EXE_LINKER_FLAGS=-static
     )
 fi

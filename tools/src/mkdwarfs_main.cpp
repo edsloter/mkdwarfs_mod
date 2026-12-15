@@ -1727,7 +1727,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     if (!synthetic_time) {
       synthetic_time =
           reproducible ? file_stat::time_type{0}
-                       : file_stat::time_type(std::time(nullptr));
+                       : std::time(nullptr);
     }
   }
 
