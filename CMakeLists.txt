@@ -233,6 +233,15 @@ include(${CMAKE_SOURCE_DIR}/cmake/need_blake3.cmake)
 include(${CMAKE_SOURCE_DIR}/cmake/need_range_v3.cmake)
 
 find_package(fmt 9.1 REQUIRED CONFIG)
+if(STATIC_BUILD_DO_NOT_USE AND TARGET fmt::fmt)
+  find_library(_DWARFS_FMT_STATIC NAMES libfmt.a fmt)
+  if(_DWARFS_FMT_STATIC)
+    set_target_properties(fmt::fmt PROPERTIES IMPORTED_LOCATION "${_DWARFS_FMT_STATIC}")
+    foreach(_cfg RELEASE RELWITHDEBINFO DEBUG MINSIZEREL)
+      set_target_properties(fmt::fmt PROPERTIES IMPORTED_LOCATION_${_cfg} "${_DWARFS_FMT_STATIC}")
+    endforeach()
+  endif()
+endif()
 
 # Work around https://github.com/fmtlib/fmt/issues/4807
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang"
