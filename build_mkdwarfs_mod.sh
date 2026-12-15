@@ -147,6 +147,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         liblzma-dev
         libbrotli-dev
         libarchive-dev
+        libicu-dev
         libflac-dev
         nlohmann-json3-dev
         libutfcpp-dev
@@ -157,12 +158,12 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         gcc-c++ cmake ninja-build pkgconf git ccache
         boost-chrono boost-filesystem boost-program-options boost-thread boost-uuid
         openssl-devel fmt-devel libxxhash-devel libzstd-devel lz4-devel xz-devel brotli-devel
-        libarchive-devel flac-devel json-devel utf8cpp-devel
+        libarchive-devel libicu-devel flac-devel json-devel utf8cpp-devel
     )
 
     ARCH_PACKAGES=(
         base-devel cmake ninja pkgconf git ccache
-        boost openssl fmt libxxhash zstd lz4 xz brotli libarchive flac nlohmann-json utf8cpp
+        boost openssl fmt libxxhash zstd lz4 xz brotli libarchive icu flac nlohmann-json utf8cpp
     )
 
     ZYPPER_PACKAGES=(
@@ -170,7 +171,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         libboost_filesystem-devel libboost_program_options-devel
         libboost_thread-devel libboost_chrono-devel libboost_uuid-devel
         libopenssl-devel fmt-devel libxxhash-devel libzstd-devel liblz4-devel
-        liblzma-devel brotli-devel libarchive-devel libflac-devel
+        liblzma-devel brotli-devel libarchive-devel libicu-devel libflac-devel
         nlohmann_json-devel utf8cpp-devel
     )
 
@@ -273,7 +274,8 @@ if [ "$STATIC_BUILD" -eq 1 ]; then
     # link stage will require are missing.  The actual gate is the link
     # itself; paths/naming conventions differ between distributions.
     missing=""
-    for lib in z zstd lz4 lzma ssl crypto archive \
+    for lib in z zstd lz4 lzma bz2 ssl crypto archive \
+               icui18n icuuc icudata \
                boost_filesystem boost_program_options boost_thread \
                boost_chrono; do
         if ! find /usr/lib /usr/local/lib -name "lib${lib}.a" 2>/dev/null \
@@ -339,7 +341,8 @@ fi
 # must appear AFTER <LINK_LIBRARIES>. string(REPLACE) on the link template
 # appends them at the very end of the command.
 if [ "$STATIC_BUILD" -eq 1 ]; then
-    cat >> "$REPO_ROOT/CMakeLists.txt" << 'CMAKEPATCH'
+    if ! grep -q "static-build: append transitive deps at end of link line" "$REPO_ROOT/CMakeLists.txt"; then
+        cat >> "$REPO_ROOT/CMakeLists.txt" << 'CMAKEPATCH'
 
 # --- static-build: append transitive deps at end of link line ---
 if(STATIC_BUILD_DO_NOT_USE)
@@ -350,6 +353,7 @@ if(STATIC_BUILD_DO_NOT_USE)
   endforeach()
 endif()
 CMAKEPATCH
+    fi
 fi
 
 cmake "${CMAKE_ARGS[@]}"
