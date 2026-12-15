@@ -140,6 +140,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         libboost-program-options-dev
         libboost-thread-dev
         libssl-dev
+        libfmt-dev
         libxxhash-dev
         libzstd-dev
         liblz4-dev
@@ -155,20 +156,20 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
     DNF_PACKAGES=(
         gcc-c++ cmake ninja-build pkgconf git ccache
         boost-chrono boost-filesystem boost-program-options boost-thread boost-uuid
-        openssl-devel libxxhash-devel libzstd-devel lz4-devel xz-devel brotli-devel
+        openssl-devel fmt-devel libxxhash-devel libzstd-devel lz4-devel xz-devel brotli-devel
         libarchive-devel flac-devel json-devel utf8cpp-devel
     )
 
     ARCH_PACKAGES=(
         base-devel cmake ninja pkgconf git ccache
-        boost openssl libxxhash zstd lz4 xz brotli libarchive flac nlohmann-json utf8cpp
+        boost openssl fmt libxxhash zstd lz4 xz brotli libarchive flac nlohmann-json utf8cpp
     )
 
     ZYPPER_PACKAGES=(
         gcc-c++ cmake ninja pkg-config git ccache
         libboost_filesystem-devel libboost_program_options-devel
         libboost_thread-devel libboost_chrono-devel libboost_uuid-devel
-        libopenssl-devel libxxhash-devel libzstd-devel liblz4-devel
+        libopenssl-devel fmt-devel libxxhash-devel libzstd-devel liblz4-devel
         liblzma-devel brotli-devel libarchive-devel libflac-devel
         nlohmann_json-devel utf8cpp-devel
     )
