@@ -365,14 +365,23 @@ cmake "${CMAKE_ARGS[@]}"
 step "Building..."
 
 TARGETS=(mkdwarfs)
+if [ "$SKIP_SMOKE_TEST" -eq 0 ]; then
+    TARGETS+=(dwarfsextract dwarfsck)
+fi
 
 cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" -j "$BUILD_JOBS"
 
 step "Build complete."
 
 MKDWARFS="$BUILD_DIR/mkdwarfs"
+DWARFSEXTRACT="$BUILD_DIR/dwarfsextract"
+DWARFSCK="$BUILD_DIR/dwarfsck"
 
-[ -x "$MKDWARFS" ]     || die "mkdwarfs binary not found after build"
+[ -x "$MKDWARFS" ] || die "mkdwarfs binary not found after build"
+if [ "$SKIP_SMOKE_TEST" -eq 0 ]; then
+    [ -x "$DWARFSEXTRACT" ] || die "dwarfsextract binary not found after build"
+    [ -x "$DWARFSCK" ] || die "dwarfsck binary not found after build"
+fi
 
 # ---------------------------------------------------------------------------
 # report
