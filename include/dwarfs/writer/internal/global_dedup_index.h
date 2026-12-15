@@ -112,8 +112,7 @@ class global_dedup_index {
     size_t operator()(key_type const& key) const {
       auto const hi = key.first;
       auto const lo = key.second;
-      return static_cast<size_t>(lo ^ (hi + UINT64_C(0x9E3779B97F4A7C15) +
-                                       (hi << 6) + (hi >> 2)));
+      return lo ^ (hi + UINT64_C(0x9E3779B97F4A7C15) + (hi << 6) + (hi >> 2));
     }
   };
 
@@ -446,10 +445,18 @@ class global_dedup_index {
                                         'D', 'X'};
   static constexpr uint32_t kMetaMagic = 0x44574D44; // "DMWD"
 
+  struct file_closer {
+    void operator()(FILE* f) const noexcept {
+      if (f) {
+        std::fclose(f);
+      }
+    }
+  };
+
   struct spill_file {
     std::filesystem::path path;
     size_t entry_count{0};
-    std::unique_ptr<FILE, decltype(&fclose)> file{nullptr, fclose};
+    std::unique_ptr<FILE, file_closer> file{nullptr};
   };
 
   static disk_entry make_disk_entry(key_type const& key,
@@ -621,7 +628,7 @@ class global_dedup_index {
   std::filesystem::path persist_dir_;
   std::filesystem::path log_path_;
   std::filesystem::path meta_path_;
-  std::unique_ptr<FILE, decltype(&fclose)> log_file_{nullptr, fclose};
+  std::unique_ptr<FILE, file_closer> log_file_{nullptr};
   uint64_t log_size_{0};
   uint64_t durable_offset_{0};
   std::error_code ec_ignore_;

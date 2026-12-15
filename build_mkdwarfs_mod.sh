@@ -140,6 +140,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         libboost-program-options-dev
         libboost-thread-dev
         libssl-dev
+        libjitterentropy-dev
         libfmt-dev
         libxxhash-dev
         libzstd-dev

@@ -290,7 +290,7 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
   line_fields compressed;
 
   if (opts.display == console_writer::NORMAL) {
-    auto const bc = static_cast<uint64_t>(p.block_count.load());
+    auto const bc = p.block_count.load();
     auto const fs_size = p.filesystem_size.load();
     auto const orig = p.original_size.load();
     auto est_blocks = bc;

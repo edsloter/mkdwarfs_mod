@@ -424,7 +424,7 @@ class phase1_journal_writer {
     tr.config_hash = sig_.config_hash;
     tr.progress = progress;
     detail::write_exact(file_, &tr, sizeof(tr));
-    uint64_t cmd_len = static_cast<uint64_t>(command_line.size());
+    uint64_t cmd_len = command_line.size();
     detail::write_exact(file_, &cmd_len, sizeof(cmd_len));
     if (cmd_len > 0) {
       detail::write_exact(file_, command_line.data(), static_cast<size_t>(cmd_len));
@@ -686,12 +686,12 @@ inline void write_phase2_state(std::filesystem::path const& path,
     disk_phase2_block d{b.logical, b.physical, b.category, b.subcategory};
     write_exact(f, &d, sizeof(d));
   }
-  uint64_t const cmd_len = static_cast<uint64_t>(st.command_line.size());
+  uint64_t const cmd_len = st.command_line.size();
   write_exact(f, &cmd_len, sizeof(cmd_len));
   if (cmd_len > 0) {
     write_exact(f, st.command_line.data(), static_cast<size_t>(cmd_len));
   }
-  uint64_t const cfg_len = static_cast<uint64_t>(st.config_summary.size());
+  uint64_t const cfg_len = st.config_summary.size();
   write_exact(f, &cfg_len, sizeof(cfg_len));
   if (cfg_len > 0) {
     write_exact(f, st.config_summary.data(), static_cast<size_t>(cfg_len));

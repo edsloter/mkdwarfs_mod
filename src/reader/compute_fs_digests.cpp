@@ -218,7 +218,7 @@ class fs_digest_computer {
       }
 
       auto const group_id =
-          static_cast<std::uint64_t>(hardlink_groups_.size() + 1);
+          (hardlink_groups_.size() + 1);
 
       hardlink_groups_.emplace(inode, group_id);
 
