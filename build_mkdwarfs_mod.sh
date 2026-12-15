@@ -140,7 +140,6 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         libboost-program-options-dev
         libboost-thread-dev
         libssl-dev
-        libjitterentropy-dev
         libfmt-dev
         libxxhash-dev
         libzstd-dev
@@ -180,6 +179,10 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         [ "$(id -u)" -eq 0 ] && sudo=""
         $sudo apt-get update -qq
         $sudo apt-get install -y -qq "${APT_PACKAGES[@]}"
+        # Needed for fully static linking against libcrypto on some distros.
+        $sudo apt-get install -y -qq libjitterentropy3-dev 2>/dev/null \
+            || $sudo apt-get install -y -qq libjitterentropy-dev 2>/dev/null \
+            || echo "  warning: could not install jitterentropy dev package (static build may fail)"
     elif have dnf; then
         sudo="sudo"
         [ "$(id -u)" -eq 0 ] && sudo=""
